@@ -10,7 +10,7 @@ use crate::veil::Line;
 use crate::view::Eye;
 use crate::{figures, frame, probes};
 use agentengine_canvas::Canvas;
-use agentengine_core::{Fault, Result, Transform2D, Transform3D, Vec2, Vec3};
+use agentengine_core::{Fault, Rect2, Result, Transform2D, Transform3D, Vec2, Vec3};
 use agentengine_gpu::wgpu;
 use agentengine_render::{MotionFrame, Texture, View};
 use agentengine_world::{Entity, World};
@@ -46,6 +46,18 @@ pub(crate) fn areas(size: [u32; 2], count: usize) -> Vec<Area> {
         Area { corner: [x, y], size: [w, h] }
     };
     (0..count.min(rig::VIEWS)).map(|i| at(i * step)).collect()
+}
+
+/// The part of the window that each player has, in its pixels, for [`Ui::in_view`](crate::Ui::in_view). Nothing if it is
+/// not divided.
+pub(crate) fn shares(world: &World, size: [u32; 2]) -> Vec<(usize, Rect2)> {
+    let views = rig::views(world);
+    if views.len() < 2 {
+        return Vec::new();
+    }
+    let whole = |v: [u32; 2]| Vec2::new(v[0] as f32, v[1] as f32);
+    let part = |area: Area| Rect2 { position: whole(area.corner), size: whole(area.size) };
+    views.iter().zip(areas(size, views.len())).map(|(who, area)| ((*who).into(), part(area))).collect()
 }
 
 /// The height of the scene in a view, if that of the whole window was asked for: the same share of it.

@@ -6,7 +6,7 @@ use super::super::{Asked, Now, wav};
 use super::*;
 use crate::speak::{Spoken, SpokenLine};
 use agentengine_audio::{Frame, Offline};
-use agentengine_core::{Tick, Transform3D};
+use agentengine_core::{Basis, Tick, Transform3D};
 use agentengine_physics::{Collider, Physics};
 use agentengine_reflect::Reflect;
 use agentengine_world::{Transform, World};
@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 mod responses;
 mod scene;
+mod several;
 
 const PICTURE: usize = RATE as usize / 60;
 
@@ -29,6 +30,9 @@ struct Stage {
     world: World,
     physics: Physics,
     ear: Vec3,
+    turned: Basis,
+    /// Those of the other views.
+    more: Vec<Ear>,
     wanted: Preferences,
 }
 impl Stage {
@@ -45,6 +49,8 @@ impl Stage {
             world: World::new(),
             physics: Physics::new(),
             ear: Vec3::ZERO,
+            turned: Basis::IDENTITY,
+            more: Vec::new(),
             wanted: Preferences::default(),
         }
     }
@@ -83,13 +89,14 @@ impl Stage {
         self.world.with(entity, Collider::cuboid(Vec3::new(size[0], size[1], size[2])));
     }
     fn around<R>(&mut self, ask: impl FnOnce(&mut Speaker, &Around, &Preferences, &Library, &Now) -> R) -> R {
-        let Self { speaker, physics, world, ear, library, wanted, now, .. } = self;
+        let Self { speaker, physics, world, ear, turned, more, library, wanted, now, .. } = self;
         let walls = |from, to, flat| physics.wall_between(from, to, flat);
         let hits = |from, way, most, flat| physics.first_hit(from, way, most, flat);
-        let ear = Ear::Space(Transform3D { origin: *ear, ..Transform3D::IDENTITY });
+        let ear = Ear::Space(Transform3D { origin: *ear, basis: *turned });
         let around = Around {
             world: Some(world),
             ear,
+            more,
             walls: &walls,
             hits: &hits,
             motion: None,
@@ -532,6 +539,7 @@ fn zooming_a_flat_camera_changes_the_mixed_range_without_restarting_the_loop() {
             world: Some(&stage.world),
             ear: Ear::Flat { center: Vec2::ZERO, height },
             walls: &walls,
+            more: &[],
             hits: &|_, _, _, _| None,
             motion: None,
             game: Some(&physics),
@@ -644,6 +652,7 @@ fn what_is_left_over_of_the_rays_waits_for_the_next_picture() {
         let around = Around {
             world: Some(world),
             ear,
+            more: &[],
             walls: &walls,
             hits: &hits,
             motion: None,
@@ -1209,6 +1218,7 @@ fn house_picture(stage: &mut Stage, cues: Vec<Cue>) -> (u32, u32) {
     let around = Around {
         world: Some(world),
         ear,
+        more: &[],
         walls: &walls,
         hits: &hits,
         motion: None,

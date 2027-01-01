@@ -141,7 +141,7 @@ impl Solver {
         for axis in 0..2 {
             self.fit(nodes, axis);
             nodes[0].size[axis] = area.size[axis];
-            self.share(nodes, axis, area);
+            self.share(nodes, axis);
             if axis == 0 {
                 for i in 0..nodes.len() {
                     let width = nodes[i].size[0] - pads(&nodes[i], 0);
@@ -259,7 +259,7 @@ impl Solver {
     }
 
     /// From the root down: every node gives its room to its children.
-    fn share(&mut self, nodes: &mut [Node], axis: usize, area: Area) {
+    fn share(&mut self, nodes: &mut [Node], axis: usize) {
         for i in 0..nodes.len() {
             if nodes[i].end as usize == i + 1 {
                 continue;
@@ -287,7 +287,7 @@ impl Solver {
             }
             children!(nodes, i, c, {
                 if !flows(&nodes[c]) {
-                    nodes[c].size[axis] = floating(nodes, i, c, axis, area);
+                    nodes[c].size[axis] = floating(nodes, i, c, axis);
                 }
             });
         }
@@ -416,9 +416,11 @@ impl Solver {
             children!(nodes, i, c, {
                 nodes[c].clip = inside;
                 if !flows(&nodes[c]) {
-                    place_floating(nodes, i, c, area);
+                    place_floating(nodes, i, c);
                     if nodes[c].is(is::LAYER) {
-                        nodes[c].clip = window;
+                        nodes[c].clip = nodes[nodes[c].home as usize].rect();
+                    } else if let Place::At(view) = nodes[c].layout.place {
+                        nodes[c].clip = view;
                     }
                 }
             });
@@ -521,27 +523,25 @@ fn across(child: &Node, axis: usize, room: f32, align: Align) -> f32 {
     limit(child, axis, size)
 }
 
-/// The room for a child outside of the flow: the parent, or the window without its edges.
-fn room_for(nodes: &[Node], parent: usize, child: usize, area: Area) -> Rect2 {
-    let safe = Rect2 {
-        position: Vec2::new(area.inset[0], area.inset[1]),
-        size: Vec2::new(
-            (area.size[0] - area.inset[0] - area.inset[2]).max(0.),
-            (area.size[1] - area.inset[1] - area.inset[3]).max(0.),
-        ),
-    };
+/// The room for a child outside of the flow: the parent, or the window or view without its edges.
+fn room_for(nodes: &[Node], parent: usize, child: usize) -> Rect2 {
+    let home = &nodes[nodes[child].home as usize];
     match nodes[child].layout.place {
-        Place::Cover => Rect2 { position: Vec2::ZERO, size: area.size.into() },
-        Place::Parent(_) if parent > 0 => nodes[parent].rect(),
-        _ => safe,
+        Place::At(rect) => rect,
+        Place::Cover => home.rect(),
+        Place::Parent(_) if parent != nodes[child].home as usize => nodes[parent].rect(),
+        _ => Rect2 {
+            position: Vec2::new(home.position[0] + home.layout.pad[0], home.position[1] + home.layout.pad[1]),
+            size: Vec2::new((home.size[0] - pads(home, 0)).max(0.), (home.size[1] - pads(home, 1)).max(0.)),
+        },
     }
 }
 
-fn floating(nodes: &[Node], parent: usize, child: usize, axis: usize, area: Area) -> f32 {
+fn floating(nodes: &[Node], parent: usize, child: usize, axis: usize) -> f32 {
     let node = &nodes[child];
-    let room = room_for(nodes, parent, child, area).size[axis];
+    let room = room_for(nodes, parent, child).size[axis];
     let size = match (node.layout.place, node.layout.size[axis]) {
-        (Place::Cover, _) => return room,
+        (Place::Cover | Place::At(_), _) => return room,
         (_, Length::Px(size)) => size,
         (_, Length::Part(part)) => room * part,
         (_, Length::Grow(_)) => room,
@@ -556,8 +556,8 @@ fn floating(nodes: &[Node], parent: usize, child: usize, axis: usize, area: Area
     limit(node, axis, size)
 }
 
-fn place_floating(nodes: &mut [Node], parent: usize, child: usize, area: Area) {
-    let room = room_for(nodes, parent, child, area);
+fn place_floating(nodes: &mut [Node], parent: usize, child: usize) {
+    let room = room_for(nodes, parent, child);
     let layout = nodes[child].layout;
     let size = nodes[child].size;
     let anchored = |anchor: Anchor| -> [f32; 2] {
@@ -572,7 +572,7 @@ fn place_floating(nodes: &mut [Node], parent: usize, child: usize, area: Area) {
     let into = |at: f32, axis: usize| at.min(end[axis] - size[axis]).max(room.position[axis]);
     nodes[child].position = match layout.place {
         Place::Flow => return,
-        Place::Cover => [0.; 2],
+        Place::Cover | Place::At(_) => room.position.into(),
         Place::Parent(anchor) | Place::Screen(anchor) => anchored(anchor),
         Place::Point(at) => {
             // To the other side of the pointer if there is no room.

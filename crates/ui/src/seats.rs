@@ -1,6 +1,7 @@
 //! Several people before one picture. A page can belong to one of them: then only their gamepad or keyboard moves in it,
 //! and each has a focus of their own.
 use crate::{
+    node::{Align, Layout, Node, Place, Role, is},
     input::{Device, Dir, Event, Key, Pad},
     ui::{Came, Carry, Held, Popup, Press, Source, Ui},
 };
@@ -128,6 +129,61 @@ impl Ui {
         let result = describe(self);
         self.sit(outer);
         result
+    }
+    /// A page in the part of the window that this player has for themselves, with a split screen. Everything in it takes
+    /// that part for the window: an [`anchor`](Self::anchor), a [`modal`](Self::modal), [`at`](Self::at) and
+    /// [`size`](Self::size). It is also theirs as with [`for_player`](Self::for_player).
+    ///
+    /// ```
+    /// # use agentengine_ui::*;
+    /// # fn hud(ui: &mut Ui, health: &[f64]) {
+    /// for (at, health) in health.iter().enumerate() {
+    ///     ui.in_view(at + 1, |ui| {
+    ///         ui.anchor(Anchor::BottomLeft).width(180).progress("Health", *health);
+    ///     });
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// While the window is not divided, such as alone or in a scene that all see together, it is the whole window. `None`
+    /// if it is divided, and this player has no part of it.
+    pub fn in_view<R>(&mut self, number: usize, describe: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+        let scale = self.area.scale;
+        let whole = Rect2 { position: Vec2::ZERO, size: Vec2::from(self.area.size) * f64::from(scale) };
+        let of = |view: &&(u8, Rect2)| usize::from(view.0) == number;
+        let part = match self.views.iter().find(of) {
+            Some((_, part)) => *part,
+            None if self.views.is_empty() => whole,
+            None => return None,
+        };
+        let logical = |at: Vec2| Vec2::new(at.x / scale, at.y / scale);
+        let view = Rect2 { position: logical(part.position), size: logical(part.size) };
+        // The edge of the screen counts only where the view reaches it.
+        let margin = self.theme.space.margin;
+        let far = Vec2::from(self.area.size) - view.end();
+        let within = [view.position.x, view.position.y, far.x, far.y];
+        let pad = std::array::from_fn(|side| (self.area.inset[side] - margin - within[side].max(0.)).max(0.) + margin);
+        let layout = Layout {
+            place: Place::At(view),
+            pad,
+            gap: [self.theme.space.gap; 2],
+            align: Some(Align::Start),
+            ..Layout::default()
+        };
+        self.next = Default::default();
+        let name = self.scene.say(&format!("view-{number}"));
+        Some(self.for_player(number, |ui| {
+            let flags = is::NAMED | is::CONTAINER;
+            let index = ui.push(Node { role: Role::Group, name, flags, layout, ..Node::default() });
+            let result = describe(ui);
+            ui.end(index);
+            result
+        }))
+    }
+    /// How the window is divided between players, in its pixels. Say it before each frame, and nothing if it is not.
+    pub fn views(&mut self, views: &[(usize, Rect2)]) {
+        self.views.clear();
+        self.views.extend(views.iter().filter_map(|(number, part)| Some((u8::try_from(*number).ok()?, *part))));
     }
     /// Whose page is being described: the number of [`for_player`](Self::for_player), or 0 if anybody can use it, also
     /// because that player is not there.

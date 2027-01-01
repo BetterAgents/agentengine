@@ -317,9 +317,14 @@ impl Composed {
         let shot = shot.time(self.time).overlay(self.overlay);
         Some(if self.eye.is_some() { shot.over() } else { shot })
     }
-    /// From where it is heard.
-    pub fn ear(&self) -> Ear {
-        ear(self.eye.as_ref(), self.flat_eye())
+    /// From where it is heard: once for each view that shows a world.
+    pub fn ears(&self) -> Vec<Ear> {
+        if self.panes.is_empty() {
+            return vec![ear(self.eye.as_ref(), self.flat_eye())];
+        }
+        let views = self.panes.iter().map(|pane| ear(pane.picture.eye.as_ref(), pane.picture.flat_eye()));
+        let ears: Vec<Ear> = views.filter(|ear| *ear != Ear::Nowhere).collect();
+        if ears.is_empty() { vec![Ear::Nowhere] } else { ears }
     }
     /// Keep only a part.
     fn cut(&mut self, part: Part) {

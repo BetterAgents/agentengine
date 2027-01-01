@@ -23,6 +23,7 @@ fn scene<'a>(world: &'a World, ear: Ear) -> Around<'a> {
     Around {
         world: Some(world),
         ear,
+        more: &[],
         walls: &|_, _, _| None,
         hits: &|_, _, _, _| None,
         motion: None,

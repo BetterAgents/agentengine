@@ -886,6 +886,11 @@ impl Session<dyn AnyGame> {
     }
     /// Ask what somebody hears from a place: `ask` gets the world with its walls and rooms.
     pub fn heard_from<R>(&self, ear: Ear, ask: impl FnOnce(&Around) -> R) -> R {
+        self.heard_by(&[ear], ask)
+    }
+    /// The same for several who divide the picture. Each sound is heard by the nearest of them.
+    pub fn heard_by<R>(&self, ears: &[Ear], ask: impl FnOnce(&Around) -> R) -> R {
+        let (ear, more) = ears.split_first().map_or((Ear::Nowhere, ears), |(ear, more)| (*ear, more));
         let game = &self.state.game;
         let world = game.world();
         self.now.refresh_followers(world);
@@ -894,6 +899,7 @@ impl Session<dyn AnyGame> {
         ask(&Around {
             world,
             ear,
+            more,
             walls: &walls,
             hits: &hits,
             motion: self.now.motion.as_deref(),
@@ -1437,6 +1443,7 @@ impl Session<dyn AnyGame> {
         }
         let moving = hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late)
             || self.now.source_motion(self.state.game.world());
+        let moving = moving && self.controls.views.is_empty();
         let routes = hearing.is_some_and(sound::Hearing::routes);
         if !routes {
             self.now.forget_paths();

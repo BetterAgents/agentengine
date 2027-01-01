@@ -805,9 +805,9 @@ impl Now {
                     Place::Flat(_) => Place::Flat(Vec2::new(at.x, at.y)),
                     _ => Place::At(at),
                 };
-                around.ear.hears(&Sound { place, ..sound.clone() })
+                around.hears(&Sound { place, ..sound.clone() })
             } else {
-                around.ear.hears(sound)
+                around.hears(sound)
             };
             let own = if sound.speech { speech } else { sounds };
             let settings = f64::from(all_of_it) * f64::from(own);
@@ -872,7 +872,7 @@ impl Now {
             let Some(world) = world else { break };
             let sound = source(world, entity, own);
             all.push(Sounding {
-                heard: Heard { distance: None, ..around.ear.hears(&sound) },
+                heard: Heard { distance: None, ..around.hears(&sound) },
                 name: sound.name,
                 by: world.label(entity),
                 when: None,
@@ -1105,6 +1105,7 @@ fn inspect_follows_a_flat_parent_and_keeps_the_last_place() -> agentengine_core:
             world: Some(world),
             ear: Ear::Flat { center: Vec2::ZERO, height: 10. },
             walls: &|_, _, _| None,
+            more: &[],
             hits: &|_, _, _, _| None,
             motion: None,
             game: None,
@@ -1183,6 +1184,7 @@ fn inspect_tells_why_voice_chat_lowers_the_music() {
     let around = Around {
         world: None,
         ear: Ear::Nowhere,
+        more: &[],
         walls: &|_, _, _| None,
         hits: &|_, _, _, _| None,
         motion: None,

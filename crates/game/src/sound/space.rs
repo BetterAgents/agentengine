@@ -2,7 +2,7 @@
 //!
 //! All of it is asked anew for a moment and changes nothing. The loudspeaker makes the way from one moment to the next
 //! smooth, and `inspect` tells the moment itself.
-use super::ear::Ear;
+use super::ear::{Ear, Heard};
 use super::motion::Motion;
 use super::parts::{Echo, EchoMode, Hearing, Room, Surface};
 use super::rays::Rays;
@@ -79,7 +79,10 @@ impl Echo {
 #[derive(Clone, Copy)]
 pub struct Around<'a> {
     pub world: Option<&'a World>,
+    /// The one that the mixer knows, and that the echo of the walls is measured at.
     pub ear: Ear,
+    /// Those of the other views, if several players divide the picture. Each sound is heard once, by the nearest.
+    pub more: &'a [Ear],
     pub walls: Walls<'a>,
     pub hits: Hits<'a>,
     pub motion: Option<&'a Motion>,
@@ -151,7 +154,11 @@ fn metre(ear: &Ear) -> f32 {
 
 impl Hearing {
     pub(crate) fn of(world: Option<&World>, usual: Option<Self>) -> Option<Self> {
-        world.and_then(|world| world.first::<Self>()).map(|(_, hearing)| *hearing).or(usual)
+        let own = world.and_then(|world| world.first::<Self>()).map(|(_, hearing)| *hearing).or(usual)?;
+        // What follows one way to one ear cannot be right for several. Walls and rooms can.
+        let several = world.is_some_and(|world| crate::rig::views(world).len() > 1);
+        let echo = if own.echo == EchoMode::Scene { EchoMode::Kinds } else { own.echo };
+        Some(if several { Self { ear: None, doors: false, doppler: 0., late: false, echo, ..own } } else { own })
     }
 }
 
@@ -170,7 +177,51 @@ impl<'a> Around<'a> {
     /// Whether the place matters at all.
     pub fn matters(&self) -> bool {
         self.ear != Ear::Nowhere
-            && (self.hearing().is_some() || self.world.is_some_and(|world| world.first::<Room>().is_some()))
+            && (!self.more.is_empty()
+                || self.hearing().is_some() || self.world.is_some_and(|world| world.first::<Room>().is_some()))
+    }
+
+    /// Who hears a sound at this place: the nearest, and of equal ones the first.
+    pub(super) fn nearest(&self, place: Place) -> Ear {
+        let far = |ear: &Ear| match (place, ear) {
+            (Place::At(at), Ear::Space(ear)) => at.distance_to(ear.origin),
+            (Place::Flat(at), Ear::Flat { center, .. }) => (at - *center).length(),
+            _ => f64::INFINITY,
+        };
+        let mut best = (far(&self.ear), self.ear);
+        for ear in self.more {
+            let far = far(ear);
+            if far < best.0 {
+                best = (far, *ear);
+            }
+        }
+        best.1
+    }
+    /// Where the ear of the mixer has to hear a sound, so that it is as the nearest one hears it.
+    pub(super) fn moved(&self, place: Place) -> Place {
+        match (place, self.nearest(place), self.ear) {
+            (_, near, own) if near == own => place,
+            (Place::At(at), Ear::Space(near), Ear::Space(own)) => {
+                Place::At(own.orthonormalized() * (near.orthonormalized().affine_inverse() * at))
+            }
+            (Place::Flat(at), Ear::Flat { center: near, .. }, Ear::Flat { center: own, .. }) => {
+                Place::Flat(at - near + own)
+            }
+            _ => place,
+        }
+    }
+    pub(super) fn hears(&self, sound: &Sound) -> Heard {
+        if self.more.is_empty() {
+            return self.ear.hears(sound);
+        }
+        self.ear.hears(&Sound { place: self.moved(sound.place), ..sound.clone() })
+    }
+    /// Where a wall is asked from, for a sound at this place.
+    pub(super) fn head_for(&self, place: Place) -> Option<(Vec3, bool)> {
+        if self.more.is_empty() {
+            return self.head();
+        }
+        Around { ear: self.nearest(place), more: &[], ..*self }.head()
     }
 
     /// Where the walls and rooms are seen from, and whether that is in a flat world.
@@ -263,7 +314,20 @@ impl<'a> Around<'a> {
     /// The echoes at the ear, the strongest first. What the rays have measured fills up where no room is.
     pub fn answers(&self, rooms: &[Box3], measured: Option<(u32, Measured)>) -> Vec<Answer> {
         let Some((head, _)) = self.head() else { return Vec::new() };
-        self.answers_at(head, rooms, measured)
+        let mut all = self.answers_at(head, rooms, measured);
+        for ear in self.more {
+            let Some((head, _)) = (Around { ear: *ear, more: &[], ..*self }).head() else { continue };
+            for other in self.answers_at(head, rooms, None) {
+                match all.iter_mut().find(|own| own.whose == other.whose) {
+                    Some(own) => own.part = own.part.max(other.part),
+                    None => all.push(other),
+                }
+            }
+        }
+        if !self.more.is_empty() {
+            all.sort_by(|a, b| b.part.total_cmp(&a.part));
+        }
+        all
     }
 
     /// Whether the echo of a room is a file that it names.
@@ -341,7 +405,7 @@ impl<'a> Around<'a> {
 
     /// How much stands between the ear and a sound: 0 is nothing, 1 a thick wall. `spent` counts the rays.
     pub fn wall(&self, place: Place, spent: &Cell<u32>) -> f32 {
-        let (Some((head, flat)), Some((at, is_flat))) = (self.head(), point(place)) else { return 0. };
+        let (Some((head, flat)), Some((at, is_flat))) = (self.head_for(place), point(place)) else { return 0. };
         if flat != is_flat {
             return 0.;
         }
@@ -628,6 +692,7 @@ mod tests {
         let around = Around {
             world: None,
             ear,
+            more: &[],
             walls: &room,
             hits: &|_, _, _, _| None,
             motion: None,

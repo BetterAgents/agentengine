@@ -121,7 +121,7 @@ impl Speaker {
     #[cfg(not(feature = "packaged"))]
     pub(crate) fn hear_players(&mut self, around: &Around, wanted: &super::Preferences) {
         let Some(chat) = &self.chat else { return };
-        let here = Around { ear: chat.ear(around.ear), motion: None, now: None, ..*around };
+        let here = Around { ear: chat.ear(around.ear), more: &[], motion: None, now: None, ..*around };
         self.ear = here.ear;
         let _ = self.controller.listener(self.ear.listener());
         let seconds = 1. / agentengine_core::Tick::RATE as f32;
@@ -197,7 +197,7 @@ impl Players {
             }
         }
         let ear = self.ear(around.ear);
-        let here = Around { ear, motion: None, now: None, ..*around };
+        let here = Around { ear, more: &[], motion: None, now: None, ..*around };
         let sounds: [Option<Sound>; PLAYERS] = std::array::from_fn(|i| {
             let place = mix.hearing.sources[i].filter(|_| mix.peers[i] != 0 && mix.active & (1 << i) != 0)?;
             let by = mix.hearing.by[i];
@@ -360,6 +360,7 @@ fn one_ray_rotates_between_sparse_slots_and_a_reopened_voice_waits_for_its_turn(
         game: None,
         now: None,
         ear: Ear::Space(Transform3D::IDENTITY),
+        more: &[],
         walls: &walls,
         hits: &|_, _, _, _| None,
         motion: None,
@@ -426,6 +427,7 @@ fn the_player_and_camera_are_on_opposite_sides_of_the_wall() {
         now: None,
         ear: Ear::Space(Transform3D { origin: x(8.), ..Transform3D::IDENTITY }),
         walls: &walls,
+        more: &[],
         hits: &|_, _, _, _| None,
         motion: None,
         usual: Some(super::Hearing {

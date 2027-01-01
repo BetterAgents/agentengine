@@ -1008,7 +1008,7 @@ impl<G: Game> Screen<G> {
         if let Some(speaker) = &mut self.speaker {
             let session = &self.host.session;
             let wanted = session.preferences();
-            session.heard_from(self.host.ear, |around| speaker.update(around, &wanted, &self.host.composer.library));
+            session.heard_by(&self.host.ears, |around| speaker.update(around, &wanted, &self.host.composer.library));
         }
         Ok(true)
     }
@@ -1080,7 +1080,7 @@ impl<G: Game> Screen<G> {
         sounds.extend(self.host.menu.sounds.drain(..).map(|sound| Cue::plain(sound, library)));
         if let Some(speaker) = &mut self.speaker {
             speaker.pace(if session.broken.is_some() { 0. } else { lines });
-            session.heard_from(self.host.ear, |around| speaker.play(sounds, around, library));
+            session.heard_by(&self.host.ears, |around| speaker.play(sounds, around, library));
             speaker.music(session.now.tune.as_ref(), stingers, library);
         }
         Ok(())

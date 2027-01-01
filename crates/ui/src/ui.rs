@@ -408,6 +408,8 @@ pub struct Ui {
 
     pub(crate) screen: Screen,
     pub(crate) area: Area,
+    /// The parts of the window that belong to one player each, in its pixels.
+    pub(crate) views: Vec<(u8, Rect2)>,
     pub(crate) now: f64,
     pub(crate) step: f32,
     still: bool,
@@ -477,6 +479,7 @@ impl Ui {
             asked: Default::default(),
             screen: Screen::new(1280, 720, 0.),
             area: Area { size: [1280., 720.], inset: [0.; 4], scale: 1. },
+            views: Vec::new(),
             now: 0.,
             step: 0.,
             still: false,
@@ -819,9 +822,9 @@ impl Ui {
         let scale = self.area.scale;
         Transform2D { x: Vec2::new(scale, 0.), y: Vec2::new(0., scale), origin: Vec2::ZERO }
     }
-    /// Size of the window in logical pixels.
+    /// Size of the window in logical pixels, or of the view that is being [described](Self::in_view).
     pub fn size(&self) -> Vec2 {
-        self.area.size.into()
+        self.room().size
     }
     /// The time of this frame.
     pub fn time(&self) -> f64 {
@@ -831,9 +834,11 @@ impl Ui {
     pub fn device(&self) -> Device {
         self.seat.device
     }
-    /// Where the pointer is, in the units of the interface. `None` until it has moved, and while it is outside.
+    /// Where the pointer is, in the units of the interface. `None` until it has moved, and while it is outside: of the
+    /// window, or of the view that is being [described](Self::in_view).
     pub fn pointer(&self) -> Option<Vec2> {
-        self.pointer
+        let room = self.room();
+        self.pointer.filter(|at| self.home() == 0 || room.has_point(*at)).map(|at| at - room.position)
     }
     /// Whether something of the interface lies under the pointer, so that the game behind it is not meant.
     pub fn is_under_pointer(&self) -> bool {
@@ -951,6 +956,23 @@ impl Ui {
     pub(crate) fn parent(&self) -> usize {
         self.stack.last().map_or(0, |open| open.node as usize)
     }
+    /// What is the window for the next node: the root, or the view that is open.
+    pub(crate) fn home(&self) -> usize {
+        let Some(above) = self.stack.last().map(|open| open.node as usize) else { return 0 };
+        let node = &self.scene.nodes[above];
+        if matches!(node.layout.place, Place::At(_)) { above } else { node.home as usize }
+    }
+    /// The window or the view that is being described.
+    pub(crate) fn room(&self) -> Rect2 {
+        match self.scene.nodes.get(self.home()).map(|node| node.layout.place) {
+            Some(Place::At(view)) => view,
+            _ => Rect2 { position: Vec2::ZERO, size: self.area.size.into() },
+        }
+    }
+    /// What widgets keep free at its edges.
+    pub(crate) fn inset(&self) -> [f32; 4] {
+        self.scene.nodes.get(self.home()).map_or(self.area.inset, |node| node.layout.pad)
+    }
     pub(crate) fn own_id(&self, node: usize) -> u64 {
         self.scene.nodes[node].id
     }
@@ -1019,6 +1041,7 @@ impl Ui {
         let parent = self.parent();
         let above = &self.scene.nodes[parent];
         (node.parent, node.who) = (parent as u32, self.seat.who);
+        node.home = self.home() as u32;
         if node.scope == 0 {
             let names = above.is(is::NAMED) && !above.is(is::UNSCOPED);
             node.scope = if names { parent as u32 } else { above.scope };

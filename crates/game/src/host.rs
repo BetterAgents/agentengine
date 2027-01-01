@@ -79,8 +79,8 @@ pub(crate) struct Host<G: ?Sized> {
     pub size: [u32; 2],
     /// Where the camera stands in the last picture that had to find a place for one, for people and for programs.
     pub framed: Option<Value>,
-    /// From where the last picture for the player is heard.
-    pub ear: Ear,
+    /// From where the last picture for the players is heard: one for each view.
+    pub ears: Vec<Ear>,
     /// How long the last picture took, on the processor and on the graphics card.
     pub spent: Vec<(String, Duration)>,
     /// The last field, so that a host can be seen without the type of the game.
@@ -134,7 +134,7 @@ impl<G: Game> Host<G> {
             graphics: Graphics::Closed,
             size,
             framed: None,
-            ear: Ear::Nowhere,
+            ears: vec![Ear::Nowhere],
             spent: Vec::new(),
         }
     }
@@ -507,7 +507,7 @@ impl Host<dyn AnyGame> {
         let mut picture = self.compose_for(shot, window)?;
         self.tell(std::mem::take(&mut picture.faults));
         self.shown(&picture);
-        self.ear = picture.ear();
+        self.ears = picture.ears();
         Ok(picture)
     }
 
@@ -619,7 +619,7 @@ impl Host<dyn AnyGame> {
         if shot.sight == Sight::Game {
             let loudness = session.preferences().loudness();
             let library = &self.composer.library;
-            let (sounds, echo, cost) = session.heard_from(picture.ear(), |around| {
+            let (sounds, echo, cost) = session.heard_by(&picture.ears(), |around| {
                 let heard = session.now.list(around, session.tick, library, loudness, usize::MAX);
                 (heard, Now::echo(around, library), session.now.cost(around))
             });
