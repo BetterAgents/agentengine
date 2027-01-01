@@ -5,7 +5,7 @@
 use agentengine_core::math::scalar::smoothstep;
 use agentengine_core::{Aabb, Transform3D, Vec3};
 use agentengine_reflect::{Component, Reflect};
-use agentengine_world::{Entity, World};
+use agentengine_world::{Entity, Reading, World};
 
 /// How a thing fades with all its parts when it is between the eye and whom a [`Rig`](crate::Rig) with `fades` follows.
 /// What is without this does so by itself, each part for itself. For the roof of a house: `fades = { above = true }` on
@@ -140,8 +140,8 @@ impl Line {
 }
 
 /// The entity above this one, or itself, that says how it fades.
-pub fn holder(world: &World, entity: Entity) -> Option<(Entity, Fades)> {
-    std::iter::successors(Some(entity), |one| world.parent(*one)).find_map(|one| Some((one, *world.get::<Fades>(one)?)))
+pub fn holder(world: &World, all: Reading<'_, Fades>, entity: Entity) -> Option<(Entity, Fades)> {
+    std::iter::successors(Some(entity), |one| world.parent(*one)).find_map(|one| Some((one, *all.get(one)?)))
 }
 
 #[cfg(test)]

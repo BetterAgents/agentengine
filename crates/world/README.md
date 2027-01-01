@@ -36,6 +36,7 @@ assert!(world.has::<Frozen>(player));
 ```
 
 - `spawn(name)`, `spawn_unnamed`, `despawn`, `insert`, `with`, `remove`, `get`, `get_mut`, `has`.
+- `reading::<T>()` finds a type once, for who then asks thousands of entities for it with `get` or `has`.
 - `each::<Q>(visit)` changes many at once, `all::<T>()` reads one type, `having::<Q>()` gives a list so that the
   world can change meanwhile, `first::<T>()` finds a singleton, `find(name)` an entity.
 - `World::sparse(types)` stores components in pages of 64 handles. Clones share a page until it changes.

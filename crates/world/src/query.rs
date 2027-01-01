@@ -1,6 +1,6 @@
 //! Which components `World::each` hands out.
 use crate::column::{AnyColumn, Column};
-use crate::{Component, World};
+use crate::{Component, Entity, World};
 use std::any::TypeId;
 use std::marker::PhantomData;
 
@@ -184,4 +184,26 @@ tuples! {
     (A 0, B 1, C 2, D 3, E 4, F 5)
     (A 0, B 1, C 2, D 3, E 4, F 5, G 6)
     (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
+}
+
+/// One type of component of a world, see [`World::reading`].
+pub struct Reading<'w, T> {
+    pub(crate) world: &'w World,
+    pub(crate) column: Option<&'w Column<T>>,
+}
+
+impl<T> Clone for Reading<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Reading<'_, T> {}
+
+impl<'w, T: Component> Reading<'w, T> {
+    pub fn get(&self, entity: Entity) -> Option<&'w T> {
+        self.column?.get(entity.index).filter(|_| self.world.contains(entity))
+    }
+    pub fn has(&self, entity: Entity) -> bool {
+        self.get(entity).is_some()
+    }
 }

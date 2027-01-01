@@ -113,6 +113,23 @@ fn a_union_visits_each_match_once_and_respects_the_rest_of_the_query() {
 }
 
 #[test]
+fn a_reading_finds_what_the_world_finds() {
+    for mut world in [World::new(), World::sparse(Types::new())] {
+        let slots: Vec<_> = (0..130).map(|_| world.spawn_unnamed()).collect();
+        assert!(!world.reading::<Health>().has(slots[0]));
+        for i in [0, 63, 64, 129] {
+            world.insert(slots[i], Health(i as i32));
+        }
+        world.despawn(slots[63]);
+        let next = world.spawn_unnamed();
+        world.insert(next, Health(7));
+        let all = world.reading::<Health>();
+        assert!(slots.iter().chain([&next]).all(|one| all.get(*one) == world.get(*one)));
+        assert!(all.has(next) && !all.has(slots[63]) && all.has(slots[129]));
+    }
+}
+
+#[test]
 fn queries_take_what_they_name() {
     let mut world = sample();
     let mut seen = Vec::new();

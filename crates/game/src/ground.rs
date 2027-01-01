@@ -6,6 +6,8 @@ use agentengine_assets::Numbers;
 use agentengine_core::{Color, Fault, Result, Vec2, Vec3};
 use agentengine_land::{Around, DECALS, Decal, Mark, OnGround, Picture, Scatter, Terrain};
 use agentengine_reflect::{Reflect, StateHash, Value, closest};
+#[cfg(feature = "physics")]
+use agentengine_world::Reading;
 use agentengine_world::{Entity, World};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -81,22 +83,40 @@ pub(crate) fn settle_scenery(world: &mut World, library: &Library, scenes: &agen
 
 /// Whether the physics or a walk decides where it goes.
 pub fn moves(world: &World, entity: Entity) -> bool {
-    goes(world, entity, true)
+    Goes::of(world).goes(entity, true)
 }
 /// The same without what only the code moves, such as a platform.
 pub fn falls(world: &World, entity: Entity) -> bool {
-    goes(world, entity, false)
+    Goes::of(world).goes(entity, false)
 }
-fn goes(world: &World, entity: Entity, by_code: bool) -> bool {
+
+/// What says that the physics moves an entity.
+#[derive(Clone, Copy)]
+pub struct Goes<'w> {
     #[cfg(feature = "physics")]
-    {
-        use crate::physics::{Body, BodyKind, Character};
-        let goes = |body: &Body| body.kind == BodyKind::Dynamic || by_code && body.kind == BodyKind::Kinematic;
-        world.has::<Character>(entity) || world.get::<Body>(entity).is_some_and(goes)
-    }
+    characters: Reading<'w, crate::physics::Character>,
+    #[cfg(feature = "physics")]
+    bodies: Reading<'w, crate::physics::Body>,
     #[cfg(not(feature = "physics"))]
-    {
-        let _ = (world, entity, by_code);
+    nothing: std::marker::PhantomData<&'w World>,
+}
+#[cfg(feature = "physics")]
+impl<'w> Goes<'w> {
+    pub fn of(world: &'w World) -> Self {
+        Self { characters: world.reading(), bodies: world.reading() }
+    }
+    pub fn goes(&self, entity: Entity, by_code: bool) -> bool {
+        use crate::physics::{Body, BodyKind};
+        let goes = |body: &Body| body.kind == BodyKind::Dynamic || by_code && body.kind == BodyKind::Kinematic;
+        self.characters.has(entity) || self.bodies.get(entity).is_some_and(goes)
+    }
+}
+#[cfg(not(feature = "physics"))]
+impl<'w> Goes<'w> {
+    pub fn of(_: &'w World) -> Self {
+        Self { nothing: std::marker::PhantomData }
+    }
+    pub fn goes(&self, _: Entity, _: bool) -> bool {
         false
     }
 }

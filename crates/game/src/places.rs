@@ -1,6 +1,6 @@
 //! Where entities are between two ticks.
 use agentengine_core::Transform3D;
-use agentengine_world::{Entity, Transform, Transform2, World};
+use agentengine_world::{Entity, Reading, Transform, Transform2, World};
 use std::cell::Cell;
 
 /// The transforms of the tick before. Pictures of a window are drawn between two ticks, so that motion is
@@ -108,11 +108,14 @@ impl Places {
 
     /// Relative to the parent. `weight` goes from the tick before, 0, to the present one, 1.
     pub fn local(&self, world: &World, entity: Entity, weight: f64) -> Transform {
+        self.between(entity, world.get::<Transform>(entity).copied().unwrap_or_default(), weight)
+    }
+    /// Where it is if the world has it there now.
+    fn between(&self, entity: Entity, now: Transform, weight: f64) -> Transform {
         #[cfg(feature = "multiplayer")]
         if let Some(place) = self.display.as_ref().and_then(|p| p.space(entity, weight)) {
             return place;
         }
-        let now = world.get::<Transform>(entity).copied().unwrap_or_default();
         match Self::before(&self.space, entity) {
             Some(before) if weight < 1. && before != now => before.between(&now, weight),
             _ => now,
@@ -128,6 +131,10 @@ impl Places {
             Some(before) if weight < 1. && before != now => before.between(&now, weight),
             _ => now,
         }
+    }
+    /// [`global`](Self::global) for many of one picture.
+    pub fn of<'w>(&'w self, world: &'w World, weight: f64) -> Globals<'w> {
+        Globals { places: self, world, now: world.reading(), weight, parent: None, above: Vec::new() }
     }
     pub fn global(&self, world: &World, entity: Entity, weight: f64) -> Transform3D {
         let camera = self.camera.get();
@@ -145,6 +152,45 @@ impl Places {
             above = world.parent(parent);
         }
         place
+    }
+}
+
+/// See [`Places::of`]. Most parts of a thing come one after the other, and what is above them is the same.
+pub struct Globals<'w> {
+    places: &'w Places,
+    world: &'w World,
+    now: Reading<'w, Transform>,
+    weight: f64,
+    parent: Option<Entity>,
+    /// The places of the parent, of its parent and so on.
+    above: Vec<Transform3D>,
+}
+
+impl Globals<'_> {
+    fn local(&self, entity: Entity) -> Transform3D {
+        let now = self.now.get(entity).copied().unwrap_or_default();
+        self.places.between(entity, now, self.weight).matrix()
+    }
+    pub fn global(&mut self, entity: Entity) -> Transform3D {
+        let camera = self.places.camera.get();
+        let moved = |entity: Entity| camera.filter(|(own, _)| *own == entity).map(|(_, place)| place);
+        if let Some(place) = moved(entity) {
+            return place;
+        }
+        let parent = self.world.parent(entity);
+        if self.parent != parent {
+            let mut above = std::mem::take(&mut self.above);
+            above.clear();
+            let mut next = parent;
+            while let Some(one) = next {
+                let moved = moved(one);
+                above.push(moved.unwrap_or_else(|| self.local(one)));
+                next = self.world.parent(one).filter(|_| moved.is_none());
+            }
+            (self.parent, self.above) = (parent, above);
+        }
+        // In the same order as in `Places::global`, so that it is the same to the last digit.
+        self.above.iter().fold(self.local(entity), |place, above| *above * place)
     }
 }
 
@@ -168,4 +214,38 @@ fn entities_are_drawn_between_two_ticks_unless_they_were_put_somewhere() {
     let new = world.spawn("new");
     world.with(new, Transform::at(Vec3::UP));
     assert_eq!((new.index(), places.global(&world, new, 0.).origin), (0, Vec3::UP));
+}
+
+#[test]
+fn many_are_where_each_of_them_is() {
+    use agentengine_core::{Quat, Vec3};
+    use agentengine_world::Random;
+    let mut random = Random::new(4);
+    let (mut world, mut places) = (World::new(), Places::default());
+    let all: Vec<_> = (0..60).map(|_| world.spawn_unnamed()).collect();
+    for round in 0..40 {
+        for _ in 0..10 {
+            let (one, two) = (*random.pick(&all).unwrap(), *random.pick(&all).unwrap());
+            let mut any = || random.range(-2., 2.) as f32;
+            let (position, scale) = (Vec3::new(any(), any(), any()), Vec3::new(any(), any(), any()));
+            let rotation = Quat::from_axis_angle(Vec3::UP, f64::from(any()));
+            world.insert(one, Transform { position, rotation, scale });
+            // Two neighbours go to the same parent, and not all can be attached to each other.
+            let parent = random.chance(0.8).then_some(two);
+            for one in [one, all[(one.index() + 1) % all.len()]] {
+                let _ = world.attach(one, parent);
+            }
+        }
+        let camera = Transform3D { origin: Vec3::ONE, ..Transform3D::IDENTITY };
+        places.camera.set(random.chance(0.5).then(|| (all[round], camera)));
+        for weight in [0.3, 1.] {
+            let mut of = places.of(&world, weight);
+            for one in &all {
+                // As text, where 0 and -0 differ.
+                let (many, single) = (of.global(*one), places.global(&world, *one, weight));
+                assert_eq!(format!("{many:?}"), format!("{single:?}"), "{round}");
+            }
+        }
+        places.keep(Some(&world));
+    }
 }
