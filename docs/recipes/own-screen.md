@@ -50,7 +50,7 @@ agentengine run "step 2; expect world/look/post_process/numbers/width == 4; shot
 - `near(at, vec2f(4.0, 0.0))` is the `Pixel` four points to the right, `y` goes down. It reaches 64 points
   from the pixel that is drawn, also if you call it with what it gave.
 - `outline(at, 3.0)` is how much of a line lies here: around whatever stands before something else, and
-  thinner along each clear fold. 0 is no line. The faces of a round thing with few corners stay without lines.
+  thinner along each clear fold, from about 50 degrees. 0 is no line. The faces of a round thing have none between them.
 - A length in points looks the same in a small `shot` and on a large display. Let a pattern finer than `at.pixel` fade.
 - It comes after light, `bloom` and `lut`, and before `smoothing`, which so takes the steps out of your lines too. If it
   reads depth, `smoothing` is `best` unless the sky says otherwise. If you switch such a function on in play, in a scene

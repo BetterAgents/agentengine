@@ -51,5 +51,9 @@ fn ae_apart(at: Pixel, other: Pixel, points: f32) -> f32 {
     let off = abs(dot(way, at.normal));
     // It can be further away than asked, because there are only whole pixels.
     let beside = length(way - at.eye * dot(way, at.eye));
-    return smoothstep(0.55, 0.85, off / max(points * at.metres, beside));
+    // Something else behind it or before it: far out of the face for so small a step to the side.
+    let step = smoothstep(3.0, 5.0, off / max(points * at.metres, beside));
+    // A fold: no more than the sine of its angle, however slanted the face is that is seen. So a weak one, as between the
+    // faces of a round thing, has no line instead of one that breaks into dots.
+    return max(step, smoothstep(0.6, 0.85, off / max(length(way), 0.5 * points * at.metres)));
 }

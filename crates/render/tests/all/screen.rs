@@ -1,8 +1,8 @@
 //! A function of a game over the whole picture.
-use agentengine_core::{Color, Result, Transform3D, Vec3};
+use agentengine_core::{Basis, Color, Result, Transform3D, Vec3};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{
-    library::{Unshaded, cuboid},
+    library::{Unshaded, cuboid, sphere},
     *,
 };
 
@@ -156,6 +156,31 @@ fn an_outline_goes_around_a_thing_and_not_over_its_faces() -> Result<()> {
         assert_eq!(pixel(&ink, 32, 24), [255; 3]);
         stage.view.environment.screen = Some(screen("none"));
         assert!(stage.draw()?.iter().all(|pixel| pixel[..3] == [255; 3]), "a line without width");
+    }
+    Ok(())
+}
+
+/// Its faces meet at 30 degrees. Near its rim they are seen from the side, and there such a fold broke into dots.
+#[test]
+fn a_round_thing_has_a_line_around_it_and_a_box_one_along_its_corner() -> Result<()> {
+    let [width, height] = [320, 240];
+    for (mesh, turn, corner) in [(sphere(2., 6)?, 0.2, false), (cuboid(Vec3::new(2., 9., 2.))?, 0.785, true)] {
+        let mut stage = Stage::new(1, Smoothing::Samples, &[("ink", "return vec3f(1.0 - outline(at, 12.0));")])?;
+        stage.renderer.resize(width, height);
+        stage.scene = Scene::new();
+        let place = Transform3D { basis: Basis::from_axis_angle(Vec3::UP, turn), origin: Vec3::new(EAST, 0., -8.) };
+        stage.scene.add(Node::from(mesh).material(Material::new(Unshaded { albedo: Color::WHITE })).at(place));
+        stage.view.environment.screen = Some(screen("ink"));
+        let ink = stage.draw()?;
+        for y in (height / 2 - 30)..(height / 2 + 30) {
+            let dark: Vec<u32> = (0..width).filter(|x| ink[(y * width + x) as usize][0] < 200).collect();
+            let (first, last) = (dark[0], dark[dark.len() - 1]);
+            // Without the two lines at the border, each 3 pixels wide.
+            let inside: Vec<u32> = dark.iter().copied().filter(|x| *x > first + 4 && x + 4 < last).collect();
+            assert!(last - first > 60, "{y}: {dark:?}");
+            assert_eq!(!inside.is_empty(), corner, "{y}: {dark:?}");
+            assert!(inside.iter().all(|x| x.abs_diff(width / 2) < 4), "{y}: {dark:?}");
+        }
     }
     Ok(())
 }
