@@ -222,21 +222,21 @@ impl Physics {
         let near = self.parameters().prediction_distance();
         let state = &mut *self.state;
         let mut events = std::mem::take(&mut state.upcoming);
-        // Ground of many tiles is one thing for a game: who goes on from one to the next has not left it.
-        let pairs = |state: &State| -> BTreeSet<(Entity, Entity)> {
-            let all = state.touching.values().filter(|(a, b, _)| state.tiles.has(*a) || state.tiles.has(*b));
-            all.map(|(a, b, sensor)| Touch::of(*a, *b, *sensor).sorted()).map(|touch| (touch.a, touch.b)).collect()
-        };
-        let mut before = pairs(state);
-        before.extend(events.iter().filter_map(|event| match event {
-            Event::Leave(touch) => Some((touch.a, touch.b)),
-            _ => None,
-        }));
+        // An entity is one thing for a game. Who goes on from one tile of the ground to the next has not left it, and
+        // nobody lands on it when it gets another collider for its new shape.
+        let who = |touch: &Touch| (touch.a, touch.b, touch.sensor);
+        let touch = |&(a, b, sensor): &(u64, u64, bool)| who(&Touch::of(a, b, sensor).sorted());
+        let tiled = state.touching.values().filter(|(a, b, _)| state.tiles.has(*a) || state.tiles.has(*b));
+        let mut before: BTreeSet<_> = tiled.map(touch).collect();
         for (a, b, started) in listener.0.into_inner().unwrap_or_else(PoisonError::into_inner) {
             let key = key(a, b);
             if !started {
-                let gone = state.touching.remove(&key);
-                events.extend(gone.map(|(a, b, sensor)| Event::Leave(Touch::of(a, b, sensor).sorted())));
+                let Some((one, other, sensor)) = state.touching.remove(&key) else { continue };
+                let touch = Touch::of(one, other, sensor).sorted();
+                if !(state.colliders.contains(a) && state.colliders.contains(b)) {
+                    before.insert(who(&touch));
+                }
+                events.push(Event::Leave(touch));
                 continue;
             }
             let (Some(one), Some(other)) = (state.colliders.get(a), state.colliders.get(b)) else { continue };
@@ -253,16 +253,17 @@ impl Physics {
         if *limbs.get_or_insert_with(|| bodies.iter().any(|(_, body)| is_limb(body))) {
             state.limb_events(near, &mut events);
         }
-        let after = pairs(state);
-        events.retain(|event| match event {
-            Event::Leave(touch) => !after.contains(&(touch.a, touch.b)),
-            Event::Enter(touch) => !(after.contains(&(touch.a, touch.b)) && before.contains(&(touch.a, touch.b))),
-            Event::Broke { .. } => true,
-        });
+        if !before.is_empty() {
+            let goes_on: BTreeSet<_> = state.touching.values().map(touch).filter(|now| before.contains(now)).collect();
+            events.retain(|event| match event {
+                Event::Leave(touch) | Event::Enter(touch) => !goes_on.contains(&who(touch)),
+                Event::Broke { .. } => true,
+            });
+        }
         events.sort_by_key(|event| match event {
-            Event::Leave(touch) => (0, touch.a, touch.b),
-            Event::Enter(touch) => (1, touch.a, touch.b),
-            Event::Broke { joint } => (2, *joint, *joint),
+            Event::Leave(touch) => (0, touch.a, touch.b, touch.sensor),
+            Event::Enter(touch) => (1, touch.a, touch.b, touch.sensor),
+            Event::Broke { joint } => (2, *joint, *joint, false),
         });
         events.dedup_by(|next, last| match (next, last) {
             (Event::Leave(next), Event::Leave(last)) | (Event::Enter(next), Event::Enter(last)) => last.takes(next),

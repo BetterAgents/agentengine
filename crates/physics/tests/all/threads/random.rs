@@ -375,6 +375,41 @@ mod space {
         assert!(all.iter().all(|one| *one == all[0]), "{all:?}");
         assert!(all[0].0.contains("denom != 0.0"), "{all:?}");
     }
+
+    /// Without what made it panic the game goes on, and so does its save.
+    #[test]
+    fn a_shape_that_changed_before_a_panic_is_not_forgotten() {
+        let Space { mut world, mut physics, all } = stretched(&mut Random::new(1));
+        let bad: Vec<_> = all.iter().map(|it| world.remove::<Collider>(*it).unwrap()).collect();
+        let falls = world.remove::<Body>(all[1]).unwrap();
+        let floor = world.spawn("floor");
+        world.with(floor, Transform::at(Vec3::new(0., -0.5, 0.)));
+        world.with(floor, Collider::cuboid(Vec3::new(40., 1., 40.)).one_way());
+        let hull = |high: f32| {
+            let corner =
+                |i: u32| Vec3::new((i & 1) as f32 - 0.5, ((i >> 1 & 1) as f32 - 0.5) * high, (i >> 2) as f32 - 0.5);
+            Collider { friction: 0., ..Collider::hull((0..8).map(corner).collect()) }
+        };
+        let it = world.spawn("crate");
+        let slow = Body { velocity: Vec3::new(0.01, 0., 0.), can_sleep: false, ..Body::dynamic() };
+        world.with(it, Transform::at(Vec3::new(0., 0.5, 0.))).with(it, slow).with(it, hull(1.));
+        (0..33).for_each(|_| physics.step(&mut world));
+        world.with(it, hull(0.5)).with(all[1], falls);
+        all.iter().zip(bad).for_each(|(it, bad)| drop(world.insert(*it, bad)));
+        catch_unwind(AssertUnwindSafe(|| physics.step(&mut world))).unwrap_err();
+        all.iter().for_each(|it| assert!(world.despawn(*it)));
+        let (mut loaded, _) = agentengine_reflect::load::<Physics>(&agentengine_reflect::save(&physics)).unwrap();
+        let mut other = world.clone();
+        for step in 0..60 {
+            physics.step(&mut world);
+            loaded.step(&mut other);
+            assert_eq!(state_hash(&physics), state_hash(&loaded), "{step}");
+            // It falls at once, not only when it has moved on.
+            let fallen = 0.5 - world.get::<Transform>(it).unwrap().position.y;
+            assert!(step < 5 || fallen > 0.02, "{step}: {fallen}");
+        }
+        assert!((world.get::<Transform>(it).unwrap().position.y - 0.25).abs() < 0.01);
+    }
 }
 
 #[cfg(feature = "flat")]

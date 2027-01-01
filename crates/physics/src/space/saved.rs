@@ -586,6 +586,21 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_shape_is_in_the_save_until_the_next_step() {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        let it = world.spawn("it");
+        world.with(it, Collider::ball(1.));
+        physics.step(&mut world);
+        let size = |physics: &Physics| codec::encode(&physics.state.reshaped).len();
+        assert_eq!(size(&physics), 0);
+        world.insert(it, Collider::ball(2.));
+        physics.sync(&mut world);
+        assert_ne!(size(&physics), 0);
+        physics.step(&mut world);
+        assert_eq!(size(&physics), 0);
+    }
+
+    #[test]
     fn the_arena_and_saved_references_must_agree() {
         let (mut world, mut physics) = (World::new(), Physics::new());
         let floor = world.spawn("floor");
