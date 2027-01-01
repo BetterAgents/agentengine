@@ -204,3 +204,62 @@ fn a_place_under_ground_or_in_a_wall_is_buried_and_one_in_a_room_or_a_car_is_not
         assert_eq!(scene.physics.buried(place), is_in.then_some(thing), "{name}");
     }
 }
+
+/// A level that was mirrored as a whole: balls and boxes lie on its ground as on that of the level itself, and come through
+/// that of a model from below.
+#[test]
+fn bodies_stay_on_top_of_mirrored_ground() {
+    let (size, columns) = (Vec2::splat(20.), 11);
+    let heights: Vec<f32> =
+        (0..11 * 9).map(|i| ((i % 11) as f32 * 0.7).sin() * ((i / 11) as f32 * 1.1).cos() * 0.4).collect();
+    let mut wrong = Vec::new();
+    for signs in 0..8 {
+        let [x, y, z] = [1, 2, 4].map(|bit| if signs & bit == 0 { 1. } else { -1f32 });
+        for (is_model, is_part) in [(false, false), (false, true), (true, false), (true, true)] {
+            // Two of them are half a turn, with the open side of a model above.
+            if is_model && is_part && y < 0. && x * z < 0. {
+                continue;
+            }
+            let mut scene = Scene::new();
+            scene.physics.add_heights("hills", size, columns, &heights);
+            let shape = if is_model {
+                Shape::Model { name: "hills".into(), hull: false }
+            } else {
+                Shape::Heights { size, columns, heights: heights.clone() }
+            };
+            let mirrored = Transform { scale: Vec3::new(x, y, z), ..Transform::default() };
+            let land = scene.add("land", if is_part { at(0., 0., 0.) } else { mirrored }, None, shape.into());
+            if is_part {
+                let level = scene.world.spawn("level");
+                scene.world.with(level, mirrored).attach(land, Some(level)).unwrap();
+            }
+            let things: Vec<Entity> = (0..49)
+                .map(|i| {
+                    let place = at((i % 7) as f32 * 2.6 - 7.8, 2.5, (i / 7) as f32 * 2.6 - 7.8);
+                    let shape = if i % 2 == 0 { Collider::ball(0.3) } else { Collider::cuboid(Vec3::splat(0.5)) };
+                    scene.add(&format!("thing-{i}"), place, Some(Body::dynamic()), shape)
+                })
+                .collect();
+            // Whatever rolls over the edge of the ground falls beside it.
+            let mut through = std::collections::BTreeSet::new();
+            for _ in 0..300 {
+                scene.run(1);
+                let is_below = |at: Vec3| at.y < -0.5 && at.x.abs() < 9.5 && at.z.abs() < 9.5;
+                through.extend(things.iter().copied().filter(|thing| is_below(scene.place(*thing))));
+            }
+            let comes = scene.add("comes", at(1., -2., 1.), Some(Body::dynamic()), Collider::ball(0.2));
+            scene.world.get_mut::<Body>(comes).unwrap().velocity = Vec3::UP * 12.;
+            let highest = (0..40).fold(-2f32, |most, _| {
+                scene.run(1);
+                most.max(scene.place(comes).y)
+            });
+            if is_model && highest < 1. {
+                wrong.push(format!("{x} {y} {z}, part {is_part}: {highest} from below"));
+            }
+            if !through.is_empty() {
+                wrong.push(format!("{x} {y} {z}, model {is_model}, part {is_part}: {} of 49", through.len()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

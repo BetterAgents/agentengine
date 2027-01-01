@@ -140,7 +140,7 @@ pub struct Frame<'a> {
     /// dragged. Always zero for `shot`, and while the game stands still.
     pub motion: Vec2,
     /// Where the pointer is on the canvas, for [`ray`](Self::ray) and [`ground`](Self::ground).
-    pub(crate) pointer: Vec2,
+    pub(crate) pointer: Option<Vec2>,
     /// Where the scene is seen from: the [`Camera`](crate::Camera) of the world, or what you put here.
     pub eye: Option<Eye>,
     /// The [`Sky`] of the world, or what you put here.
@@ -205,21 +205,22 @@ impl Frame<'_> {
         self.world.map_or_else(Transform2::default, |world| self.places.flat(world, entity, self.weight))
     }
 
-    /// From the eye of this picture through the pointer into the scene: a point and a direction of length 1.
+    /// From the eye of this picture through the pointer into the scene: a point and a direction of length 1. `None`
+    /// while the mouse is outside of the window.
     pub fn ray(&self) -> Option<(Vec3, Vec3)> {
-        self.eye.as_ref().map(|eye| eye.ray(self.pointer, self.size))
+        Some(self.eye.as_ref()?.ray(self.pointer?, self.size))
     }
     /// The place on level ground of this height that is under the pointer in this picture, to show it there. What the
     /// player does with it is asked in [`Controls::ground`](crate::Controls::ground).
     pub fn ground(&self, height: f64) -> Option<Vec3> {
-        self.eye.as_ref()?.ground(self.pointer, self.size, height)
+        self.eye.as_ref()?.ground(self.pointer?, self.size, height)
     }
 
     /// The place of a flat world that is under the pointer in this picture, for a mark there or for
     /// [`cursor`](Self::cursor). In [`Game::controls`](crate::Game::controls) it is
     /// [`input.pointer2()`](crate::Controls::pointer2).
     pub fn pointer2(&self) -> Option<Vec2> {
-        Some(self.flat?.to_world(self.pointer))
+        Some(self.flat?.to_world(self.pointer?))
     }
 
     /// See the scene from here: the eye, what it looks at, and how much it sees from top to bottom in degrees.

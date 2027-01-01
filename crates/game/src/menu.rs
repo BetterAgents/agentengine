@@ -235,6 +235,7 @@ impl Menu {
                 return vec![Event::Pointer(*at), Event::Button { button: button_of(*button), down: *down }];
             }
             Input::Move { at, .. } => Event::Pointer(*at),
+            Input::Leave => Event::PointerLeft,
             Input::Wheel { delta, .. } => Event::Wheel(*delta),
             // A touchpad tells pixels.
             Input::Pan(delta) => Event::Wheel(*delta * 0.05),
@@ -698,6 +699,20 @@ mod tests {
         assert_eq!(seen(Menu::named("pad down", true), Some("sword")), None);
         let fault = CURSORS.draw(&host.menu, Some("swort")).unwrap_err();
         assert!(fault.to_string().contains("sword"), "{fault}");
+    }
+
+    #[test]
+    fn nothing_lies_under_a_mouse_that_has_left_the_window() {
+        let mut host = crate::host::Host::new(crate::session::Session::<Shop>::new(1, None, "".into()).unwrap());
+        host.session.send(Command::Open(true));
+        host.session.step();
+        host.describe_ui([1280, 720], true).unwrap();
+        let on_panel = Input::Move { at: Vec2::new(640., 360.), delta: Vec2::ZERO };
+        for (event, is_there) in [(on_panel.clone(), true), (Input::Leave, false), (on_panel, true)] {
+            host.menu.window(&host.session.controls, &event);
+            host.describe_ui([1280, 720], true).unwrap();
+            assert_eq!(CURSORS.draw(&host.menu, None).unwrap().is_some(), is_there, "{event:?}");
+        }
     }
 
     #[test]

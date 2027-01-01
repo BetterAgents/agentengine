@@ -535,6 +535,8 @@ pub struct Controls {
     /// The one that was used last.
     pad: u8,
     pointer: Vec2,
+    /// The mouse is outside of the window.
+    away: bool,
     motion: Vec2,
     /// The motion that the last tick has seen.
     turned: Vec2,
@@ -581,6 +583,7 @@ impl Controls {
             pads: BTreeMap::new(),
             pad: 0,
             pointer: Vec2::ZERO,
+            away: false,
             motion: Vec2::ZERO,
             turned: Vec2::ZERO,
             wheel: Vec2::ZERO,
@@ -714,10 +717,17 @@ impl Controls {
         }
     }
     /// The pointer on the canvas, from its upper left corner. In a split screen `input.player(2).pointer()` is on that of
-    /// their view. See [`Frame::size`](crate::Frame::size).
+    /// their view. See [`Frame::size`](crate::Frame::size). When the mouse leaves the window it stays where it was last.
     pub fn pointer(&self) -> Vec2 {
         self.hear(|heard| heard.pointer |= self.has_mouse());
         self.pointer
+    }
+    /// Whether the mouse is in the window, for what only looks at where it is, such as a mark under it or a camera that
+    /// moves at the edge: `if input.points() { .. }`. Something that is dragged out of the window is still dragged there,
+    /// and this is true until it is let go.
+    pub fn points(&self) -> bool {
+        // One that is captured is that of the game wherever it is.
+        self.captured || !self.away
     }
     /// The pointer in a flat world, seen as [`Frame::flat`](crate::Frame::flat) shows it.
     pub fn pointer_in(&self, center: Vec2, height: f64) -> Vec2 {
@@ -948,6 +958,11 @@ impl Controls {
     /// What the player uses, also when the interface takes it and the game never hears of it.
     pub(crate) fn notice(&mut self, event: &Input) {
         match event {
+            Input::Leave => self.away = true,
+            Input::Move { .. } | Input::Button { .. } => self.away = false,
+            _ => {}
+        }
+        match event {
             Input::Key { repeat: false, .. } | Input::Button { .. } => self.takes(None),
             // What is held on one that goes away comes up. Nobody has used it.
             Input::PadButton { pad, down: true, .. } => self.takes(Some(*pad)),
@@ -1118,6 +1133,7 @@ impl Controls {
     pub(crate) fn point(&mut self, at: Vec2) {
         self.motion += at - self.pointer;
         self.pointer = at;
+        self.away = false;
     }
     /// It was somewhere else only for a while, and that was no motion.
     #[cfg(not(feature = "packaged"))]
@@ -1306,6 +1322,34 @@ mod tests {
         assert!(keys.free("pad up") && !keys.free("pad left") && !keys.free("escape"));
         assert_eq!(keys.axes()["right"], ["a/d", "pad left x"]);
         assert_eq!((keys.axes()["lean"].len(), keys.actions()["menu"].len()), (1, 1));
+    }
+
+    #[test]
+    fn a_mouse_that_has_left_the_window_points_at_nothing() {
+        let mut c = controls();
+        let (at, left) =
+            (Vec2::new(40., 30.), |down| Input::Button { button: 1, down, at: Vec2::new(40., 30.), double: false });
+        assert!(c.points(), "nobody has said otherwise");
+        for (event, points) in [
+            (Input::Move { at, delta: Vec2::ZERO }, true),
+            (Input::Leave, false),
+            (left(true), true),
+            (left(false), true),
+            (Input::Leave, false),
+            (Input::Move { at, delta: Vec2::ZERO }, true),
+        ] {
+            c.notice(&event);
+            c.input(&event);
+            assert_eq!((c.points(), c.pointer()), (points, at), "{event:?}");
+        }
+        c.notice(&Input::Leave);
+        c.capture(true);
+        assert!(c.points());
+        c.capture(false);
+        assert!(!c.points());
+        // An agent points without a mouse.
+        c.point(Vec2::ONE);
+        assert!(c.points());
     }
 
     #[test]

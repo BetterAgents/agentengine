@@ -1,6 +1,7 @@
-//! The game of a player whose graphics card has stopped: kept as it was, and offered at the next start.
+//! The game of a player that ends without them, because the graphics card has stopped or there is no picture: kept as it was,
+//! and offered at the next start.
 //!
-//! The state is whole then, for no step uses the card. It is no saved game of the player: it lies beside their profile
+//! The state is whole then, for no step draws. It is no saved game of the player: it lies beside their profile
 //! under a name that no list shows and no [`Step::load`](crate::Step::load) reaches, and it is offered once. Only what a
 //! room was playing lies with the saved rooms, because the menu of the lobby is the way into one.
 use crate::any::AnyGame;
@@ -49,7 +50,7 @@ impl Place {
     }
 }
 
-/// What became of the game of somebody whose card has stopped.
+/// What became of the game of somebody whose window ends.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Kept {
     /// The next start offers it.
@@ -73,7 +74,37 @@ pub(crate) fn told(fault: &Fault, kept: &Result<Kept>) -> Fault {
     } else {
         "the graphics card has stopped, so the game had to end"
     };
-    let game = match kept {
+    let advice = if agentengine_gpu::is_full(fault) {
+        "Close other programs, or choose a lower quality in the settings of the game"
+    } else {
+        "If this comes back, install the newest driver of the graphics card"
+    };
+    Fault::new(cause).fix(format!("{}{advice}", said(kept)))
+}
+
+/// The same for what is not the fault of the card, and keeps its own cause.
+pub(crate) fn also(fault: Fault, kept: &Result<Kept>) -> Fault {
+    let mut fix = said(kept);
+    #[cfg(feature = "p2p")]
+    if *kept == Ok(Kept::AtHost) {
+        // It need not be there any more.
+        return fault;
+    }
+    if fix.is_empty() {
+        return fault;
+    }
+    if *kept == Ok(Kept::Offered) {
+        fix += "If it ends there again, begin as usual. ";
+    }
+    if !fault.fix.is_empty() {
+        fix += &format!("And {}", fault.fix);
+    }
+    Fault { fix: fix.trim_end().trim_end_matches('.').into(), ..fault }
+}
+
+/// What the player can do about it, in whole sentences.
+fn said(kept: &Result<Kept>) -> String {
+    match kept {
         Ok(Kept::Offered) => "Nothing is lost: start the game again, and it offers to go on from here. ".into(),
         #[cfg(feature = "p2p")]
         Ok(Kept::Room(name)) => {
@@ -84,13 +115,7 @@ pub(crate) fn told(fault: &Fault, kept: &Result<Kept>) -> Fault {
         Ok(Kept::State(file)) => format!("`--state {}` goes on from here. ", file.display()),
         Ok(Kept::Nothing) => String::new(),
         Err(why) => format!("Where you were could not be kept: {why}. "),
-    };
-    let advice = if agentengine_gpu::is_full(fault) {
-        "Close other programs, or choose a lower quality in the settings of the game"
-    } else {
-        "If this comes back, install the newest driver of the graphics card"
-    };
-    Fault::new(cause).fix(format!("{game}{advice}"))
+    }
 }
 
 /// For a box of the system, where whoever reads it knows nothing of a cause and its fix.
@@ -211,7 +236,7 @@ impl Offer {
             _ => format!("{} days ago", minutes / 1440),
         };
         format!(
-            "Your last game had to end while you played, {when}, because of the graphics card. It is still here.\n\n\
+            "Your last game had to end while you played, {when}. It is still here.\n\n\
              Enter, or the lower button of a gamepad: go on from there\n\
              Escape, or the right button: begin as usual"
         )
