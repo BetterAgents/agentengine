@@ -301,6 +301,22 @@ fn who_is_hidden_from_one_eye_is_seen_by_the_other() -> Result<()> {
 }
 
 #[test]
+fn a_window_that_steers_itself_has_one_part_for_all_views() -> Result<()> {
+    for (players, height) in [(2, 135), (4, 67)] {
+        let mut host = yard(players);
+        let world = &mut host.session.state.game.world;
+        let sky = world.find("sky").unwrap();
+        world.get_mut::<Sky>(sky).unwrap().render_least = 135;
+        for (steered, height) in [(1., height * 2), (0.5, height), (0.2, height)] {
+            host.show(&Shot { steered, ..Shot::new(SIZE) })?;
+            assert_eq!(host.lowest, Some(0.5));
+            assert_eq!(host.painter()?.drawn()["scene_size"][1], height, "{players} {steered}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_flat_game_is_divided_too() -> Result<()> {
     let mut host = place("flat", 3);
     let all = host.take(&Shot::new(SIZE))?;

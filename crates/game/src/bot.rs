@@ -44,14 +44,17 @@ pub(crate) struct Plan {
     pub push: Vec<(String, f64)>,
     pub click: Option<String>,
     pub wait: bool,
+    /// Moves of this game, with a name and the steps of a script.
+    pub tricks: Vec<(String, String)>,
 }
 impl Plan {
     /// Whether the game has said how, and not only where to.
     pub fn is_exact(&self) -> bool {
         !self.push.is_empty() || self.click.is_some() || self.wait
     }
+    /// Who only knows a trick does not know what to do.
     pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+        *self == Self { tricks: self.tricks.clone(), ..Self::default() }
     }
     /// Whether it has what the hands do, and no thinking is left. A click is not among it: that has no way to go.
     pub fn says_how(&self) -> bool {
@@ -184,7 +187,23 @@ impl Bot {
         }
         self.plan.go = last.or(self.plan.go);
     }
-    /// Press an action or a key, for as long as this is said.
+    /// Teach a move of this game that no single key does, by a name and the steps of a script: `press`, `hold`, `release`,
+    /// `axis` and `step`. Say how it goes, and not where: whoever comes no nearer to [`go`](Self::go) or
+    /// [`follow`](Self::follow) tries each one in its head, here and some steps away, and does the one that helps.
+    /// The last `step` goes on until it is over, such as the time to land.
+    ///
+    /// ```
+    /// # use agentengine_game::{Bot, prelude::*};
+    /// # fn playtest(bot: &mut Bot, exit: Vec2) {
+    /// bot.trick("slam", "press jump; step 16; press slam; step 40");
+    /// bot.go(exit);
+    /// # }
+    /// ```
+    pub fn trick(&mut self, name: &str, steps: &str) {
+        self.plan.tricks.push((name.split_whitespace().collect::<Vec<_>>().join(" "), steps.into()));
+    }
+    /// Press an action or a key, for as long as this is said. What the game asks only [`pressed`](crate::Controls::pressed)
+    /// for is pressed anew with each decision, as a strike is. What it asks [`held`](crate::Controls::held) for stays down.
     pub fn press(&mut self, name: &str) {
         self.plan.press.push(name.into());
     }

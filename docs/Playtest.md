@@ -123,7 +123,8 @@ ends as close to the goal as one can get, so that may be the middle of a fire.
 | `go(place)`, `follow(way)` | Be there. The bot finds out which keys bring it nearer |
 | `visit_cells()` | Walk to a random connected grid cell on a [map](../crates/game/Maps.md), return to the start and choose again |
 | `aim(place)` | The pointer goes there, or the view turns there. Bots aim beside, each as well as it can |
-| `press("strike")`, `push("right", 1)` | A key or an action, and an axis, for as long as it is said |
+| `press("strike")`, `push("right", 1)` | A key or an action, and an axis, for as long as it is said. What the game asks only `pressed` for is pressed anew with each decision, what it asks `held` for stays down |
+| `trick("slam", "press jump; step 16; press slam; step 40")` | A move of this game, for a place that walking does not lead to. See below |
 | `click("menu/start")` | A button, by its path as `ui` shows it |
 | `wait()` | Nothing, for example while it is the turn of somebody else |
 
@@ -131,6 +132,28 @@ A plan says what is to be done now, and not how well. Bots are late, press somet
 beginner answers after 14 ticks, a good player after 4. All of them know that and begin earlier: the plan is asked for
 the moment in which the hands follow. So the plan of a good player is enough for all three.
 `agentengine describe Bot` has all functions.
+
+### Teach them a move
+
+A bot finds out how to walk and to jump. It does not find a slam that breaks the floor, or a jump that has to follow a
+blow. Name such a move and write down its keys as the steps of a script, in each tick and before the goal:
+
+```rust
+# use agentengine_game::{Bot, prelude::*};
+# fn playtest(bot: &mut Bot, exit: Vec2) {
+bot.trick("slam", "press jump --for 18; step 16; press slam; step 50");
+bot.trick("rebound", "press slam; step 34; press jump --for 18; step 40");
+bot.go(exit);
+# }
+```
+
+Say how it goes, and not where. Who comes no nearer to the goal for 1.5 s tries each trick in its head: where it stands
+and some steps beside, at rest and with the keys that lead there. It does the one after which it comes nearest, and
+nothing if plain walking does as well. A trick goes to its end before the next decision, so let its last `step` last
+until the player has landed. The steps are `press KEY --for N`, `hold`, `release`, `axis NAME VALUE` and `step N`. The
+diary and the report name each trick that was done, and the script has its name as a comment.
+
+It thinks only some steps ahead. For a way that first leads far back, still tell it the next place on it.
 
 ## Watch one game
 
@@ -155,9 +178,21 @@ Worth a look   ticks 449, 655, 825, 1436, 1546, 2193
                .x/watch/one-good-1.png
 ```
 
-The picture shows these ticks side by side, as `film --whole --at` does. The same seed is the same game again, `--skill beginner` plays worse. What a
-line tells comes from `Game::playtest`, from what the game writes with `step.log`, and from the state: health, doors,
-pages, things that come and go, a player who comes no further. What else counts the game says itself:
+A line that ends in a reason is worth a look. Who stands for 3 s, or moves and comes no nearer for 10 s, tells where the
+plan goes, how far that is and what is in the way, or that the plan says nothing, waits or holds only a key. Who dies or
+is hurt tells what was there:
+
+```text
+    1071   0:18  0.1, 1.6, 59.2  no further for 29 s: the plan goes to 12.0, -4.4, 11 away, and it comes no nearer: `gate` is in the way after 1.6
+    1436   0:24  55.2, 4.3       dies, 0.4 from `thorn-3`
+```
+
+`at` is what it touched, and `from` is only the nearest thing of the game that can be seen: it may not be the cause.
+
+The picture shows these ticks side by side, as `film --whole --at` does. The same seed is the same game again,
+`--skill beginner` plays worse. What a line tells comes from `Game::playtest`, from what the game writes with `step.log`, and
+from the state: health, doors, pages, things that come and go, a player who comes no further. What else counts the game
+says itself:
 
 ```rust,ignore
 if self.boss.is_awake() {

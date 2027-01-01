@@ -7,7 +7,8 @@ way out and levels that nobody can win, each with a script that shows it, and te
 a good player win.
 
 What counts as won says `fn playtest`, which a new game has. A bot finds by itself how to walk. Where that is not
-enough, tell it what a player would want now: here the nearest coin, in a fight the nearest foe and `bot.press("strike")`.
+enough, tell it what a player would want now: here the nearest coin, in a fight the nearest foe and `bot.press("strike")`, which strikes again and again. A move that no
+single key does, such as a slam, has a name and its keys: `bot.trick("slam", "press jump; step 16; press slam; step 40")`.
 
 ```rust
 // In place of `bot.score(self.taken);`:

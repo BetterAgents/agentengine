@@ -3,17 +3,18 @@
 use super::archive::{Archive, Grid, Key, Node, Seen};
 use super::explore::{Explorer, ask, plan};
 use super::heads::Task as Attempt;
-use super::moves::{Move, Name};
+use super::moves::{Move, Name, read};
 use super::policy::is_menu;
 use super::runner::{Moment, Played};
 use super::sense::{Code, Id};
+use super::why::{self, By, Stands, Stood};
 use super::{HashMap, HashSet};
 use crate::bot::Plan;
 use crate::game::{Game, Mouse};
 use agentengine_core::{Fault, Result, Vec2, Vec3};
 use agentengine_reflect::closest;
-use agentengine_world::Random;
-use std::collections::BinaryHeap;
+use agentengine_world::{Entity, Random};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -88,6 +89,13 @@ pub const SKILLS: [Skill; 3] = [
     },
 ];
 
+#[derive(Clone, Debug)]
+pub struct Death {
+    pub level: usize,
+    pub at: Vec3,
+    pub by: Option<By>,
+}
+
 /// How one of them has played.
 #[derive(Clone, Debug, Default)]
 pub struct Run {
@@ -98,8 +106,8 @@ pub struct Run {
     /// The bots had no more time. It counts for nothing.
     pub cut: bool,
     pub ticks: u32,
-    /// The level and the place of each.
-    pub deaths: Vec<(usize, Vec3)>,
+    /// The level and the place of each, and what was there.
+    pub deaths: Vec<Death>,
     pub died: u32,
     pub score: Option<f64>,
     pub progress: Option<f64>,
@@ -112,6 +120,10 @@ pub struct Run {
     pub values: Vec<(String, f64)>,
     /// The game has said what to do, at least once.
     pub planned: bool,
+    /// Where it stood for the longest time and could not come to its goal.
+    pub stood: Option<Stood>,
+    /// How often it did each trick that the game has taught it.
+    pub tricks: BTreeMap<Name, u32>,
     /// All that the hands did, only for the best game of each bot.
     pub moves: Vec<Move>,
 }
@@ -818,20 +830,50 @@ fn go_on(way: &[Point], ticks: u32) -> Vec<Move> {
 struct Walk {
     /// How much nearer the best try has brought it in one tick.
     fast: f64,
+    /// Whether one of the last tries has.
+    gets_on: bool,
     /// Axes, and the way that they led to.
     ways: Vec<(Vec<(Name, f64)>, Vec3)>,
+    /// The same as long as nothing was in the way.
+    free: Vec<(Vec<(Name, f64)>, Vec3)>,
     /// Where and when somebody has decided the last time.
     last: Option<(Vec3, u64)>,
     /// What the plan wanted to be pressed then.
     press: Vec<String>,
+    /// A goal, the nearest that somebody has come to it, and when.
+    least: Option<(Vec3, f64, u64)>,
+    /// So often no trick has helped since, and when it tried them the last time.
+    vain: u32,
+    tried: u64,
 }
 impl Walk {
+    /// How near it has come to this goal, and for how many ticks it has come no nearer.
+    fn waits(&mut self, at: Vec3, goal: Vec3, tick: u64) -> (f64, u64) {
+        let far = at.distance_to(goal);
+        match self.least.as_mut().filter(|(own, ..)| own.distance_to(goal) < 1.) {
+            Some((_, least, since)) if far > *least - NEARER => (*least, tick.saturating_sub(*since)),
+            _ => {
+                (self.least, self.vain) = (Some((goal, far, tick)), 0);
+                (far, 0)
+            }
+        }
+    }
     fn learn(&mut self, one: &Move, way: Vec3) {
         if one.axes.is_empty() {
             return;
         }
         self.ways.retain(|(axes, _)| *axes != one.axes);
         self.ways.push((one.axes.clone(), way));
+        match self.free.iter_mut().find(|(axes, _)| *axes == one.axes) {
+            Some((_, known)) if way.length() < known.length() * 0.5 => {}
+            Some((_, known)) => *known = way,
+            None => self.free.push((one.axes.clone(), way)),
+        }
+    }
+    /// How directly these axes lead there when nothing is in the way, from -1 to 1.
+    fn leads(&self, axes: &[(Name, f64)], way: Vec3) -> f64 {
+        let free = self.free.iter().find(|(own, _)| own == axes).map_or(Vec3::ZERO, |(_, way)| *way);
+        free.dot(way) / free.length().max(1e-3) / way.length().max(1e-3)
     }
     /// Whether what the hands do brings it about as near as anything could, and it is not there yet.
     fn goes_well(&mut self, at: Option<Vec3>, goal: Vec3, tick: u64) -> bool {
@@ -857,6 +899,16 @@ const SEEN: u32 = 36;
 const PATIENCE: u32 = 420;
 /// After so many ticks without any effect somebody presses a key again.
 const IDLE: u32 = 40;
+/// So often somebody looks which axes only turn the view, until it believes that all of them do.
+const VIEWS: u32 = 3;
+/// A key is held for so many ticks to hear whether the game then asks for it to be let go.
+const HELD: u32 = 3;
+/// Who has come no nearer to a goal for so many ticks tries the tricks of the game.
+const WALKS: u64 = 90;
+/// By less than this nobody has come nearer.
+const NEARER: f64 = 0.3;
+/// For so many ticks somebody thinks of how it goes on after a trick.
+const AFTER: u32 = 60;
 /// What a death costs, in ticks.
 const DEATH: f64 = 1500.;
 
@@ -877,6 +929,14 @@ pub struct Play<'a, G: Game> {
     since: u32,
     /// The rest of a learned turn that the hands are in.
     turn: Vec<Move>,
+    /// The tricks that the game teaches, as it has written them and as moves. And whether the turn is one of them.
+    tricks: (Vec<(String, String)>, Vec<(Name, Vec<Move>)>),
+    is_trick: bool,
+    /// Keys that the game has asked to be held, or let go, and those of which it is known.
+    holds: BTreeSet<String>,
+    asked: BTreeSet<String>,
+    /// How often it has looked which axes turn the view.
+    looked: u32,
     /// Keys that load a level, and then also those that open a page. Nobody tries those in the head.
     slow: Vec<String>,
     knows_pages: bool,
@@ -917,6 +977,11 @@ impl<'a, G: Game> Play<'a, G> {
             given,
             since,
             turn,
+            tricks: Default::default(),
+            is_trick: false,
+            holds: BTreeSet::new(),
+            asked: BTreeSet::new(),
+            looked: 0,
             least: f64::MAX,
             last: seen.clone(),
             kind,
@@ -947,8 +1012,12 @@ impl<'a, G: Game> Play<'a, G> {
     pub fn again(&mut self, seen: Seen) -> &mut Self {
         self.over = (seen.said.won == Some(true), seen.said.lost == Some(true));
         self.last = seen;
-        self.turn.clear();
+        self.end_turn();
         self
+    }
+    fn end_turn(&mut self) {
+        self.turn.clear();
+        self.is_trick = false;
     }
 
     /// Play on from the present state, up to the end or for so many ticks.
@@ -959,6 +1028,7 @@ impl<'a, G: Game> Play<'a, G> {
         let first = play.last.said.deaths.unwrap_or(0);
         let mut trail = 0;
         let mut level = explorer.shared.level(explorer.runner.game(), 1);
+        let (mut stands, mut trod) = (Stands::default(), VecDeque::new());
         while run.ticks < limit {
             if until.is_some_and(|until| Instant::now() > until) {
                 run.cut = true;
@@ -988,7 +1058,7 @@ impl<'a, G: Game> Play<'a, G> {
             let mistake = explorer.policy.random.chance(skill.mistakes);
             if mistake {
                 next = play.other(&play.last, &hands, &mut explorer.policy.random);
-                play.turn.clear();
+                play.end_turn();
             }
             if next.act.is_some() {
                 played.clear();
@@ -1015,6 +1085,9 @@ impl<'a, G: Game> Play<'a, G> {
                 explorer.shared.ticks.fetch_add(done.ticks.into(), std::sync::atomic::Ordering::Relaxed);
                 ends |= done.broken.is_some() || done.quit;
             }
+            for name in played.iter().filter_map(|one| one.trick.as_ref()) {
+                *run.tricks.entry(name.clone()).or_default() += 1;
+            }
             run.moves.extend(played.iter().cloned());
             if let Some(mut follower) = explorer.follower.take() {
                 if !follower(&played, &explorer.runner, play.planned) {
@@ -1025,10 +1098,19 @@ impl<'a, G: Game> Play<'a, G> {
             play.hands = played.pop().unwrap_or_default();
             let now = explorer.look_well()?;
             let deaths = now.said.deaths.unwrap_or(0).saturating_sub(first);
-            if deaths > run.died {
-                run.died = deaths;
-                run.deaths.extend(before.map(|at| (level, at)));
+            let lost = now.said.lost == Some(true) && run.deaths.is_empty();
+            if deaths > run.died || lost {
+                let by = before.and_then(|at| play.killer(explorer, &now, trod.front().copied(), at));
+                run.deaths.extend(before.map(|at| Death { level, at, by }));
             }
+            run.died = run.died.max(deaths);
+            // Half a second of its way.
+            trod.extend(before);
+            while trod.len() as u32 * skill.every.max(1) > 30 {
+                trod.pop_front();
+            }
+            let (game, at) = (explorer.runner.game(), now.place);
+            stands.look(run.ticks, at, || why::goal(game, at?), || why::stands(game, play.me(explorer, &now), at?));
             let key = explorer.grid.key(&now);
             *play.been.entry((key.page, key.place)).or_default() += 1;
             if run.ticks >= trail {
@@ -1061,8 +1143,6 @@ impl<'a, G: Game> Play<'a, G> {
             play.last = now;
             play.go_on(is_new, run.ticks - began, &mut explorer.policy.random);
             if run.lost {
-                let new = run.deaths.is_empty();
-                run.deaths.extend(before.filter(|_| new).map(|at| (level, at)));
                 run.died = run.died.max(1);
             }
             if run.won && !play.over.0 || run.lost && !play.over.1 || ends {
@@ -1070,7 +1150,22 @@ impl<'a, G: Game> Play<'a, G> {
             }
         }
         run.planned = play.planned;
+        run.stood = stands.all.into_iter().filter(Stood::is_fault).max_by_key(|one| one.until - one.tick);
+        for (name, _) in &play.tricks.1 {
+            run.tricks.entry(name.clone()).or_default();
+        }
         Ok(run)
+    }
+
+    /// Whom the keys move.
+    fn me(&self, explorer: &Explorer<G>, seen: &Seen) -> Option<Entity> {
+        let who = explorer.shared.who.read().ok();
+        seen.said.player.or_else(|| who?.as_ref()?.0.entity(explorer.runner.game().world()?))
+    }
+    /// What has killed somebody who was there a moment ago, as far as one can see it.
+    fn killer(&self, explorer: &Explorer<G>, now: &Seen, from: Option<Vec3>, at: Vec3) -> Option<By> {
+        let (game, me) = (explorer.runner.game(), self.me(explorer, now));
+        why::killer(game, &explorer.eyes.own, me, from, at)
     }
 
     /// Nobody tries the same for ever: what does not work is left for later. And what was left before is taken up again
@@ -1078,7 +1173,7 @@ impl<'a, G: Game> Play<'a, G> {
     fn go_on(&mut self, is_new: bool, ticks: u32, random: &mut Random) {
         let left = self.worth.left(&self.last, &self.given).unwrap_or(f64::MAX);
         if is_new {
-            self.turn.clear();
+            self.end_turn();
         }
         if is_new || left < self.least - 30. {
             (self.least, self.since) = (left, 0);
@@ -1148,8 +1243,11 @@ impl<'a, G: Game> Play<'a, G> {
         let mut way = self.plan_for(explorer, self.last.place);
         self.planned |= !way.is_empty();
         // Only somebody who gets on can tell which axes have a part in it.
-        if way.go.is_some() && self.views.is_none() && self.walk.fast > 0. {
-            self.views = Some(self.views(explorer));
+        if way.go.is_some() && self.views.is_none() && self.walk.gets_on {
+            self.looked += 1;
+            // Where keys walk, no axis ever leads anywhere.
+            let all = || (self.looked >= VIEWS).then(|| self.last.heard.axes.iter().cloned().collect());
+            self.views = self.views(explorer).or_else(all);
         }
         self.is_there = false;
         if way.says_how() {
@@ -1182,7 +1280,7 @@ impl<'a, G: Game> Play<'a, G> {
                 explorer.runner.back_to(&from);
             }
         }
-        self.decide_with(explorer, hands, &way)
+        self.decide_with(explorer, hands, &way, delay)
     }
 
     fn plan_for(&mut self, explorer: &mut Explorer<G>, at: Option<Vec3>) -> Plan {
@@ -1207,14 +1305,69 @@ impl<'a, G: Game> Play<'a, G> {
         }
         self.last = seen.clone();
         let own = Move::default();
-        self.decide_with(explorer, hands.unwrap_or(&own), &plan).ok()
+        let hands = hands.unwrap_or(&own);
+        if !self.is_trick {
+            let one = self.decide_with(explorer, hands, &plan, 0).ok()?;
+            if !self.is_trick {
+                return Some(one);
+            }
+            // It was thought out for hands that follow later.
+            self.turn.insert(0, Move { ticks: self.skill.late.max(1), ..hands.after() });
+        }
+        let one = self.turn.remove(0);
+        self.is_trick = !self.turn.is_empty();
+        Some(one)
     }
 
-    fn decide_with(&mut self, explorer: &mut Explorer<G>, hands: &Move, plan: &Plan) -> Result<Move> {
+    /// Whether a key that the plan presses has to stay down. A bow that is being drawn is asked for only then.
+    fn learn_holds(&mut self, explorer: &mut Explorer<G>, plan: &Plan) {
+        for name in &plan.press {
+            if self.holds.contains(name) || !self.last.heard.actions.contains(name) || !self.asked.insert(name.clone())
+            {
+                continue;
+            }
+            let from = explorer.runner.moment();
+            explorer.runner.play(&Move { held: vec![name.as_str().into()], ..Move::wait(HELD) });
+            self.holds.extend(explorer.runner.heard().holds);
+            explorer.runner.back_to(&from);
+        }
+    }
+
+    /// The hands follow after `delay` ticks.
+    fn decide_with(&mut self, explorer: &mut Explorer<G>, hands: &Move, plan: &Plan, delay: u32) -> Result<Move> {
         let seen = self.last.clone();
+        self.holds.extend(seen.heard.holds.iter().cloned());
+        self.learn_holds(explorer, plan);
+        let steers = |name: &String| explorer.runner.host.session.controls.steers(name);
+        let is_tap =
+            |name: &&String| seen.heard.actions.contains(*name) && !self.holds.contains(*name) && !steers(name);
+        let taps: Vec<String> = plan.press.iter().filter(is_tap).cloned().collect();
+        let with = |one: Move, plan: &Plan, aim: Option<Vec2>| with(one, plan, &taps, aim);
+        if self.tricks.0 != plan.tricks {
+            let known = learned(explorer, &plan.tricks).inspect_err(|fault| {
+                if let Ok(mut wrong) = explorer.shared.wrong.lock() {
+                    wrong.get_or_insert_with(|| fault.clone());
+                }
+            })?;
+            self.tricks = (plan.tricks.clone(), known);
+        }
         let from = explorer.runner.moment();
         if !plan.is_empty() && plan.go.is_none() {
-            self.turn.clear();
+            self.end_turn();
+        }
+        // Who waits does not try to come nearer.
+        let goal = plan.go.filter(|_| !plan.wait && plan.click.is_none()).zip(seen.place);
+        let nears = goal.map(|(goal, at)| self.walk.waits(at, goal, explorer.runner.tick()));
+        if nears.is_none() {
+            self.walk.least = None;
+        }
+        // Whoever has begun a trick does it to its end.
+        if self.is_trick {
+            self.turn = split(&self.turn, delay).1;
+            self.is_trick = !self.turn.is_empty();
+            if self.is_trick {
+                return Ok(hands.after());
+            }
         }
         if let Some(widget) = &plan.click {
             return Ok(Move::click(&widget.as_str().into(), self.skill.every));
@@ -1228,6 +1381,16 @@ impl<'a, G: Game> Play<'a, G> {
                 return Ok(Move { held: Vec::new(), ticks: 2, ..one });
             }
             return Ok(one);
+        }
+        if let Some((goal, at)) = plan.go.zip(seen.place).filter(|_| !self.tricks.1.is_empty()) {
+            let (least, since) = nears.unwrap_or_default();
+            let since = since.min(explorer.runner.tick().saturating_sub(self.walk.tried));
+            // The longer nothing helps, the less often it thinks about it.
+            if since >= WALKS * u64::from(1 + self.walk.vain.min(7) / 2)
+                && self.try_tricks(explorer, hands, (goal, goal - at), least)?
+            {
+                return Ok(hands.after());
+            }
         }
         // What the plan wants no more is let go.
         let press = std::mem::replace(&mut self.walk.press, plan.press.clone());
@@ -1318,6 +1481,7 @@ impl<'a, G: Game> Play<'a, G> {
         if way.is_some() {
             // What was quick once is not for ever: a slope, mud, a fight.
             self.walk.fast = f64::max(best, self.walk.fast * 0.9);
+            self.walk.gets_on = best > 0.;
         }
         let mut best = ends.first().map_or(0, |(_, i, _)| *i);
         // Whoever has learned it does not jump where nobody can land.
@@ -1348,6 +1512,91 @@ impl<'a, G: Game> Play<'a, G> {
             *self.pressed.entry(name.clone()).or_default() += 1;
         }
         Ok(self.level(one, plan))
+    }
+
+    /// Somebody who comes no nearer to a place does the trick after which it comes nearest, if one helps at all. Each is
+    /// tried where it stands and a little before and behind, at rest and with the keys that lead there.
+    fn try_tricks(
+        &mut self,
+        explorer: &mut Explorer<G>,
+        hands: &Move,
+        (goal, way): (Vec3, Vec3),
+        least: f64,
+    ) -> Result<bool> {
+        let (from, before) = (explorer.runner.moment(), self.last.clone());
+        explorer.runner.play_all(&self.meanwhile(hands, self.skill.late.max(1)));
+        let soon = Arc::new(explorer.runner.moment());
+        explorer.runner.back_to(&from);
+        // All ways to walk, those first that lead there.
+        let is_view = |axis: &&String| self.views.as_ref().is_none_or(|views| !views.contains(axis));
+        let axes = before
+            .heard
+            .axes
+            .iter()
+            .filter(is_view)
+            .flat_map(|axis| [1., -1.].map(|by| vec![(axis.as_str().into(), by)]));
+        let mut sides: Vec<Vec<(Name, f64)>> = axes.collect();
+        sides.sort_by(|a, b| self.walk.leads(b, way).total_cmp(&self.walk.leads(a, way)));
+        sides.truncate(4);
+        let walk = |axes: &Vec<(Name, f64)>, ticks: u32| Move { axes: axes.clone(), ticks, ..Move::default() };
+        // First where it stands, and the longer nothing helps, the farther away.
+        let begins: Vec<Option<Move>> = match self.walk.vain % 4 {
+            0 => vec![None],
+            far => {
+                let long = [2, 1, 0].map(|i| (3 * far - i) * 8);
+                sides.iter().flat_map(|side| long.map(|ticks| Some(walk(side, ticks)))).collect()
+            }
+        };
+        // The turn, and how somebody would walk on after it.
+        let mut turns: Vec<(Vec<Move>, Move)> = Vec::new();
+        let rest = [Vec::new()];
+        for (name, moves) in &self.tricks.1 {
+            for begin in &begins {
+                for side in if sides.is_empty() { &rest[..] } else { &sides[..sides.len().min(2)] } {
+                    for axes in [&rest[0], side] {
+                        // What the trick itself moves stays as it is.
+                        let goes = |one: &Move| {
+                            let free = axes.iter().filter(|(name, _)| !one.axes.iter().any(|(own, _)| own == name));
+                            Move { axes: one.axes.iter().chain(free).cloned().collect(), ..one.clone() }
+                        };
+                        let mut turn: Vec<Move> = begin.iter().cloned().chain(moves.iter().map(goes)).collect();
+                        turn[begin.iter().len()].trick = Some(name.clone());
+                        turns.push((turn, walk(side, AFTER)));
+                    }
+                }
+            }
+        }
+        // Whoever comes as near without one needs none.
+        let long = |turn: &(Vec<Move>, Move)| turn.0.iter().map(|one| one.ticks).sum::<u32>() + AFTER;
+        let longest = turns.iter().map(long).max().unwrap_or_default();
+        let plain = turns.len();
+        turns.extend(sides.iter().take(2).map(|side| (Vec::new(), walk(side, longest))));
+        let desk = explorer.heads.clone();
+        let all = |(turn, then): &(Vec<Move>, Move)| turn.iter().chain([then]).cloned().collect();
+        desk.ask(turns.iter().map(|turn| Attempt { from: soon.clone(), moves: all(turn), well: false }));
+        let pace = if self.worth.pace > 0. { self.worth.pace } else { 10. };
+        let mut best = ((least - NEARER) * pace, None);
+        for i in 0..turns.len() {
+            let Some((after, _)) = desk.answer(explorer, i)? else { continue };
+            let value = self.value(explorer, &after, Some(goal), &before);
+            if i >= plain {
+                if value - NEARER * pace <= best.0 {
+                    best = (value, None);
+                }
+            } else if value < best.0 {
+                best = (value, Some(i));
+            }
+        }
+        explorer.runner.back_to(&from);
+        // It has time to come nearer with it, or to see that it does not.
+        self.walk.tried = explorer.runner.tick();
+        let Some(best) = best.1 else {
+            self.walk.vain += 1;
+            return Ok(false);
+        };
+        self.turn = turns.swap_remove(best).0;
+        self.is_trick = true;
+        Ok(true)
     }
 
     /// The buttons of a menu. Those that were not pressed in this run come first.
@@ -1400,8 +1649,9 @@ impl<'a, G: Game> Play<'a, G> {
     }
 
     /// Axes that turn only the view: they do something, and make no difference to where somebody comes, neither alone nor
-    /// with one of the others.
-    fn views(&self, explorer: &mut Explorer<G>) -> Vec<String> {
+    /// with one of the others. `None` while none of them leads anywhere, such as when somebody talks: then the keys to walk
+    /// would look the same, and nobody would use them ever again.
+    fn views(&self, explorer: &mut Explorer<G>) -> Option<Vec<String>> {
         let axes = &self.last.heard.axes;
         let from = explorer.runner.moment();
         let mut goes = |hands: &[(&String, f64)]| {
@@ -1428,7 +1678,8 @@ impl<'a, G: Game> Play<'a, G> {
             }
             turns
         };
-        axes.iter().filter(|axis| is_view(axis)).cloned().collect()
+        let views: Vec<String> = axes.iter().filter(|axis| is_view(axis)).cloned().collect();
+        (views.len() < axes.len()).then_some(views)
     }
     /// Whoever goes to a place does not need those, and would look at the sky all the way.
     fn level(&self, mut one: Move, plan: &Plan) -> Move {
@@ -1471,14 +1722,35 @@ impl<'a, G: Game> Play<'a, G> {
     }
 }
 
-/// What the plan of the game adds to a move.
-fn with(mut one: Move, plan: &Plan, aim: Option<Vec2>) -> Move {
+/// The tricks of a game as moves. A name that nobody knows is told before anybody tries it.
+fn learned<G: Game>(explorer: &Explorer<G>, tricks: &[(String, String)]) -> Result<Vec<(Name, Vec<Move>)>> {
+    let mut controls = explorer.runner.host.session.controls.clone();
+    let mut learn = |name: &str, steps: &str| {
+        let moves = read(steps)?;
+        for one in &moves {
+            one.held.iter().chain(&one.taps).try_for_each(|name| controls.hold(name, None))?;
+            one.axes.iter().try_for_each(|(name, value)| controls.push(name, Some(*value)))?;
+        }
+        Ok((Name::from(name), moves))
+    };
+    let told = |name: &str, fault: Fault| Fault { cause: format!("trick `{name}`: {}", fault.cause), ..fault };
+    let all = tricks.iter().map(|(name, steps)| learn(name, steps).map_err(|fault| told(name, fault)));
+    all.filter(|one| one.as_ref().is_ok_and(|(_, moves)| !moves.is_empty()) || one.is_err()).collect()
+}
+
+/// What the plan of the game adds to a move. What it only asks to be pressed, `taps`, goes down anew each time.
+fn with(mut one: Move, plan: &Plan, taps: &[String], aim: Option<Vec2>) -> Move {
     for (axis, value) in &plan.push {
         one.axes.retain(|(name, _)| **name != **axis);
         one.axes.push((axis.as_str().into(), *value));
     }
     for name in &plan.press {
-        if !one.held.iter().any(|own| **own == **name) {
+        if taps.contains(name) {
+            one.held.retain(|own| **own != **name);
+            if !one.taps.iter().any(|own| **own == **name) {
+                one.taps.push(name.as_str().into());
+            }
+        } else if !one.held.iter().any(|own| **own == **name) {
             one.held.push(name.as_str().into());
         }
     }

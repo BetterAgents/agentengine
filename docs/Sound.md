@@ -32,6 +32,9 @@ surface = "wood"                                   # Whoever has `sounds` walks 
 **Several files for one name.** `bark` is `bark.ogg`, or `bark-1.ogg`, `bark-2.ogg` and so on. They take turns by
 chance, none comes twice in a row, and the order is the same in each run.
 
+In a [split screen](recipes/split-screen.md) each sound comes once, as the nearest of the players hears it, through
+walls too. There it takes no way around corners, and `doppler` and `late` rest.
+
 ## Hear a sound through a door
 
 The first scene of a new game has `hearing = { doors = true }`. In an older game write it on the sky. Leave `walls` on.
@@ -124,8 +127,6 @@ nobody hears last. Of each kind it tells 40, and `more` says how many it leaves 
 
 What the list does not tell:
 
-- In a split screen each sound comes once, as the nearest of the players hears it, without a way around corners, the
-  Doppler effect or the delay of what is far away.
 - That no voice is free is only known in a window with sound. Without one, more than 96 loops near the ear are the sign.
 - A short sound and a spoken line leave the list after a second, also while they go on. So does an entity that is gone.
 - A tick begins 24 short sounds at most, and those beyond are listed as if they played.

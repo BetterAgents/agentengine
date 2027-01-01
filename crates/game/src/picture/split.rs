@@ -248,6 +248,7 @@ impl Composer {
             settled: shot.settled,
             own,
             weight: shot.weight,
+            lowest: panes.iter().filter_map(|pane| pane.picture.lowest).reduce(f64::max),
             time: panes.first().map_or(0., |pane| pane.picture.time),
             images,
             faults,

@@ -20,7 +20,7 @@ pub type Walls<'a> = &'a dyn Fn(Vec3, Vec3, bool) -> Option<Wall>;
 pub type Hits<'a> = &'a dyn Fn(Vec3, Vec3, f32, bool) -> Option<Hit>;
 
 /// The physics can be any part of the state, or a part of one.
-pub(super) fn each(game: &dyn Reflect, mut ask: impl FnMut(&dyn Reflect)) {
+pub(crate) fn each(game: &dyn Reflect, mut ask: impl FnMut(&dyn Reflect)) {
     game.each_part(&mut |part| {
         ask(part.item);
         // A world exposes all its entities and the physics all its contacts. Neither

@@ -66,6 +66,7 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | Reflections of a room | `ReflectionProbe` | `ReflectionProbe` | `mirror_room = { size = [8, 4, 8] }` in the middle of it | `room-mirrors` |
 | Clouds and their shadows | `VolumetricClouds`, a light cookie | A sky shader | `sky.cover = { amount, size, height, shade, draw = true }` | `cloud-shadows` |
 | Draw fewer pixels and enlarge them | Render Scale, Upscaling Filter | `scaling_3d_scale` | `sky.render_height = 1080` | `slow-frame` |
+| Fewer pixels only while the card is too slow | Dynamic Resolution | | `sky.render_least = 720` | `slow-frame` |
 | Bloom, grading, grain | Post-processing Volume | `WorldEnvironment`: glow, adjustments | `sky = { tone, bloom, lut, grain }` | `film-look` |
 | Blur before and behind | Depth of Field | `CameraAttributes`: DOF | `camera = { lens = 85, focus = "player", aperture = 1.4 }` | `blurred-background` |
 | Mist and beams of light | Local Volumetric Fog | Volumetric fog, `FogVolume` | `sky.air = {}`, and `air = {}` for one place | `beams-of-light` |

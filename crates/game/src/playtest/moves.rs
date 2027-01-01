@@ -1,6 +1,7 @@
 //! What the hands of a bot do for some ticks, and the same as steps of a script.
 use crate::critic::alone::quoted;
-use agentengine_core::Vec2;
+use agentengine_core::{Fault, Result, Vec2};
+use agentengine_reflect::closest;
 use agentengine_ui::Act;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -19,6 +20,8 @@ pub struct Move {
     pub point: Option<Vec2>,
     /// What is done to a widget before all of that.
     pub act: Option<(Name, Act)>,
+    /// A trick of the game that begins with this.
+    pub trick: Option<Name>,
     pub ticks: u32,
 }
 
@@ -48,6 +51,7 @@ impl Move {
         self.taps.is_empty()
             && self.point.is_none()
             && self.act.is_none()
+            && self.trick.is_none()
             && self.axes == hands.axes
             && self.held == hands.held
     }
@@ -63,6 +67,9 @@ pub fn script(moves: &[Move]) -> String {
         }
         if waits > 0 {
             let _ = writeln!(out, "step {waits}");
+        }
+        if let Some(name) = &one.trick {
+            let _ = writeln!(out, "# {name}");
         }
         let mut steps: Vec<String> = Vec::new();
         for (name, _) in hands.axes.iter().filter(|(name, _)| !one.axes.iter().any(|(own, _)| own == name)) {
@@ -95,6 +102,74 @@ pub fn script(moves: &[Move]) -> String {
         let _ = writeln!(out, "step {waits}");
     }
     out
+}
+
+/// In ticks. Somebody thinks a trick through many times.
+const LONGEST: u32 = 600;
+
+/// The moves of a trick, from the steps of a script. In the end all is let go.
+pub fn read(text: &str) -> Result<Vec<Move>> {
+    const STEPS: [&str; 5] = ["press", "hold", "release", "axis", "step"];
+    let (mut all, mut hands) = (Vec::new(), Move::default());
+    for step in text.split([';', '\n']).map(str::trim).filter(|step| !step.is_empty()) {
+        let wrong = |cause: String| Fault::new(cause).fix("such as `press jump; step 16; press slam; step 30`");
+        let (word, rest) = step.split_once(' ').unwrap_or((step, ""));
+        if !STEPS.contains(&word) {
+            let fix = closest(word, STEPS.into_iter());
+            return Err(Fault::new(format!("a trick has no step `{word}`")).fix(fix));
+        }
+        let (name, number) = match word {
+            "step" => ("", rest),
+            "axis" => rest.rsplit_once(' ').unwrap_or((rest, "")),
+            _ => rest.split_once(" --for ").unwrap_or((rest, "1")),
+        };
+        let number = number.trim().parse::<f64>();
+        let number = number.map_err(|_| wrong(format!("`{step}` needs a number at its end")))?;
+        let name: Name = name.trim().trim_matches('"').into();
+        if name.is_empty() && word != "step" {
+            return Err(wrong(format!("`{step}` needs the name of a key or an action")));
+        }
+        let ticks = number.clamp(1., 3600.) as u32;
+        match word {
+            "hold" if !hands.held.contains(&name) => hands.held.push(name),
+            "hold" => {}
+            "release" => hands.held.retain(|own| *own != name),
+            "axis" => {
+                hands.axes.retain(|(own, _)| *own != name);
+                hands.axes.extend((number != 0.).then_some((name, number)));
+            }
+            "press" if ticks == 1 => all.push(Move { taps: vec![name], ticks, ..hands.clone() }),
+            "press" => {
+                let mut one = Move { ticks, ..hands.clone() };
+                one.held.push(name);
+                all.push(one);
+            }
+            _ => all.push(Move { ticks, ..hands.clone() }),
+        }
+    }
+    let ticks: u32 = all.iter().map(|one| one.ticks).sum();
+    if ticks > LONGEST {
+        let fix = "say only how the move goes, and where to with `bot.go`";
+        return Err(Fault::new(format!("a trick of {ticks} ticks is longer than {LONGEST}")).fix(fix));
+    }
+    // All that is down at the end comes up.
+    if all.last().is_some_and(|one| !one.held.is_empty() || !one.axes.is_empty()) {
+        all.push(Move::wait(1));
+    }
+    Ok(all)
+}
+
+#[test]
+fn a_trick_is_read_as_a_script_is_played() {
+    let text = "axis walk 1; press jump; step 16; hold mouse left; press slam --for 3; release mouse left; step 9";
+    let moves = read(text).unwrap();
+    // One more to let the axis go.
+    assert_eq!(moves.iter().map(|one| one.ticks).sum::<u32>(), 1 + 16 + 3 + 9 + 1);
+    assert_eq!(read(&script(&moves)).unwrap().iter().map(|one| one.ticks).sum::<u32>(), 30);
+    assert_eq!(script(&read(&script(&moves)).unwrap()), script(&moves));
+    for (text, says) in [("jmup", "no step `jmup`"), ("step", "a number"), ("press", "the name of a key")] {
+        assert!(read(text).unwrap_err().cause.contains(says), "{text}");
+    }
 }
 
 #[test]

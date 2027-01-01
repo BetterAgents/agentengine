@@ -7,7 +7,7 @@ use super::explore::{Explorer, Follower, Root, Shared, plan};
 use super::heads::{Closing, Heads};
 use super::moves::{Move, script};
 use super::player;
-use super::report::{clock, counted, spots, table};
+use super::report::{clock, counted, spots, stood, table, tricks};
 use super::runner::Runner;
 use super::skill::{Play, Run, SKILLS, Worth, skill, split};
 use super::{Ground, Options, ground, rooted, together};
@@ -633,8 +633,8 @@ impl<G: Game> Job<'_, G> {
             let mut parts: Vec<String> = Vec::new();
             let died = spots(own);
             if !died.is_empty() {
-                let of: usize = died.iter().map(|(_, count)| count).sum();
-                let all = died.iter().take(3).map(|(at, count)| format!("{} ({count} of {of})", show(*at)));
+                let of: usize = died.iter().map(|one| one.count).sum();
+                let all = died.iter().take(3).map(|one| format!("{} ({} of {of})", one.place(), one.count));
                 // Whoever comes in last in a race is not dead.
                 let is = if of > lost.len() { "dies" } else { "loses" };
                 parts.push(format!("{is} at {}", all.collect::<Vec<_>>().join("; ")));
@@ -659,13 +659,16 @@ impl<G: Game> Job<'_, G> {
             if !parts.is_empty() {
                 text.push(format!("  {name}: {}", parts.join(", ")));
             }
+            text.extend(stood(own).map(|(line, _)| format!("  {line}")));
+            text.extend(tricks(own).map(|line| format!("  {line}")));
             let mut row = counted(own);
             row["name"] = name.as_str().into();
             row["scene"] = json!(kind.scene);
             row["skill"] = SKILLS[kind.skill].name.into();
             row["set"] = kind.sets.iter().map(|(path, value)| (path.clone(), Value::from(value.as_str()))).collect();
             row["seeds"] = json!({"won": won, "lost": lost, "late": late});
-            row["died"] = died.iter().map(|(at, count)| json!({"at": [at.x, at.y, at.z], "times": count})).collect();
+            row["died"] =
+                died.iter().map(|one| json!({"at": one.at.to_array(), "times": one.count, "by": one.by})).collect();
             data.push(row);
         }
         for (fault, seed) in faults.into_inner().unwrap_or_default() {
