@@ -201,16 +201,30 @@ impl Member {
 pub(super) struct Server<G: Multiplayer> {
     pub room: Authority<G>,
     members: BTreeMap<PeerId, Member>,
+    /// Held as long as the room, so that no other copy of the game is the same player. The voice takes it over.
+    #[cfg_attr(not(feature = "voice"), allow(dead_code, reason = "it is only held"))]
+    pub(super) profile: Option<(Result<profile::Profile>, [u8; 32])>,
     #[cfg(feature = "voice")]
     pub(super) voice: Option<Box<Hosting>>,
 }
 impl<G: Multiplayer> Server<G> {
-    pub fn new(room: Authority<G>) -> Self {
+    pub fn new(room: Authority<G>, profile: Option<(Result<profile::Profile>, [u8; 32])>) -> Self {
         Self {
             room,
+            profile,
             members: BTreeMap::new(),
             #[cfg(feature = "voice")]
             voice: None,
+        }
+    }
+    fn who(&self, id: PeerId, key: &[u8; 32]) -> Who {
+        let who = Who::of(self.room.salt(), key);
+        // A copy of the folder of the host. Nobody has the same character twice, so this one is somebody new. With
+        // voice they cannot stay, for each key is in a roster once.
+        if self.room.players[&HOST].who == who {
+            Who::of(self.room.salt(), blake3::hash(&id.to_le_bytes()).as_bytes())
+        } else {
+            who
         }
     }
     pub fn route(&self, id: PeerId) -> Option<RouteStats> {
@@ -239,7 +253,14 @@ impl<G: Multiplayer> Server<G> {
         for _ in 1..PLAYERS {
             let Some(pipe) = node.poll()? else { break };
             let id = self.room.next();
-            self.room.reserve(id)?;
+            let who = self.who(id, &pipe.remote_key());
+            // The line of somebody who comes back is often still open here, because nobody has closed it.
+            let again = self.room.players.iter().find(|(_, player)| player.who == who).map(|(&id, _)| id);
+            if let Some(old) = again {
+                let fault = Fault::new(format!("player {old} has joined again as player {id}"));
+                self.disconnect(old, log, Some(fault.fix("play on in the newer connection")))?;
+            }
+            self.room.reserve(id, who)?;
             let mut member = Member {
                 pipe,
                 waiting: None,
@@ -351,7 +372,7 @@ mod tests {
     fn early_input_cannot_bypass_admission_validation_or_a_change_of_control() -> Result {
         let mut play = crate::Play::<Line>::new(7)?;
         let mut room = Authority::new(&play.host.session)?;
-        room.reserve(2)?;
+        room.reserve(2, Who(2))?;
         let mut early = Vec::new();
         let mut send =
             |room: &mut Authority<Line>, packet: Vec<u8>| read_inputs(room, 2, &mut early, || Some(packet.clone()));

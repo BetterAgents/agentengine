@@ -3,6 +3,7 @@ use super::Room;
 use super::*;
 #[cfg(feature = "mods")]
 pub(super) mod coded;
+mod crew;
 mod crowds;
 mod figures;
 #[cfg(feature = "p2p")]

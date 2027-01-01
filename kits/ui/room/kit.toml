@@ -1,5 +1,5 @@
-about = "A room menu for one to eight players. Start alone, host or paste a private invitation. Shows the local player, the number connected, the route and the round trip. Lets the host copy or revoke invitations."
-tags = ["multiplayer", "p2p", "lobby", "network", "invite", "lan", "co-op", "host", "join"]
+about = "A room menu for one to eight players. Start alone, host, go on with a saved room, share a game that was played alone or paste a private invitation. Shows the local player, the number connected, the route and the round trip. Lets the host copy or revoke invitations."
+tags = ["multiplayer", "p2p", "lobby", "network", "invite", "lan", "co-op", "host", "join", "continue", "save"]
 world = "any"
 features = ["p2p"]
 use = """
@@ -11,6 +11,8 @@ fn main() {
 
 // Run the game twice with cargo run. Host on This computer, copy an invitation, then join
 // from the clipboard in the other window. Each invitation admits one guest within two minutes.
+// What step.save writes in a room is in the menu the next time. Who comes back is told by
+// net::Multiplayer::joined_as.
 // To play over a LAN choose the LAN interface at each end. For internet play build both games
 // with AGENTENGINE_RELAY set to the same trusted HTTPS iroh relay URL. A direct path lets the
 // other player see your address. Choose the relay-only route on both computers to avoid that.

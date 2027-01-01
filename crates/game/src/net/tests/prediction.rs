@@ -912,6 +912,11 @@ fn a_root_that_gets_two_markers_in_a_running_room_is_left_out_until_it_has_one()
     room.hold(2, "right")?.step(1)?.release(2, "right")?.step(12)?;
     assert_eq!((motor(&room, 2).x, motor(&room, HOST).x), (1, 1));
     assert_eq!(told(&room, &["stone has both network markers"])?, 1);
+    // A saved game can have it too, and nobody can take it out of there.
+    let save = room.peer(HOST)?.save_bytes();
+    let mut next = NetPlay::<Track>::host_from(Play::new(7)?, &save)?;
+    next.step(1)?;
+    assert_eq!(told(&next, &["stone has both network markers"])?, 1);
     room.player(HOST)?.game_mut().world.remove::<Cargo>(stone);
     room.step(12)?;
     both[0].1 = room.id(stone).unwrap();

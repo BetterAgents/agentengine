@@ -13,8 +13,9 @@ pub struct Joining<G: Multiplayer> {
     pipe: Option<Pipe>,
     staged: Option<(u32, Client<G>, Session<G>, Option<String>)>,
     since: Instant,
-    #[cfg(feature = "voice")]
     profile: Option<Result<profile::Profile>>,
+    #[cfg(feature = "voice")]
+    talks: bool,
 }
 impl<G: Multiplayer> Joining<G> {
     pub(super) fn new(
@@ -35,14 +36,16 @@ impl<G: Multiplayer> Joining<G> {
         let _plain = agentengine_core::table::Scope::enter(None);
         let plan = Plan::<G>::of()?;
         let identity = identity::of(scene, &plan, content);
+        let (profile, seed) = profile::Profile::enter(G::NAME, folder, player)?;
         #[cfg(not(feature = "voice"))]
-        let node = Node::join(route, identity, pass)?;
+        let node = Node::join_as(route, identity, pass, seed)?;
         #[cfg(feature = "voice")]
-        let (node, profile) = if identity::settings::<G>(&own.plain).voice.on {
-            let (profile, seed) = profile::Profile::enter(G::NAME, folder, player)?;
-            (Node::join_voice(route, identity, pass, Some(seed))?, Some(profile))
+        let talks = identity::settings::<G>(&own.plain).voice.on;
+        #[cfg(feature = "voice")]
+        let node = if talks {
+            Node::join_voice(route, identity, pass, Some(seed))?
         } else {
-            (Node::join(route, identity, pass)?, None)
+            Node::join_as(route, identity, pass, seed)?
         };
         Ok(Self {
             node: Some(node),
@@ -52,8 +55,9 @@ impl<G: Multiplayer> Joining<G> {
             pipe: None,
             staged: None,
             since: Instant::now(),
+            profile: Some(profile),
             #[cfg(feature = "voice")]
-            profile,
+            talks,
         })
     }
     /// Returns a room exactly once, after the host has confirmed the same baseline.
@@ -108,12 +112,15 @@ impl<G: Multiplayer> Joining<G> {
             {
                 return Err(malformed());
             }
-            let (_, mut client, session, note) = self.staged.take().ok_or_else(malformed)?;
+            let (_, mut client, mut session, note) = self.staged.take().ok_or_else(malformed)?;
             client.timing = Timing::with_lead(lead);
+            let mut profile = self.profile.take();
+            if let Some(Err(fault)) = &profile {
+                session.fault(fault);
+            }
             #[cfg(feature = "voice")]
-            let voice = self
-                .profile
-                .take()
+            let voice = profile
+                .take_if(|_| self.talks)
                 .map(|profile| Box::new(Listening::new(client.id, &session.settings.voice, profile, pipe.voice())));
             let guest = Guest {
                 pipe: self.pipe.take().ok_or_else(malformed)?,
@@ -125,6 +132,7 @@ impl<G: Multiplayer> Joining<G> {
                 elapsed: 0,
                 heard: Instant::now(),
                 resets: 0,
+                _profile: profile.take().and_then(Result::ok),
                 #[cfg(feature = "voice")]
                 voice,
             };
@@ -144,6 +152,8 @@ pub(super) struct Guest<G: Multiplayer> {
     pub roster: Vec<PeerId>,
     pub stats: RouteStats,
     pub resets: u64,
+    /// Held as long as the room, so that no other copy of the game is the same player.
+    _profile: Option<profile::Profile>,
     next: u64,
     elapsed: u64,
     heard: Instant,

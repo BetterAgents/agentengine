@@ -1,5 +1,5 @@
 //! A client-local menu. The engine owns the connection and keeps invitations out of game state.
-use agentengine_game::net::{Lobby, LobbyAction as Action, LobbyStage as Stage, PLAYERS};
+use agentengine_game::net::{Lobby, LobbyAction as Action, LobbyStage as Stage, PLAYERS, SavedRoom};
 use agentengine_game::prelude::*;
 use agentengine_game::ui::{Align, Icon};
 
@@ -26,6 +26,17 @@ pub fn draw(ui: &mut Ui, room: &Lobby) -> Option<Action> {
             }
             if ui.id("host").primary().icon_before(Icon::Plus).button("Host a room").clicked() {
                 next = Some(Action::Host);
+            }
+            if !room.saves.is_empty() {
+                ui.caption("Go on with a saved game:");
+                ui.id("saves").max_height(132).gap(6).scroll(|ui| {
+                    for (place, one) in room.saves.iter().enumerate() {
+                        ui.id(place).disabled(!one.saved.fault.is_empty()).icon_before(Icon::Right);
+                        if ui.button(title(one)).clicked() {
+                            next = Some(Action::Continue(place));
+                        }
+                    }
+                });
             }
             if ui.id("join").icon_before(Icon::Key).button("Join from clipboard").clicked() {
                 next = Some(Action::Join);
@@ -85,4 +96,17 @@ pub fn draw(ui: &mut Ui, room: &Lobby) -> Option<Action> {
         }
     });
     next
+}
+
+/// `The ridge, 12 min ago`. The level is what the game has saved with `step.save_with`, else it is the name.
+fn title(one: &SavedRoom) -> String {
+    let level = one.saved.about["level"].as_str().unwrap_or(&one.saved.name);
+    let ago = match one.saved.ago / 60. {
+        _ if one.saved.when <= 0. => String::new(),
+        minutes if minutes < 1. => ", just now".into(),
+        minutes if minutes < 60. => format!(", {minutes:.0} min ago"),
+        minutes if minutes < 1440. => format!(", {:.0} h ago", minutes / 60.),
+        minutes => format!(", {:.0} d ago", minutes / 1440.),
+    };
+    format!("{level}{}{ago}", if one.solo { " (solo)" } else { "" })
 }

@@ -20,7 +20,7 @@ default = ["remote", "physics", "physics-flat", "multiplayer"]
 # The protocol and tests in one process. No sockets.
 multiplayer = ["dep:agentengine-net"]
 # Explicit host and join with an authenticated peer connection.
-p2p = ["multiplayer", "agentengine-net/p2p", "dep:blake3"]
+p2p = ["multiplayer", "agentengine-net/p2p", "dep:blake3", "dep:getrandom"]
 voice = ["multiplayer", "dep:agentengine-voice", "agentengine-net/voice", "dep:getrandom"]
 mods = ["dep:agentengine-mods", "dep:blake3", "dep:semver", "agentengine-core/table-scopes"]
 mods-fast = ["mods", "agentengine-mods/mods-fast"]

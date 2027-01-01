@@ -1,7 +1,8 @@
 //! Exercise the menu without a network, an invitation or clipboard access.
 use crate::kit::room;
-use agentengine_game::net::{Lobby, LobbyAction as Action, LobbyStage as Stage};
+use agentengine_game::net::{Lobby, LobbyAction as Action, LobbyStage as Stage, SavedRoom};
 use agentengine_game::prelude::*;
+use agentengine_game::{Saved, reflect::json};
 
 #[derive(Clone, Reflect)]
 pub struct Demo {
@@ -66,6 +67,18 @@ impl Game for Demo {
             route: if self.lan { "Local network" } else { "This computer" }.into(),
             notice: self.notice.clone(),
             controls: self.controls,
+            saves: [("The far islands", 26. * 60., false), ("Harbour", 3. * 86400., true)]
+                .map(|(level, ago, solo)| SavedRoom {
+                    saved: Saved {
+                        name: level.into(),
+                        about: json!({"level": level}),
+                        when: 1.,
+                        ago,
+                        ..Saved::default()
+                    },
+                    solo,
+                })
+                .into(),
             ..Lobby::default()
         };
         match self.stage {
@@ -88,7 +101,7 @@ impl Game for Demo {
             send.push(match action {
                 Action::NextRoute => Choice::Route,
                 Action::Solo => Choice::Solo,
-                Action::Host => Choice::Host,
+                Action::Host | Action::Continue(_) => Choice::Host,
                 Action::Join => Choice::Join,
                 Action::Copy => Choice::Copy,
                 Action::Controls => Choice::Controls,
@@ -114,6 +127,9 @@ fn room_controls_leave_movement_keys_to_the_game() -> Result {
     assert!(!play.game().controls);
     play.click("session/leave")?.step(1);
     assert_eq!(play.game().stage, 0);
+    play.click("room/saves/1")?.step(1);
+    assert_eq!(play.game().stage, 2);
+    play.click("session/leave")?.step(1);
     play.click("room/join")?.step(1);
     assert_eq!(play.game().stage, 3);
     play.check()

@@ -12,6 +12,16 @@ fn identity() -> Identity {
     Identity { game: [1; 32], protocol: 1, rate: 60, scene: [2; 32], schema: [3; 32], content: [4; 32], rules: [5; 32] }
 }
 
+#[test]
+fn a_player_has_the_same_key_only_in_one_game() -> Result {
+    let seed = Some(invite::random()?);
+    let public = |game, seed| Identity { game: [game; 32], ..identity() }.key(seed).map(|secret| secret.public());
+    assert_eq!(public(1, seed)?, public(1, seed)?);
+    assert_ne!(public(1, seed)?, public(2, seed)?);
+    assert_ne!(public(1, None)?, public(1, None)?);
+    Ok(())
+}
+
 async fn until<T>(mut get: impl FnMut() -> Result<Option<T>>) -> Result<T> {
     timeout(Duration::from_secs(12), async {
         let mut tick = tokio::time::interval(Duration::from_millis(3));

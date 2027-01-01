@@ -1,7 +1,7 @@
 //! One endpoint per room. The transport can make progress between frames. Only the game thread
 //! creates replicas, samples input, admits members and advances the simulation.
 use super::{
-    HOST, InputStats, Multiplayer, NetId, PLAYERS, PeerId, Plan, PredictionStats, Receipt, Timing, Wire, messages,
+    HOST, InputStats, Multiplayer, NetId, PLAYERS, PeerId, Plan, PredictionStats, Receipt, Timing, Who, Wire, messages,
     room::{Authority, Client, Line, Outgoing, absent},
 };
 use crate::{args::Args, files::Files, host::Host, session::Session};
@@ -27,7 +27,6 @@ mod media;
 mod page;
 #[cfg(feature = "voice")]
 mod permissions;
-#[cfg(feature = "voice")]
 mod profile;
 mod same_mods;
 pub(crate) use page::Page;
@@ -317,15 +316,26 @@ impl<G: Multiplayer> Room<G> {
         route: Route,
         play: bool,
     ) -> Result<Self> {
-        Self::host_for(
-            folder.as_ref(),
-            seed,
-            scene,
-            route,
-            play,
-            #[cfg(any(feature = "voice", feature = "mods"))]
-            None,
-        )
+        Self::host_for(folder.as_ref(), seed, scene, route, play, None, None)
+    }
+    /// Go on with a saved game, as [`save_bytes`](Self::save_bytes) or [`Step::save`](crate::Step::save) has written it in a room or in
+    /// the game alone. Everybody who was in it has left, and the host is told by [`joined_as`](Multiplayer::joined_as) who
+    /// comes back. `scene` is the one in which guests start the game, as in [`host_in`](Self::host_in).
+    pub fn host_from(
+        folder: impl AsRef<std::path::Path>,
+        save: &[u8],
+        scene: Option<&str>,
+        route: Route,
+        play: bool,
+    ) -> Result<Self> {
+        Self::host_for(folder.as_ref(), 0, scene, route, play, None, Some(save))
+    }
+    /// The world with who is in it, for [`host_from`](Self::host_from). Only the host has all of it.
+    pub fn save_bytes(&self) -> Result<Vec<u8>> {
+        if !self.connection.is_host() {
+            return Err(Fault::new("a guest has only a partial view").fix("save on the host"));
+        }
+        Ok(self.host.session.save())
     }
     fn host_for(
         folder: &std::path::Path,
@@ -333,7 +343,8 @@ impl<G: Multiplayer> Room<G> {
         scene: Option<&str>,
         route: Route,
         play: bool,
-        #[cfg(any(feature = "voice", feature = "mods"))] player: Option<&std::path::Path>,
+        player: Option<&std::path::Path>,
+        save: Option<&[u8]>,
     ) -> Result<Self> {
         let identity::Setup { plain, modded, content } = identity::open::<G>(folder)?;
         // Both sides describe the messages with the tables of the plain game.
@@ -346,6 +357,9 @@ impl<G: Multiplayer> Room<G> {
         let mut session =
             Session::<G>::from_base(seed, scene, Default::default(), settings, base, Files::none(), Vec::new())?;
         session.keep_apart();
+        // What it saves never replaces a game alone.
+        let saves = session.saves.borrow().of_room();
+        session.saves = crate::saves::shared(saves);
         #[cfg(feature = "mods")]
         {
             session.mods.borrow_mut().shown = player.and_then(|file| file.parent()).map(Into::into);
@@ -353,25 +367,39 @@ impl<G: Multiplayer> Room<G> {
             let _tables = session.base().tables();
             (&mut session as &mut Session<dyn crate::any::AnyGame>).start_code(true);
         }
+        if let Some(save) = save {
+            session.load(save)?;
+            // The file of somebody who develops the game can have what a player has kept.
+            session.keep_apart();
+        }
         if let Some(note) = &note {
             session.note(note);
         }
-        let mut room = Authority::new(&session)?;
-        if !play {
-            room.dedicated();
+        // That of a `NetPlay` has no salt.
+        let crew = session.room.get_or_insert_default();
+        if crew.salt.is_empty() {
+            crew.salt = blake3::Hash::from(profile::random()?).to_hex().to_string();
         }
-        let identity = identity::of(scene, &room.plan, content);
-        let server = Server::new(room);
+        let salt = crew.salt.clone();
+        let plan = Plan::<G>::of()?;
+        let identity = identity::of(scene, &plan, content);
+        let profile = play.then(|| profile::Profile::enter(G::NAME, folder, player)).transpose()?;
+        if let Some((Err(fault), _)) = &profile {
+            session.fault(fault);
+        }
+        let who = profile.as_ref().map(|(_, seed)| Ok::<_, Fault>(Who::of(&salt, &identity.public_key(*seed)?)));
+        let room = Authority::open(&session, who.transpose()?)?;
+        let server = Server::new(room, profile);
         #[cfg(not(feature = "voice"))]
         let node = Node::listen(route, identity)?;
         #[cfg(feature = "voice")]
         let (node, server) = if session.settings.voice.on {
-            let profile = play.then(|| profile::Profile::enter(G::NAME, folder, player)).transpose()?;
+            let mut server = server;
+            let profile = server.profile.take();
             let node = Node::listen_voice(route, identity, profile.as_ref().map(|(_, seed)| *seed), play)?;
             let switch = node.switch().ok_or_else(malformed)?;
             let settings = &session.settings.voice;
             let local = profile.map(|(profile, _)| Chat::new(HOST, settings, profile, switch.voice()));
-            let mut server = server;
             server.voice = Some(Box::new(server::Hosting::new(switch, local, settings.line.is_some())));
             (node, server)
         } else {
@@ -570,7 +598,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let session = Session::<Line>::new(7, None, dir.path().to_owned())?;
         let mut room = Authority::new(&session)?;
-        room.reserve(2)?;
+        room.reserve(2, Who(2))?;
         assert!(room.receive(2, &[]).is_err());
         assert!(room.request(2, &[]).is_err());
         let view = room.outgoing(&session, 2, true)?;

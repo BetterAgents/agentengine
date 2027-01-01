@@ -1,7 +1,7 @@
 use super::crowd::{Load, Watch};
 use super::messages::{self, Emitted, Inbox, Requests};
 use super::replicate::{HEAD, Objects, PART, Projection, Replica, Space};
-use super::{HOST, Multiplayer, PLAYERS, PeerId, Plan, Wire};
+use super::{HOST, Multiplayer, PLAYERS, PeerId, Plan, Who, Wire, crew::Crew};
 use super::{
     motion::{self, OwnerMotion},
     present::Presentation,
@@ -40,6 +40,7 @@ pub(super) struct Player<G: Multiplayer> {
     pace: Pace,
     changed: bool,
     pub active: bool,
+    pub who: Who,
 }
 impl<G: Multiplayer> Player<G> {
     /// How many roots wait to change or to appear, and how many are left out.
@@ -128,13 +129,19 @@ pub(super) struct Authority<G: Multiplayer> {
     next: PeerId,
     pub tick: Tick,
     watch: Watch,
+    salt: String,
 }
 
 impl<G: Multiplayer> Authority<G> {
     pub fn new(session: &Session<G>) -> Result<Self> {
+        Self::open(session, Some(Who(HOST.into())))
+    }
+    /// For a `host` who plays, or for a room without one. It goes on with the room of a saved game, if the session has one.
+    pub fn open(session: &Session<G>, host: Option<Who>) -> Result<Self> {
+        let crew = session.room.clone().unwrap_or_default();
         let plan = Plan::of()?;
         plan.check(session)?;
-        let mut objects = Objects::default();
+        let mut objects = if session.tick == Tick(0) { Objects::default() } else { Objects::of_save() };
         objects.sync(&session.state.game, &plan, &session.state.base.library)?;
         let mut room = Self {
             plan,
@@ -148,19 +155,44 @@ impl<G: Multiplayer> Authority<G> {
             next: HOST,
             tick: session.tick,
             watch: Watch::default(),
+            salt: crew.salt,
         };
-        room.admit(HOST, session.tick.next())?;
+        room.reserve(HOST, host.unwrap_or_default())?;
+        if host.is_some() {
+            room.activate(HOST, session.tick.next())?;
+        }
+        // Their characters are in the state, and nobody moves them any more.
+        room.leaving.extend(crew.here.keys());
+        if host.is_some() && crew.here.get(&HOST) == host.as_ref() {
+            room.joining.clear();
+            room.leaving.retain(|&id| id != HOST);
+        }
+        room.next = room.next.max(crew.next);
         Ok(room)
+    }
+    #[cfg(feature = "p2p")]
+    pub fn salt(&self) -> &str {
+        &self.salt
+    }
+    /// For the saved games.
+    fn crew(&self) -> Crew {
+        let here = self.players.iter().filter(|(_, player)| player.active).map(|(&id, player)| (id, player.who));
+        Crew { salt: self.salt.clone(), next: self.next, here: here.collect() }
     }
     pub fn next(&self) -> PeerId {
         self.next
     }
+    #[cfg(test)]
     pub fn admit(&mut self, id: PeerId, first: Tick) -> Result {
-        self.reserve(id)?;
+        self.admit_as(id, Who(id.into()), first)
+    }
+    #[cfg(not(feature = "packaged"))]
+    pub fn admit_as(&mut self, id: PeerId, who: Who, first: Tick) -> Result {
+        self.reserve(id, who)?;
         self.activate(id, first)
     }
     /// A connection has an identity before the replica has a working copy of the world.
-    pub fn reserve(&mut self, id: PeerId) -> Result {
+    pub fn reserve(&mut self, id: PeerId, who: Who) -> Result {
         if id != self.next || self.players.len() >= PLAYERS || self.next == PeerId::MAX {
             return Err(Fault::new(format!("cannot admit player {id}"))
                 .fix(format!("use a new player number and at most {PLAYERS} active players")));
@@ -168,6 +200,7 @@ impl<G: Multiplayer> Authority<G> {
         self.players.insert(
             id,
             Player {
+                who,
                 inputs: Inputs::new(id, self.tick.next()),
                 active: false,
                 grant: id,
@@ -202,11 +235,6 @@ impl<G: Multiplayer> Authority<G> {
         player.projection = Projection::default();
         player.changed = false;
         Ok(())
-    }
-    #[cfg(feature = "p2p")]
-    pub fn dedicated(&mut self) {
-        self.joining.retain(|&id| id != HOST);
-        self.players.get_mut(&HOST).expect("the host stays").active = false;
     }
     pub fn remove(&mut self, id: PeerId) -> Result {
         if id == HOST {
@@ -250,10 +278,13 @@ impl<G: Multiplayer> Authority<G> {
             let packet = self.local.packet(tick, sample(&mut host.session, HOST)?)?;
             self.receive(HOST, &packet)?;
         }
+        if host.session.room.is_none() || !self.joining.is_empty() || !self.leaving.is_empty() {
+            host.session.room = Some(self.crew());
+        }
         self.joining.sort_unstable();
         self.leaving.sort_unstable();
         let mut commands: Vec<_> = self.leaving.drain(..).filter_map(G::left).collect();
-        commands.extend(self.joining.drain(..).filter_map(G::joined));
+        commands.extend(self.joining.drain(..).filter_map(|id| G::joined_as(id, self.players[&id].who)));
         for (&peer, player) in &mut self.players {
             if !player.active {
                 continue;

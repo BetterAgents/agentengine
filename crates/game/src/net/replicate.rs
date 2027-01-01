@@ -78,6 +78,10 @@ pub(super) struct Objects {
     ticks: u64,
 }
 impl Objects {
+    /// For a world that has been played. Nobody can take a mistake out of it, so it costs only the root that has it.
+    pub fn of_save() -> Self {
+        Self { ticks: 1, ..Self::default() }
+    }
     pub fn sync<G: Multiplayer>(&mut self, game: &G, plan: &Plan<G>, library: &Library) -> Result<BTreeSet<PeerId>> {
         let mut changed = BTreeSet::new();
         let mut now = BTreeMap::new();

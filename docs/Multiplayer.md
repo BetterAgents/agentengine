@@ -446,6 +446,48 @@ fn guest<G: Multiplayer>(private_text: &str) -> Result<net::Joining<G>> {
   can time out and need a fresh invitation. Once the host reconnects to the relay, it can invite guests
   into the same match. Local rooms are independent of the relay.
 
+### Go on with a saved room
+
+`step.save` in a room writes all of its world, for the host alone. In the menu of `net::lobby` these are in
+`Lobby::saves`, and `LobbyAction::Continue(place)` hosts one. Games that the player has saved alone are there too, with
+`solo`: a room goes on with a copy, and the game alone keeps its own. Without the menu use `room.save_bytes()?` and
+`Room::host_from(folder, &bytes, scene, route, play)`.
+
+A player has a new number each time they join, so a character that belongs to a number is lost when they leave. Implement
+`joined_as` in place of `joined`: it also says `Who` it is, which stays the same in this world. Keep what belongs to
+them under it:
+
+```rust
+use agentengine_game::{net::{PeerId, Who}, prelude::*};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Default, Reflect)]
+struct Camp { coins: BTreeMap<Who, u32>, here: BTreeMap<PeerId, Who> }
+
+impl Camp {
+    // `Multiplayer::joined_as(peer, who)` sends the command that leads here, and `left(peer)` the other one.
+    fn come(&mut self, peer: PeerId, who: Who) {
+        self.here.insert(peer, who);
+        self.coins.entry(who).or_insert(10);
+    }
+    fn go(&mut self, peer: PeerId) { self.here.remove(&peer); }
+}
+```
+
+- When a saved room goes on, `left` is told for everybody who was in it, and then `joined_as` for those who come. Nothing
+  is told for a host who is still the same person. A game that was played alone had nobody in it, so its host joins as in
+  any room, and `joined_as` must accept a character that is already there.
+- Only the host has a `Who`. It is no `Wire`, so it cannot go to a guest in a view or a message. It comes from a key that
+  the player has proved, mixed with a random number of this world, so in another world they are somebody else. If the
+  saved game goes to a friend, that friend can host it, and everybody is still known.
+- The key is in the saves folder of each player. A second copy of the game from the same folder, or a player whose folder
+  is lost or damaged, is somebody new. Whoever joins again while the old connection is still open takes its place. In
+  a full room they first wait ten seconds, until the old one has ended.
+- A game saved in a room by an older engine does not say who was there. The next guests can then get numbers that its
+  state still has.
+- In a test, `NetPlay::host_from(play, &bytes)?` and `room.join_as(Who(2), network)?` do the same. There the person who
+  first came as player 2 is `Who(2)`.
+
 ### What must match
 
 Use `Multiplayer::PROTOCOL` to version incompatible changes. The engine adds a number of its own, so a build with an
@@ -617,10 +659,10 @@ device, the level and the noise. It is the only command that opens a microphone,
 nobody waits for it any more, and with code 1 if it heard only zeros or could not play. macOS asks
 first whether it may, in the name of the terminal or editor in which the command runs.
 
-The identity and the blocked players are in the saves folder. During development two copies
+The [identity](#go-on-with-a-saved-room) and the blocked players are in the saves folder. During development two copies
 of a game that run from one folder can meet: the second one says so and gets a new identity
-until it ends, so nobody can block it for longer. If the file is damaged, only the voice of that
-player is off, and `chat.state().fault` says how to repair it.
+until it ends, so nobody can block it for longer. If a file is damaged, only the voice of that
+player is off and a saved room takes them for somebody new, and `chat.state().fault` says how to repair it.
 
 An exported Mac app with `voice` and `p2p` tells the system why it asks for the microphone.
 Its signature has the entitlement `com.apple.security.device.audio-input`, which the hardened runtime
@@ -849,7 +891,7 @@ These are dependency counts. Measure cold builds, an edit to first answer and ex
    on overflow. Someone who leaves before readiness never gets a pawn.
 5. On timeout, neutralize input, invalidate the binding and emit one leave command. Rejoin with a fresh
    invitation, connection epoch and baseline. Reject messages from previous epochs. The game decides whether
-   a returning player may reclaim a slot. Purge already queued input and pending requests when a control
+   a returning player may reclaim a slot, see [`joined_as`](#go-on-with-a-saved-room). Purge already queued input and pending requests when a control
    grant ends. A route change on the same connection keeps the player and their grant.
 
 The [public iroh relays][relays] are for development. Before shipping, choose self-hosted or managed

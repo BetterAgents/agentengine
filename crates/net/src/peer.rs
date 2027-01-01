@@ -18,7 +18,7 @@ use crate::{
 use agentengine_core::{Fault, Result};
 use invite::{Book, bad, local_address};
 use iroh::{
-    Endpoint, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl,
+    Endpoint, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::{Builder, QuicTransportConfig, presets},
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -152,7 +152,22 @@ crate::message! {
         game:[u8;32],protocol:u32,rate:u32,scene:[u8;32],schema:[u8;32],content:[u8;32],rules:[u8;32]
     }
 }
+/// The private, random seed of one player. Their key in each game comes from it.
+pub type Seed = [u8; 32];
+
 impl Identity {
+    /// Never the same for two games, so nobody can follow a player from one to the other.
+    fn key(&self, seed: Option<Seed>) -> Result<SecretKey> {
+        let bytes = match seed {
+            Some(seed) => *blake3::keyed_hash(&seed, &self.game).as_bytes(),
+            None => invite::random()?,
+        };
+        Ok(SecretKey::from_bytes(&bytes))
+    }
+    /// What [`Pipe::remote_key`] tells a host about the player with this seed.
+    pub fn public_key(&self, seed: Seed) -> Result<[u8; 32]> {
+        Ok(*self.key(Some(seed))?.public().as_bytes())
+    }
     fn compare(&self, other: &Self) -> u8 {
         if self.game != other.game {
             2
@@ -210,6 +225,12 @@ impl Node {
     }
     pub fn join(route: Route, identity: Identity, invite: &Invitation) -> Result<Self> {
         Self::start(route, identity, Some(invite), |b| b)
+    }
+    /// Join as the same player each time. The host recognizes them by [`Pipe::remote_key`], which they have to prove. No
+    /// other guest learns it.
+    pub fn join_as(route: Route, identity: Identity, invite: &Invitation, seed: Seed) -> Result<Self> {
+        let secret = identity.key(Some(seed))?;
+        Self::start(route, identity, Some(invite), |b| b.secret_key(secret))
     }
     fn start(
         route: Route,

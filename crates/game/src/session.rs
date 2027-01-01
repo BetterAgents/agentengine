@@ -457,6 +457,9 @@ pub(crate) struct Session<G: ?Sized> {
     /// What was kept is not that of the player: a recording or a loaded state has brought it along, or it is that of a
     /// room. The file of the player stays as it is until the game begins anew.
     borrowed: bool,
+    /// Who was in the room when this was saved, or who is in it now.
+    #[cfg(feature = "multiplayer")]
+    pub(crate) room: Option<crate::net::crew::Crew>,
     /// The keys as the game has them, without those that the player has changed.
     usual: Arc<Bindings>,
     /// Panics leave the step, for a test.
@@ -723,6 +726,8 @@ impl<G: Game> Session<G> {
             usual: controls.share_bindings(),
             player: Player::default(),
             borrowed: false,
+            #[cfg(feature = "multiplayer")]
+            room: None,
             controls,
             saves: shared(Saves::folder(folder.join(".x/saves"))),
             unseen: Vec::new(),
@@ -1597,7 +1602,7 @@ impl Session<dyn AnyGame> {
         self.saves.borrow_mut().read(name)
     }
     /// The player finds less than they have saved, so they hear why.
-    fn goes_on_earlier(&mut self, name: &str) {
+    pub(crate) fn goes_on_earlier(&mut self, name: &str) {
         let cause = format!("warning: the saved game `{name}` is damaged, so the one before it was loaded");
         self.fault(&Fault::new(cause).fix("save again, and check the disk if it comes back"));
         let text = "The last saved game is damaged. This is the one that was saved before it.";
@@ -1742,6 +1747,10 @@ impl Session<dyn AnyGame> {
         let mut text = self.save_header(self.tick).to_string();
         // Not through a value: a world can be large.
         text.pop();
+        #[cfg(feature = "multiplayer")]
+        if let Some(room) = &self.room {
+            text.push_str(&format!(",\"room\":{}", room.to_value()));
+        }
         match saved {
             Some(saved) => text.push_str(&saves::head(&saved.about, saved.when)),
             None => text.push_str(&format!(",\"kept\":{}", self.state.kept.to_json())),
@@ -1907,6 +1916,8 @@ impl Session<dyn AnyGame> {
         if tick >> 63 != 0 {
             return Err(invalid("tick"));
         }
+        #[cfg(feature = "multiplayer")]
+        let room = crate::net::crew::Crew::read(&saved["room"])?;
         let kept = saved.get("kept").map(|v| Kept::from_json(v).ok_or_else(|| invalid("kept"))).transpose()?;
         #[cfg(feature = "mods")]
         let mut recovery = crate::mods::requirements(&mut saved, &self.base().file_mods(), allow_missing)?;
@@ -1950,6 +1961,10 @@ impl Session<dyn AnyGame> {
         };
         #[cfg(feature = "mods")]
         self.state.mods_go_on(memory);
+        #[cfg(feature = "multiplayer")]
+        {
+            self.room = room;
+        }
         // The commands of a recording belong to its own state.
         self.script = None;
         self.jump(state, kept, Tick(tick), seed);
@@ -2081,6 +2096,10 @@ impl Session<dyn AnyGame> {
         self.script = None;
         self.state.begin(game, base, kept);
         self.borrowed = false;
+        #[cfg(feature = "multiplayer")]
+        {
+            self.room = None;
+        }
         self.tick = Tick(0);
         self.edited();
         self.begun = Begun::Anew(scene.map(str::to_owned));
@@ -2548,7 +2567,7 @@ impl Session<dyn AnyGame> {
         next.take_keys(next.player.profile.keys.clone());
     }
     /// For a room. It begins without what its player has kept, so nothing that it keeps may replace that.
-    #[cfg(feature = "p2p")]
+    #[cfg(any(feature = "p2p", all(feature = "multiplayer", not(feature = "packaged"))))]
     pub(crate) fn keep_apart(&mut self) {
         self.borrowed = true;
     }
@@ -2769,6 +2788,8 @@ impl<G: Game> Session<G> {
             unseen: Vec::new(),
             player: other.player.copy(),
             borrowed: other.borrowed,
+            #[cfg(feature = "multiplayer")]
+            room: other.room.clone(),
             usual: other.usual.clone(),
             loud: false,
             threads: None,
