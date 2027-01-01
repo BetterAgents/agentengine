@@ -1168,6 +1168,8 @@ impl Stage {
 
     /// Take so much of a figure away that `left` stays, or give it all back. It has materials of its own meanwhile.
     fn thin(&mut self, one: &mut Dressed, left: Option<f32>, library: &Library) {
+        // What is clear already stays as it is.
+        let left = left.filter(|_| !one.clear);
         if one.thin.is_none() && left.is_none() {
             return;
         }
@@ -1721,7 +1723,7 @@ impl Stage {
                 && sway.is_none()
                 && bank.is_none()
                 && look.is_none()
-                && !own.finish.transparent()
+                && !is_clear(own, library)
                 && own.cut == 0.
                 && own.color.a == 1.
                 && place.basis.determinant() > 0.;

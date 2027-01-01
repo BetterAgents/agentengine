@@ -170,7 +170,7 @@ impl Uses {
             bends: self.bends && bits & 4 > 0,
             ..self
         };
-        let mut all: Vec<_> = [6, 5, 3, 4, 2, 1, 0].map(few).into_iter().filter(|one| *one != self).collect();
+        let mut all: Vec<_> = [3, 5, 6, 1, 2, 4, 0].map(few).into_iter().filter(|one| *one != self).collect();
         all.dedup();
         all.into_iter()
     }
@@ -285,8 +285,10 @@ impl Function {
         let (module, info, uses) = match whole(hinted) {
             Ok((true, all)) => all,
             first => {
-                let found = hinted.fewer().find_map(|uses| whole(uses).ok().filter(|(is_it, _)| *is_it));
-                found.map_or_else(|| first, Ok)?.1
+                let mut all: Vec<_> = hinted.fewer().filter_map(|uses| whole(uses).ok()).collect();
+                // One that writes its `Look` out names no field of it. Then it is the first that it can be.
+                let best = all.iter().position(|(is_it, _)| *is_it).or((!all.is_empty()).then_some(0));
+                best.map_or_else(|| first, |best| Ok(all.swap_remove(best)))?.1
             }
         };
         if uses.bends && !uses.clear {

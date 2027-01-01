@@ -19,5 +19,6 @@ fn ae_bent(own: SurfaceLight, look: Look) -> vec4f {
     var out = own;
     out.color = scene_to_light(mix(light_to_scene(behind), held.rgb, held.a / max(held.a + bent, 1e-6)));
     out.sun = vec3f(0.0);
-    return vec4f(surface_exit(out).rgb, held.a + bent);
+    // Who asks what the surface is gets only as much as it hides.
+    return vec4f(surface_exit(out).rgb, held.a + select(0.0, bent, SURFACE_PASS == 0u));
 }

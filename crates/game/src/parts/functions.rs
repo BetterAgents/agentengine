@@ -207,6 +207,7 @@ fn what_cannot_go_together_is_told_and_drawn_without_the_function() {
         let faults = told(&mut host);
         let [fault] = &faults[..] else { panic!("{field}: {faults:?}") };
         assert_eq!(fault.cause, format!("`box`/material: `{field}` cannot go together with `shader`"));
+        assert!(field != "finish" || fault.fix.contains("`look.alpha`"), "{}", fault.fix);
         assert!(!fault.fix.is_empty());
         view(&mut host);
         assert!(!shaders(&host).contains(&"surface/lava"), "{field}");
@@ -329,6 +330,87 @@ fn a_function_that_cuts_shows_what_is_behind_a_thing_and_a_figure() {
         assert_eq!(red(&mut host), 0);
         assert_eq!(made(&mut host), before, "a number compiles nothing");
     }
+}
+
+#[test]
+fn a_function_with_an_alpha_is_drawn_like_glass() {
+    let ghost = "//! numbers alpha=1 bend=0
+fn surface(at: Point) -> Look {
+    var look = plain(at);
+    look.alpha = at.my.alpha;
+    look.bend = at.my.bend;
+    return look;
+}";
+    let material = "{ color = '#c02020', shader = 'ghost', polish = true }";
+    let (folder, mut host) = boxed(&[("ghost", ghost)], material);
+    assert_eq!(told(&mut host), []);
+    let mut faults = vec![];
+    let (world, library) = (&host.session.state.game.world, &host.composer.library);
+    crate::look::lighting::check(world, &crate::Sky::default(), Some(library), &mut faults);
+    assert!(
+        matches!(&faults[..], [one] if one.cause.contains("polish") && one.cause.contains("look.alpha")),
+        "{faults:?}"
+    );
+    set(&mut host, |own| own.polish = false);
+    for is_figure in [false, true] {
+        if is_figure {
+            to_figure(&mut host);
+        }
+        let world = &mut host.session.state.game.world;
+        let one = world.find("box").unwrap();
+        let mut seen = |alpha: f32, bend: f32| {
+            set(&mut host, |own| own.numbers.extend([("alpha".into(), alpha), ("bend".into(), bend)]));
+            view(&mut host).rgba
+        };
+        let red = |rgba: &[u8]| {
+            rgba.as_chunks().0.iter().map(|[r, g, _, _]| usize::from(r.saturating_sub(*g))).sum::<usize>()
+        };
+        let (none, half, all) = (seen(0., 0.), seen(0.5, 0.), seen(1., 0.));
+        assert!(red(&half) > red(&none) + 1000 && red(&all) > red(&half) + 1000, "{is_figure}");
+        assert!(seen(0., 0.5) != seen(0.5, 0.5));
+        let before = made(&mut host);
+        host.session.state.game.world.insert(one, Hidden::default());
+        assert!(view(&mut host).rgba == none, "nothing is left of it, no shadow either");
+        host.session.state.game.world.remove::<Hidden>(one);
+        view(&mut host);
+        assert_eq!(made(&mut host), before, "a number compiles nothing");
+        assert_eq!(shaders(&host), ["surface/ghost"]);
+        if is_figure {
+            // One that the camera comes close to is no more solid than before.
+            let (world, stage, library) =
+                (&host.session.state.game.world, &mut host.composer.stage, &host.composer.library);
+            let shown = agentengine_animation::Poses::current(world, &library.figures_of(world));
+            stage.thin = Some(([one, one], 0.5));
+            stage.sync((world, &crate::Sky::default()), &host.session.places, 1., &shown, library, true);
+            assert_eq!(stage.shaders_of(one), ["surface/ghost"]);
+            stage.thin = None;
+        }
+    }
+    // An edit makes it solid and clear again, and a mistake changes nothing.
+    let clear = view(&mut host).rgba;
+    shader(folder.path(), "ghost", &ghost.replace("look.alpha = ", "look.alhpa = "));
+    assert!(told(&mut host).iter().any(|fault| fault.fix.contains("`alpha`")) && view(&mut host).rgba == clear);
+    shader(
+        folder.path(),
+        "ghost",
+        &ghost.replace("look.alpha = at.my.alpha;", "").replace("look.bend = at.my.bend;", ""),
+    );
+    assert_eq!(told(&mut host), []);
+    assert!(view(&mut host).rgba != clear);
+    shader(folder.path(), "ghost", ghost);
+    assert!(told(&mut host).is_empty() && view(&mut host).rgba == clear);
+    // Copies of a field are drawn at once, and cannot be sorted.
+    let (entity, own) = {
+        let world = &host.session.state.game.world;
+        let one = world.find("box").unwrap();
+        (one, world.get::<Material>(one).unwrap().clone())
+    };
+    let world = &mut host.session.state.game.world;
+    world.remove::<Animator>(entity);
+    world.insert(entity, crate::land::Scatter { models: vec!["rock.glb".into()], ..Default::default() });
+    world.insert(entity, own);
+    let faults = crate::ground::problems(&host.session.state.game.world, host.session.base());
+    assert!(faults.iter().any(|f| f.cause.contains("transparent material")), "{faults:?}");
 }
 
 #[test]

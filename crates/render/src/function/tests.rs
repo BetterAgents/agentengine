@@ -500,6 +500,9 @@ fn a_function_that_sets_its_alpha_is_seen_through() -> Result<()> {
     let out = "return Look(at.color * at.my.cut, 0.0, 1.0, at.light, at.normal, at.my.alpha); }
 fn unused(look: Look) -> f32 { return look.alpha;";
     assert_eq!(is(&format!("//! numbers alpha=1 cut=1\nfn surface(at: Point) -> Look {{ {out} }}"))?, (true, false));
+    // Written out, and no field is named.
+    let out = "return Look(at.color * at.my.alpha, 0.0, 1.0, at.light, at.normal, at.my.cut);";
+    assert_eq!(is(&format!("//! numbers alpha=1 cut=1\nfn surface(at: Point) -> Look {{ {out} }}"))?, (false, true));
     refused(&body("look.bend = 0.5;"), 4, "`look.bend` bends what is behind", "set `look.alpha` too");
     refused(&body("look.alhpa = 0.5;"), 4, "alhpa", "did you mean `alpha`?");
     refused(&body("look.color *= at.alpha;"), 4, "alpha", "such as `look.alpha`");

@@ -14,7 +14,9 @@ pub(super) fn draw(world: &World, _places: &Places, _weight: f64, stage: &Stage,
     let ink = Color::rgb(0.24, 0.95, 1.);
     for (item, marked) in stage.items.iter().zip(marked) {
         let look = world.get::<crate::Material>(item.entity);
-        if !marked && !look.is_some_and(|m| m.polish && m.finish == crate::Finish::Lit) {
+        // A surface function can be clear, and then nothing is marked.
+        let own = look.filter(|m| m.shader.is_none());
+        if !marked && !own.is_some_and(|m| m.polish && m.finish == crate::Finish::Lit) {
             continue;
         }
         marks.cuboid(item.place, item.bounds.position, item.bounds.end(), ink);
