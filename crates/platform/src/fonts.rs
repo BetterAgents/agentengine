@@ -19,6 +19,10 @@ pub fn system_font(ch: char, language: &str) -> Option<(PathBuf, u32)> {
     static KNOWN: Mutex<Known> = Mutex::new(BTreeMap::new());
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     if !known.contains_key(language) {
+        // Nobody reads so many, but a name can come from anywhere.
+        if known.len() >= 32 {
+            known.clear();
+        }
         known.insert(language.to_owned(), BTreeMap::new());
     }
     known.get_mut(language)?.entry(ch).or_insert_with(|| lookup(ch, language)).clone()

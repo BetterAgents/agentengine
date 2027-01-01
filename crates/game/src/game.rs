@@ -144,7 +144,9 @@ pub trait Game: Reflect + Clone + 'static {
     /// The language of the texts that it shows now: `&self.language`, with `ja`, `ko`, `zh-Hans`, `zh-Hant` or any other
     /// name as the web has it, such as `de` or `pt-BR`. Chinese, Japanese and Korean share the codes of letters that each
     /// writes in its own way, and this chooses the shape. It also chooses the fonts of `[fonts.languages.ja]` in the
-    /// [theme](Settings::theme), and the font of the computer for letters that none of the game has. It translates nothing.
+    /// [theme](Settings::theme), and the font of the computer for letters that none of the game has. The first such letter
+    /// takes as long as a picture, and `agentengine critic` names them. It is for everything over the picture: a `text2`
+    /// in the world has its own `font`. It translates nothing.
     /// Empty: whatever the fonts have by themselves, and for other letters what the computer of the player prefers.
     fn language(&self) -> &str {
         ""

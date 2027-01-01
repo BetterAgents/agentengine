@@ -41,14 +41,19 @@ pub(crate) struct Letters {
 }
 
 /// Names that countries have, or that are written out, in place of those of languages.
-const WRONG: [(&str, &str); 14] = [
+const WRONG: [(&str, &str); 19] = [
     ("jp", "ja"),
     ("japanese", "ja"),
+    ("jpn", "ja"),
+    ("jap", "ja"),
     ("cn", "zh-Hans"),
+    ("zho", "zh-Hans"),
+    ("chi", "zh-Hans"),
     ("chinese", "zh-Hans"),
     ("tw", "zh-Hant"),
     ("hk", "zh-HK"),
     ("kr", "ko"),
+    ("kor", "ko"),
     ("korean", "ko"),
     ("english", "en"),
     ("cz", "cs"),
@@ -60,6 +65,12 @@ const WRONG: [(&str, &str); 14] = [
 
 /// All names of a language that count, from `zh-tw` over `zh-hant` to `zh`, and the one for shapes and for the system.
 fn spoken(language: &str) -> Result<(Vec<String>, String)> {
+    // As much as a standard asks everybody to take. A name can come from a save.
+    if language.len() > 35 {
+        let begin: String = language.chars().take(12).collect();
+        return Err(Fault::new(format!("`{begin}…` is no name of a language: it has {} bytes", language.len()))
+            .fix("write it as the web does, such as `ja`, `ko`, `zh-Hans`, `zh-Hant`, `de` or `pt-BR`"));
+    }
     let name = language.to_ascii_lowercase().replace('_', "-");
     if name.is_empty() {
         return Ok(Default::default());
@@ -96,14 +107,16 @@ fn spoken(language: &str) -> Result<(Vec<String>, String)> {
 fn names(files: &FontFiles, language: &[String]) -> Vec<(String, String)> {
     let same =
         |name: &String| files.languages.iter().find(|(own, _)| own.to_ascii_lowercase().replace('_', "-") == *name);
-    let by_country = || {
+    let alike = || {
         // Hong Kong can read what is for Taiwan, and the other way round.
         let writing = |name: &str| spoken(name).map(|(_, known)| known.replace("HK", "Hant")).ok();
         let wanted = writing(language.first()?)?;
-        let alike = |own: &str| writing(own).is_some_and(|known| known == wanted);
-        files.languages.iter().find(|(own, _)| alike(own))
+        let all = files.languages.iter().filter(|(own, _)| writing(own).is_some_and(|known| known == wanted));
+        all.max_by_key(|(own, _)| own.len())
     };
-    let own = language.iter().find_map(same).or_else(by_country);
+    // A bare `zh` is for China, so it comes after all that are for Taiwan.
+    let exact = language.iter().filter(|name| *name != "zh").find_map(same);
+    let own = exact.or_else(alike).or_else(|| language.iter().find_map(same));
     let of = |name: &str, pick: fn(&LanguageFonts) -> &String, usual: &String| match own {
         Some((language, fonts)) if !pick(fonts).is_empty() => {
             (format!("languages/{language}/{name}"), pick(fonts).clone())
@@ -210,6 +223,13 @@ impl Letters {
         all.fall_back(OWN.body, &others)?;
         others.push(OWN.body);
         [fonts::TEXT, fonts::TITLE, OWN.heading].into_iter().try_for_each(|font| all.fall_back(font, &others))?;
+        // The system takes a while for its first font, and nobody shall wait for it in the middle of a game.
+        let first = match self.spoken.get(..2) {
+            Some("ja" | "zh") => Some('字'),
+            Some("ko") => Some('한'),
+            _ => None,
+        };
+        first.map(|ch| all.glyph_advance(fonts::TEXT, ch, 16)).transpose()?;
         Ok(all)
     }
 }
@@ -467,6 +487,21 @@ mod tests {
             assert!(log.iter().any(|line| line.contains(wrong) && line.contains(fix)), "{log:?}");
         }
         assert_eq!(spoken("sr-Cyrl-RS")?.0, ["sr-cyrl-rs", "sr-cyrl", "sr"]);
+        assert!(spoken(&format!("aa{}", "-a".repeat(9999))).is_err());
+        // Whoever has one for China and one for Taiwan gets the right one, however they are called.
+        for (own, language, wanted) in [
+            (["zh", "zh-TW"], "zh-Hant", "zh-TW"),
+            (["zh", "zh-TW"], "zh-HK", "zh-TW"),
+            (["zh", "zh-HK"], "zh-TW", "zh-HK"),
+            (["zh", "zh-TW"], "zh-Hans", "zh"),
+            (["zh", "zh-CN"], "zh-Hans", "zh-CN"),
+            (["zh", "ja"], "zh-Hant", "zh"),
+        ] {
+            let font = |name: &str| LanguageFonts { text: name.to_owned(), ..LanguageFonts::default() };
+            let languages = own.iter().map(|name| ((*name).to_owned(), font(name))).collect();
+            let files = FontFiles { languages, ..FontFiles::default() };
+            assert_eq!(names(&files, &spoken(language)?.0)[0].1, wanted, "{own:?} {language}");
+        }
         assert_eq!(spoken("zh-HK")?.1, "zh-HK");
         assert_eq!(spoken("zh-Hans-HK")?.1, "zh-Hans");
         Ok(())

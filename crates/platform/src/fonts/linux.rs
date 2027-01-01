@@ -10,6 +10,9 @@ struct Face {
 pub(super) fn lookup(ch: char, language: &str) -> Option<(PathBuf, u32)> {
     static FACES: Mutex<BTreeMap<String, Vec<Face>>> = Mutex::new(BTreeMap::new());
     let mut all = FACES.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() >= 32 {
+        all.clear();
+    }
     let faces = all.entry(language.to_owned()).or_insert_with(|| sorted(language));
     let hit = faces.iter().find(|font| font.covers(ch))?;
     Some((hit.path.clone(), hit.index))

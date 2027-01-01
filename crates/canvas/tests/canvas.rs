@@ -466,14 +466,21 @@ fn a_text_takes_all_that_it_lacks_from_one_font_of_the_system_and_says_so() -> R
     });
     f.set_language("ja");
     let edition = f.edition();
-    let fonts: Vec<Font> = f.shape(font, "a海、字㐀☃\u{fe0f}界", 20)?.iter().map(|glyph| glyph.font).collect();
+    let fonts: Vec<Font> = f.shape(font, "a海、字㐀☃界", 20)?.iter().map(|glyph| glyph.font).collect();
     assert!(fonts[1] == fonts[2] && fonts[2] == fonts[3] && fonts[3] != fonts[4] && fonts[4] == fonts[5], "{fonts:?}");
-    // One question for most letters, and a second one for what that font lacks.
-    let asked: String =
-        asked.lock().unwrap().iter().inspect(|(_, language)| assert_eq!(language, "ja")).map(|(ch, _)| *ch).collect();
-    assert_eq!(asked, "字字字字㐀☃\u{fe0f}字界");
     assert_eq!(f.edition(), edition, "other texts are as wide as before");
-    let lacking: Vec<(char, bool)> = f.lacking().iter().map(|(ch, system)| (*ch, *system)).collect();
-    assert_eq!(lacking, [('☃', true), ('、', true), ('㐀', true), ('字', true), ('海', true), ('界', false)]);
+    let found = "a海、字㐀☃界?".chars().map(|ch| f.lacks(font, ch)).collect::<Vec<_>>();
+    let system = Some(true);
+    assert_eq!(found, [None, system, system, system, system, system, Some(false), None]);
+    // Marks that nobody sees are no reason to ask, and stay with their letter.
+    let marked = "海\u{fe0f}\u{e0100}a\u{ad}\u{2068}\u{200d}";
+    assert!(
+        f.shape(font, marked, 20)?.iter().all(|glyph| glyph.advance == 0. || glyph.cluster == 0 || glyph.cluster == 10)
+    );
+    assert!(marked.chars().filter(|ch| *ch != '海').all(|ch| f.lacks(font, ch).is_none()));
+    // One question for most letters, and a second one for what that font lacks.
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().all(|(_, language)| language == "ja"));
+    assert_eq!(asked.iter().map(|(ch, _)| *ch).collect::<String>(), "字字字字㐀☃字界");
     Ok(())
 }

@@ -27,8 +27,8 @@ Load TTF files with `FontBook::load(path, 0)` or add shared bytes. Canvas and
 FontBook are Send + Sync: clone the book and call `build()` on each worker to get
 the same font IDs. Zero is the bundled symbols. A letter that a font lacks comes
 from the first of `fall_back(font, &others)` that has it, then from the symbols,
-then from `system_fallback(agentengine_platform::fonts::system_font)`, and is in
-`lacking()`. `set_language("ja")` chooses between shapes of one code. Measure again
+then from `system_fallback(agentengine_platform::fonts::system_font)`, and
+`lacks(font, ch)` tells. `set_language("ja")` chooses between shapes of one code. Measure again
 when `edition()` changes. `add` draws a variable font at weight 400.
 
 FreeType and HarfBuzz are C code, so `add` and `load` are only for fonts that

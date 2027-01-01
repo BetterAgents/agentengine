@@ -5,7 +5,7 @@ use freetype::{Library, RenderMode, StrokerLineCap, StrokerLineJoin, face::LoadF
 use harfbuzz_rs as hb;
 use skrifa::MetadataProvider;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -203,9 +203,12 @@ fn model(ch: char) -> Option<char> {
         _ => None,
     }
 }
-/// Marks that show nothing by themselves.
-fn is_silent(ch: char) -> bool {
-    matches!(ch, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+/// Marks that show nothing by themselves, such as those that join or part letters or choose a variant of the one before.
+/// Nobody misses them in a font.
+pub fn is_silent(ch: char) -> bool {
+    matches!(ch, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{fff0}'..='\u{fff8}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -271,7 +274,7 @@ pub struct Fonts {
     chains: HashMap<Font, Vec<Font>>,
     resolved: HashMap<(Font, char), Font>,
     /// Letters that no font has that somebody added, and whether the system has them.
-    lacking: BTreeMap<char, bool>,
+    lacking: HashMap<(Font, char), bool>,
     /// As HarfBuzz knows it, which never forgets one.
     language: Option<hb::Language>,
     spoken: String,
@@ -303,7 +306,7 @@ unsafe impl Send for Fonts {}
 const _: () = {
     const fn moves<T: Send>() {}
     moves::<Option<System>>();
-    moves::<(HashMap<Font, Vec<Font>>, HashMap<(Font, char), Font>, BTreeMap<char, bool>, String)>();
+    moves::<(HashMap<Font, Vec<Font>>, HashMap<(Font, char), Font>, HashMap<(Font, char), bool>, String)>();
     moves::<HashMap<(PathBuf, u32), Font>>();
     moves::<cache::Shapes>();
     moves::<(safe::Face, Vec<Shaped>)>();
@@ -318,7 +321,7 @@ impl Fonts {
             system: None,
             chains: HashMap::new(),
             resolved: HashMap::new(),
-            lacking: BTreeMap::new(),
+            lacking: HashMap::new(),
             language: None,
             spoken: String::new(),
             edition: 0,
@@ -413,10 +416,10 @@ impl Fonts {
         self.system = Some(Arc::new(f));
         self.forget();
     }
-    /// Letters that were asked for and that no added font has. With `true` another font of this computer has it, so that
-    /// it can look different on the next one, and otherwise it is a box.
-    pub fn lacking(&self) -> &BTreeMap<char, bool> {
-        &self.lacking
+    /// Whether a letter that was asked for is missing in `font` and all that it falls back on. With `Some(true)` another
+    /// font of this computer has it, so that it can look different on the next one, and with `Some(false)` it is a box.
+    pub fn lacks(&self, font: Font, ch: char) -> Option<bool> {
+        self.lacking.get(&(font, ch)).copied()
     }
     /// What was shaped and measured is no longer right.
     fn forget(&mut self) {
@@ -552,7 +555,7 @@ impl Fonts {
         self.has_char(font, ch).ok()?.then_some(font)
     }
     fn resolve(&mut self, f: Font, ch: char) -> Font {
-        if ch.is_control() || self.faces[f.0 as usize].index(ch).is_some() {
+        if ch.is_control() || is_silent(ch) || self.faces[f.0 as usize].index(ch).is_some() {
             return f;
         }
         if let Some(&font) = self.resolved.get(&(f, ch)) {
@@ -563,8 +566,8 @@ impl Fonts {
         let own = chain.into_iter().find(has).copied();
         let font = own.unwrap_or_else(|| {
             let system = self.system_face(ch);
-            if !is_silent(ch) && !ch.is_whitespace() {
-                self.lacking.insert(ch, system.is_some());
+            if !ch.is_whitespace() {
+                self.lacking.insert((f, ch), system.is_some());
             }
             system.unwrap_or(SYMBOLS)
         });
@@ -690,7 +693,8 @@ impl Fonts {
             // stays with the preceding script. These faces mix Latin and Greek.
             let strong = if ch.is_alphabetic() { Some(('\u{0370}'..='\u{03ff}').contains(&ch)) } else { None };
             let split = strong.is_some() && script.is_some() && strong != script;
-            let next = self.resolve(f, ch);
+            // A mark counts for the letter before it, and its font knows what to do.
+            let next = if is_silent(ch) { font } else { self.resolve(f, ch) };
             if split || font != next {
                 if i > start {
                     let rem = self.run(font, &s[start..i], start, size, if font == f { remainder } else { 0. })?;
