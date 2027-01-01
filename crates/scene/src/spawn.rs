@@ -176,6 +176,11 @@ impl Scenes {
         let instances = instantiate(world, &template, &path, Names::Root(name), None)?;
         self.mark_instances(world, instances.iter().take(inherited).copied());
         let root = instances[0];
+        if template.pieces[0].given && !matches!(changes, Changes::None | Changes::Table(_)) {
+            // What is said here counts more, also if it is of the other kind.
+            world.remove::<Transform>(root);
+            world.remove::<Transform2>(root);
+        }
         match changes {
             Changes::At(position) => match world.get_mut::<Transform>(root) {
                 Some(transform) => transform.position = position,

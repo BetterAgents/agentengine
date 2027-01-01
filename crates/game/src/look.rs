@@ -1222,6 +1222,7 @@ pub fn types(types: &mut Types) {
     types.offer::<crate::Opening>();
     types.offer::<crate::speak::SpokenLine>();
     types.add::<Mesh>().add::<Material>().add::<Light>().add::<Camera>().add::<Sky>().add::<Hidden>();
+    types.offer::<crate::PostProcess>();
     types.offer::<NoReflection>().offer::<LightChannels>();
     // Games may have had their own before.
     types.offer::<crate::Sway>().offer::<crate::Water>().offer::<crate::WaterOptics>().offer::<crate::WaterFlow>();

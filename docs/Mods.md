@@ -588,7 +588,7 @@ your game. The others need more:
 | Component or resource | What a mod needs |
 | --- | --- |
 | `camera`, `camera2`, `rig`, `hidden`, `opening`, `spans`, `build` | A right that names it, such as `write:world/*/camera/**` |
-| `sky`, `ambient2`, `air`, `probes`, `movable`, `mirror_room`, `wind` | The same: it changes the whole scene |
+| `sky`, `ambient2`, `air`, `probes`, `movable`, `mirror_room`, `wind`, `post_process` | The same: it changes the whole scene or picture |
 | `terrain`, `terrain_look`, `terrain_tile`, `stamp`, `clearing`, `water`, `water_flow` | The same: others stand on it and swim in it |
 | `obstacle`, `area`, `link`, and in the state the `links` and `areas` of a mesh and a navigation `Grid` | The same: others walk there |
 | `parent`, `group`, and `gravity`, `unit` and `iterations` of the physics | The same: it moves others |
@@ -963,6 +963,9 @@ mesh.box.size = [4, 0.1, 4]
 material = { shader = "lava", numbers = { heat = 2 }, color = "#3a2420" }
 ```
 
+- A function for the whole picture, `fn screen` as in [this recipe](recipes/own-screen.md), is checked and counted in the
+  same way. It sees the picture of the world and how far all of it is away, but no menu. One of a kind cannot replace one of the
+  other.
 - It lies in `shaders` and not deeper. Its name has 1 to 64 small letters, digits and `_`, and begins with a letter.
 - A mod has at most 8, each with at most 16 KiB. The other limits are those of the recipe. A mod brings no whole shader.
 - One that replaces another, of the game or of an earlier mod, needs all of its numbers, because scenes and materials
@@ -974,9 +977,10 @@ material = { shader = "lava", numbers = { heat = 2 }, color = "#3a2420" }
 
 **A game that sets `settings.mods.files` also lets mods bring surface functions.** There is no switch for them alone,
 and the player is not asked. Such a function gets one point of a surface and gives back its color, metal, light and
-normal. It cannot read a file, the state of the game or the rest of the picture, and it can change or send nothing. It
+normal, or one pixel of the picture with its neighbours. It cannot read a file or the state of the game, and it can
+change or send nothing. It
 can look bad or hide something in the picture, and it takes time on the graphics card: about a millisecond for each
-layer that fills the picture. The engine checks it before the graphics card gets it, and a program of its maker
+layer that fills the picture, and up to three for one that changes the whole picture. The engine checks it before the graphics card gets it, and a program of its maker
 compiles it then. A mistake in that program is the risk that is left. If the game stops in its first second because of
 it, the next start is without mods.
 

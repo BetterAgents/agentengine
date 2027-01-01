@@ -81,6 +81,7 @@ Planted: hash
 Played:
 Playing: state seconds fade time phase once then at weight
 Pose: pivot yaw pitch arm side lens shift tilt
+PostProcess: shader numbers
 Probes: size spacing
 Rays: mirrors probes sun
 Reflections: screen fine

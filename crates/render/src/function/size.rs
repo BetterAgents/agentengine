@@ -21,9 +21,9 @@ pub(super) fn length(text: &str) -> Result<()> {
     if text.len() <= TEXT {
         return Ok(());
     }
-    Err(Fault::new(format!("{} KiB, a surface function has at most {}", text.len().div_ceil(1024), TEXT >> 10))
+    Err(Fault::new(format!("{} KiB, the file of a function has at most {}", text.len().div_ceil(1024), TEXT >> 10))
         .at("", 1)
-        .fix("leave out what `surface` does not use"))
+        .fix("leave out what the function does not use"))
 }
 
 /// What is open: a bracket, a block or the file.
@@ -134,7 +134,7 @@ pub(super) fn written_out(words: &[Word]) -> Result<()> {
         count += 1;
         if count > NAMES {
             let cause = format!("more than {NAMES} functions, constants, structs and aliases");
-            return Err(Fault::new(cause).at("", name.line).fix("leave out what `surface` does not use"));
+            return Err(Fault::new(cause).at("", name.line).fix("leave out what the function does not use"));
         }
         if kind != "fn" {
             // A name can be there twice, in two functions. Then it counts as both.

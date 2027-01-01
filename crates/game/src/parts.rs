@@ -24,6 +24,7 @@ mod models;
 #[cfg(feature = "physics")]
 mod old;
 mod player;
+mod screen;
 mod sounds;
 mod ways;
 

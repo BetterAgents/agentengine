@@ -497,7 +497,11 @@ impl<'a> Writer<'a> {
             base = Some(placed(base.as_ref(), place, flat));
         }
         let says = match &now {
-            None => Some(Says { body: None, remove: base.iter().map(|_| name.to_owned()).collect() }),
+            None => {
+                // Nobody has written a place that was given, and without this line it would be given again.
+                let is_there = base.is_some() || piece.given && is_place && piece.get(name).is_some();
+                Some(Says { body: None, remove: is_there.then(|| name.to_owned()).into_iter().collect() })
+            }
             Some(now) => self.minimal(base.as_ref(), now, own_component),
         };
         let Some(says) = says else {

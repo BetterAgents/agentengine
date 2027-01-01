@@ -7,6 +7,7 @@ use crate::look::{Camera, Sky};
 use crate::paint::Paint;
 use crate::places::Places;
 use crate::player::{Kept, Preferences};
+use crate::screen::PostProcess;
 use crate::tuning::Tuning;
 use crate::view::{Eye, View};
 use agentengine_canvas::{Align, Canvas, Font, Fonts, Image, StyleBox};
@@ -141,6 +142,8 @@ pub struct Frame<'a> {
     pub eye: Option<Eye>,
     /// The [`Sky`] of the world, or what you put here.
     pub sky: Sky,
+    /// The [`PostProcess`] of the world, or what you put here: a function over the picture, below the interface.
+    pub post_process: Option<PostProcess>,
     /// Behind a game without a scene.
     pub background: Color,
     /// How the player wants it, with what the game says itself: `frame.preferences.shake` for a shake of your own.

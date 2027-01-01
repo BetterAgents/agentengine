@@ -63,6 +63,15 @@ impl Upscaling {
         if !window || input == size {
             return Ok(None);
         }
+        if picture.rests() {
+            self.warning = picture.upscale.temporal(size).map(|_| {
+                Fault::new(
+                    "warning: `upscale` rests, because the function for the picture looks at the depth of the scene",
+                )
+                .fix("nothing, the picture is enlarged without it. Or use only `color` and `near(..).color` there")
+            });
+            return Ok(None);
+        }
         let Some(mut request) = picture.upscale.temporal(size) else { return Ok(None) };
         if self.retired == Some(request.method) {
             return Ok(None);
@@ -77,6 +86,7 @@ impl Upscaling {
     /// the same shaders is loaded for that, because later nothing compiles.
     pub(super) fn later(&self, picture: &Composed, window: bool) -> Option<Temporal> {
         let request = picture.upscale.temporal(LATER.map(|n| 2 * n))?;
+        // Also while it rests: the function can go in play.
         (window && picture.render_height != 0 && self.retired != Some(request.method)).then_some(request)
     }
 
@@ -106,6 +116,17 @@ impl Upscaling {
                 .into();
         }
         value
+    }
+}
+
+/// A function that looks at the depth of the scene, which would move a little with each of several pictures, and every
+/// line with it. So the window is only enlarged.
+pub(super) fn rests(screen: Option<&crate::screen::Called>) -> bool {
+    screen.is_some_and(|screen| screen.reads_depth)
+}
+impl Composed {
+    pub(super) fn rests(&self) -> bool {
+        rests(self.screen.as_ref())
     }
 }
 

@@ -32,6 +32,7 @@ mod measured;
 mod passes;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 pub mod reference;
+mod screen;
 mod temporal;
 use agentengine_canvas::{Align, Canvas, Draw, Fonts, Image, StyleBox, Tessellator};
 use agentengine_core::{Aabb, Color, Fault, Rect2, Result, Transform2D, Vec2, Vec3, Vec4};
@@ -206,6 +207,8 @@ pub struct Composed {
     pub lamps: u32,
     pub background: Color,
     pub time: f64,
+    /// The function of the game over the picture.
+    screen: Option<crate::screen::Called>,
     /// What the game has drawn, then the marks, the overlays and the caption.
     pub canvas: Canvas,
     /// How many commands of the canvas are the game's.
@@ -519,6 +522,7 @@ impl Composer {
             if own { look } else { on(look, session.settings.background) }
         });
         let sky = scene.and_then(|world| world.first::<Sky>()).map_or_else(Sky::default, |(_, sky)| sky.clone());
+        let screen = world.and_then(|world| world.first::<crate::PostProcess>()).map(|(_, screen)| screen.clone());
         let tick = session.tick.seconds() - (1. - shot.weight) * agentengine_core::Tick::DT;
         self.fonts_for(session)?;
         let Some(fonts) = &mut self.fonts else { return Err(Fault::new("no fonts")) };
@@ -544,6 +548,7 @@ impl Composer {
             eye: eye.or_else(|| scene.and_then(|world| camera(world, &session.places, shot.weight))),
             pointer: session.controls.pointer(),
             sky,
+            post_process: screen,
             background: session.settings.background,
             preferences: wanted,
             kept: &session.state.kept,
@@ -570,6 +575,7 @@ impl Composer {
             mut canvas,
             eye,
             mut sky,
+            post_process: screen,
             background,
             mut marks,
             images,
@@ -751,6 +757,24 @@ impl Composer {
             (sky.fog, sky.air) = (None, None);
         }
         let fine = session.settings.fine;
+        // Somebody who sees all from above wants to see what is there.
+        let named = screen.filter(|_| !far);
+        // What is wrong with the one of the world is told when its file is read.
+        if let Some(own) = &named
+            && world.and_then(|world| world.first::<crate::PostProcess>()).is_none_or(|(_, first)| first != own)
+        {
+            faults.extend(crate::functions::screen_fault(own, &self.library));
+        }
+        let screen = named.and_then(|own| crate::screen::Called::of(&own, &self.library));
+        // Lines from the depth have steps, which the samples of a scene do not smooth.
+        let rests = temporal::rests(screen.as_ref());
+        let has_lines = fine && rests;
+        if has_lines && scene.is_none() {
+            let fix = "write one that looks only at `at.color` and `near(at, ..).color`";
+            faults.push(
+                Fault::new("warning: the function for the picture asks for depth, and a flat world has none").fix(fix),
+            );
+        }
         let mut lit = eye
             .as_ref()
             .map(|eye| self.weather.light(&sky, eye, bounds, fine, session.tick, shot.grain, &self.library));
@@ -972,7 +996,7 @@ impl Composer {
                 env.vectors = motion_overlay
                     .then(|| Arc::new(agentengine_render::MotionVectors { overlay: true, ..Default::default() }));
             } else if motion_overlay
-                || (window && upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
+                || (window && !rests && upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
             {
                 let own = shot.sight == Sight::Game && original_eye.is_some_and(|first| first.place == eye.place);
                 let earlier = own.then_some(window);
@@ -999,6 +1023,8 @@ impl Composer {
         let spreads = lit.as_ref().is_some_and(|Lit { environment, .. }| {
             environment.bloom.is_some() && sky.tone.is_some() || environment.focus.is_some() || moving
         });
+        // A function looks around itself too.
+        let spreads = spreads || screen.is_some();
         // Keep the eye and the light meter on the same subjects as in a whole picture.
         // A highly enlarged part may stand for more pixels than fit on the card.
         let meters = lit.as_ref().is_some_and(|lit| lit.environment.auto_exposure || lit.environment.autofocus);
@@ -1031,7 +1057,7 @@ impl Composer {
             framed,
             lit,
             own_view,
-            smoothing: preferences.smoothing.or(sky.smoothing),
+            smoothing: preferences.smoothing.or(sky.smoothing).or(has_lines.then_some(Smoothing::Best)),
             upscale,
             settled: shot.settled,
             shows_upscale: shot.overlays.iter().any(|name| name == "upscale"),
@@ -1042,6 +1068,7 @@ impl Composer {
             lamps: sky.lamps,
             background,
             time: tick,
+            screen,
             canvas,
             own,
             place,
@@ -1281,12 +1308,13 @@ pub struct Painter {
     /// Of pictures inside the picture, by their names.
     seconds: HashMap<String, Texture>,
     flat: Option<([u32; 2], wgpu::Texture)>,
+    flat_screen: screen::FlatScreen,
     sprites: Option<SpriteRenderer>,
     pub effects: Effects,
     /// Of what is in front of particles in a flat world.
     above: Tessellator,
     shaders: std::path::PathBuf,
-    /// The surface functions that the renderer has got.
+    /// The functions that the renderer has got.
     functions: Option<Arc<crate::functions::Functions>>,
     fine: bool,
     timings: Vec<(String, Duration)>,
@@ -1343,6 +1371,7 @@ impl Painter {
             targets: Vec::new(),
             seconds: HashMap::new(),
             flat: None,
+            flat_screen: Default::default(),
             sprites: None,
             effects: Effects::default(),
             above: Tessellator::default(),
@@ -1418,6 +1447,7 @@ impl Painter {
     ) -> Result<Painted> {
         let request = self.upscaling.choose(&picture, window)?;
         self.register(&mut picture, composer)?;
+        let screen = picture.screen();
         let brought = composer.brought.as_ref();
         let reach = composer.map.as_ref().map(|map| &*map.reach).or(brought.map(|all| &all.reach));
         self.effects.expected = reach.is_some_and(|reach| reach.emitters);
@@ -1427,6 +1457,7 @@ impl Painter {
         }
         if let Some(lit) = &mut picture.lit {
             lit.environment.temporal = request;
+            lit.environment.screen.clone_from(&screen);
             let env = &mut lit.environment;
             if window && request.is_none() && self.upscaling.retired.is_some() {
                 // Nobody reads it any more, apart from the person who asked to see it.
@@ -1449,7 +1480,7 @@ impl Painter {
         self.refer();
         let mut settled_frame = None;
         let mut report = None;
-        let (painted, view, mut load) = match (&picture.eye, &picture.lit) {
+        let (painted, mut view, mut load) = match (&picture.eye, &picture.lit) {
             (Some(eye), Some(lit)) => {
                 let scene_size = scene_size(size, picture.render_height);
                 let temporal = request.is_some();
@@ -1702,7 +1733,12 @@ impl Painter {
                 }
             }
             _ => {
-                let view = self.flat(size)?.create_view(&wgpu::TextureViewDescriptor::default());
+                // All of them, before one is named.
+                self.flat_screen.load(&self.gpu, &self.shaders, composer.library.functions())?;
+                let view = match screen {
+                    Some(_) => self.flat_screen.before(&self.gpu, size),
+                    None => self.flat(size)?.create_view(&wgpu::TextureViewDescriptor::default()),
+                };
                 let c = picture.background;
                 let clear = wgpu::Color { r: c.r.into(), g: c.g.into(), b: c.b.into(), a: 1. };
                 (Painted::Flat, view, wgpu::LoadOp::Clear(clear))
@@ -1744,7 +1780,8 @@ impl Painter {
         }
         // The others lie between a flat world and the score.
         let front = &spray.items[spray.layers.len()..];
-        let above = (!front.is_empty()).then(|| cut(&mut picture.canvas, picture.split));
+        let changes = screen.is_some() && picture.eye.is_none();
+        let above = (changes || !front.is_empty()).then(|| cut(&mut picture.canvas, picture.split));
         let fonts = composer.fonts()?;
         if picture.shows_upscale {
             caption(
@@ -1764,17 +1801,28 @@ impl Painter {
             shown = self.tessellator.tessellate(&picture.canvas, picture.place, Some(fonts))?;
         }
         self.pass.prepare(&self.gpu, size, &[Layer::new(shown), Layer::new(over)], Some(fonts), |_| None)?;
+        fn onto(view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPassColorAttachment<'_> {
+            let ops = wgpu::Operations { load, store: wgpu::StoreOp::Store };
+            wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops }
+        }
+        let world = |canvas: &CanvasPass, effects: &Effects, pass: &mut wgpu::RenderPass<'_>| {
+            canvas.draw_layer(pass, 0);
+            if let Some(particles) = &effects.particles {
+                front.iter().for_each(|item| particles.draw_flat(pass, *item));
+            }
+        };
+        if changes {
+            let mut pass = self.graph.render("flat world", &[Some(onto(&view, load))], None);
+            world(&self.pass, &self.effects, &mut pass);
+            drop(pass);
+            view = self.flat(size)?.create_view(&wgpu::TextureViewDescriptor::default());
+            load = wgpu::LoadOp::Load;
+            self.flat_screen.draw(&self.gpu, &mut self.graph, &picture, &view)?;
+        }
         {
-            let attachment = wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-            };
-            let mut pass = self.graph.render("canvas", &[Some(attachment)], None);
-            self.pass.draw_layer(&mut pass, 0);
-            if let Some(particles) = &self.effects.particles {
-                front.iter().for_each(|item| particles.draw_flat(&mut pass, *item));
+            let mut pass = self.graph.render("canvas", &[Some(onto(&view, load))], None);
+            if !changes {
+                world(&self.pass, &self.effects, &mut pass);
             }
             self.pass.draw_layer(&mut pass, 1);
         }

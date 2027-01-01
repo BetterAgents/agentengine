@@ -107,9 +107,11 @@ fn what_a_surface_cannot_do_is_refused_with_its_line() {
 #[test]
 fn a_helper_with_a_name_of_the_engine_is_refused() {
     let own = |name: &str| format!("{PLAIN}\n\nfn {name}(x: f32) -> f32 {{ return x; }}");
-    for name in ["shoulder", "hills3", "scatter", "lit", "fs", "soft_lit", "ae_finite", "ae_mine"] {
+    for name in ["shoulder", "hills3", "scatter", "lit", "fs", "soft_lit"] {
         refused(&own(name), 3, &format!("the engine has a `{name}` too"), "another name");
     }
+    refused(&own("ae_mine"), 3, "`ae_mine` is a name of the engine", "another name");
+    refused(&body("look.color *= ae_numbers(vec4f(1.0)).none;"), 4, "`ae_numbers` is a name of the engine", "");
     // The text around the function would call these too.
     for name in ["saturate", "max", "vec3f", "mat4x4f"] {
         refused(&own(name), 3, &format!("WGSL has a `{name}` too"), "another name");
@@ -125,7 +127,7 @@ fn a_helper_with_a_name_of_the_engine_is_refused() {
 fn the_numbers_of_the_first_line_are_checked() {
     let with = |line: &str| format!("{line}\n{PLAIN}");
     let fix = "`//! numbers heat=1 size=2`";
-    refused(&with("//! numbers a=1 b=1 c=1 d=1 e=1"), 1, "5 numbers, a shader has at most 4", fix);
+    refused(&with("//! numbers a=1 b=1 c=1 d=1 e=1"), 1, "5 numbers, a surface function has at most 4", fix);
     refused(&with("//! numbers heat=1 heat=2"), 1, "`heat` is there twice", fix);
     refused(&with("//! numbers heat=hot"), 1, "`hot` is no number for `heat`", fix);
     refused(&with("//! numbers heat=inf"), 1, "`inf` is no number", fix);
@@ -253,7 +255,7 @@ fn too_many_dear_steps_are_told_with_the_dearest() {
 fn a_further_check_sees_what_was_read_and_can_refuse_it() {
     let check = |read: &Read| {
         assert!(read.text == LAVA && read.numbers.len() == 4 && read.operations > 200);
-        let span = read.module.functions.get_span(read.surface);
+        let span = read.module.functions.get_span(read.entry);
         Err(read.fault(span, "not here", "not so"))
     };
     let fault = Function::read("lava", "mods/hot/lava.wgsl", LAVA, &check).unwrap_err();
@@ -390,4 +392,67 @@ fn an_array_that_would_fill_the_memory_never_reaches_the_compiler() {
     refused(&two(5000), 2, more, short);
     let fine = "const N: u32 = 0x10u;\nalias Row = array<vec2<f32>, N>;\nstruct Rows { a: array<Row, 4,>, b: array<f32, 3i> }\n";
     read(&format!("{fine}{PLAIN}")).unwrap();
+}
+
+const INK: &str = "//! numbers width=2
+fn screen(at: Pixel) -> vec3f {
+    return at.color * (1.0 - outline(at, at.my.width));
+}
+";
+#[test]
+fn a_function_for_the_whole_picture_is_told_by_its_name() -> Result<()> {
+    let ink = read(INK)?;
+    assert!(ink.is_screen() && ink.reads_depth() && ink.numbers() == [("width".to_owned(), 2.)]);
+    // An outline looks at eight neighbours.
+    assert!((1000..1500).contains(&ink.operations()), "{}", ink.operations());
+    assert!(!read(PLAIN)?.is_screen());
+    let colors = "fn screen(at: Pixel) -> vec3f { return near(at, vec2f(2.0, 0.0)).color.brg * hills2(at.spot, 64); }";
+    assert!(!read(colors)?.reads_depth());
+    for part in ["depth", "metres", "place.x", "normal.x"] {
+        let helper = format!("fn deep(at: Pixel) -> f32 {{ return at.{part}; }}\n");
+        let read = read(&format!("{helper}fn screen(at: Pixel) -> vec3f {{ return vec3f(deep(at)); }}"))?;
+        assert!(read.reads_depth(), "{part}");
+    }
+    let many: Vec<_> = (0..SCREEN_NUMBERS).map(|i| format!("n{i}={i}")).collect();
+    let text = |more: &str| {
+        format!("//! numbers {}{more}\nfn screen(at: Pixel) -> vec3f {{ return vec3f(at.my.n15); }}", many.join(" "))
+    };
+    assert_eq!(read(&text(""))?.numbers().len(), SCREEN_NUMBERS);
+    refused(&text(" late=1"), 1, "a screen function has at most 16", "first line");
+    Ok(())
+}
+#[test]
+fn the_other_name_can_be_that_of_a_helper() -> Result<()> {
+    let blend = "fn screen(a: vec3f, b: vec3f) -> vec3f { return 1.0 - (1.0 - a) * (1.0 - b); }";
+    assert!(!read(&format!("{blend}\n{PLAIN}"))?.is_screen());
+    let helper = "fn surface(x: f32) -> f32 { return x; }";
+    assert!(
+        read(&format!("fn screen(at: Pixel) -> vec3f {{ return at.color * surface(2.0); }}\n{helper}"))?.is_screen()
+    );
+    Ok(())
+}
+#[test]
+fn what_is_wrong_with_a_screen_function_is_told_in_its_words() {
+    let screen = |body: &str| format!("fn screen(at: Pixel) -> vec3f {{\n    {body}\n}}\n");
+    refused("fn screen(at: Point) -> vec3f { return vec3f(); }", 1, "`Point`", "fn screen(at: Pixel) -> vec3f");
+    refused("fn screen(at: Pixel) -> vec4f { return vec4f(); }", 1, "vec4f", "fn screen(at: Pixel) -> vec3f");
+    refused(&screen("return at.colour;"), 2, "colour", "did you mean `color`");
+    refused(&screen("return at.zigzag;"), 2, "zigzag", "Pixel has spot");
+    refused(&screen("return nea(at, vec2f(1.0)).color;"), 2, "nea", "did you mean `near`");
+    refused(&screen("return textureSample(at);"), 2, "", "");
+    refused(
+        &screen("var c = at.color; loop { c *= 0.5; if c.x < 0.1 { break; } } return c;"),
+        2,
+        "a loop",
+        "screen function",
+    );
+    refused(&format!("{PLAIN}\n{INK}").replace("//! numbers width=2", ""), 3, "one file", "a file of its own");
+    refused(
+        &format!("fn near(x: f32) -> f32 {{ return x; }}\n{}", screen("return at.color;")),
+        1,
+        "`near` too",
+        "another name",
+    );
+    let most = "sin(near(near(at, vec2f(1.0)), vec2f(1.0)).color) * ".repeat(80);
+    refused(&screen(&format!("return {most} 1.0;")), 2, "a screen function has at most 4096", "near");
 }

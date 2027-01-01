@@ -247,6 +247,8 @@ const ROWS: &[Row] = &[
     free("light", "only drawn"),
     named("camera", PICTURE).links().stands::<crate::Camera>(),
     named("sky", LIGHT),
+    // The first one counts, wherever it is.
+    named("post_process", PICTURE),
     named("hidden", HIDE),
     free("no_reflection", "only drawn"),
     free("light_channels", "only drawn"),

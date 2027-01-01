@@ -183,7 +183,7 @@ fn outside(action: &Action) -> bool {
                 Some("set" | "list" | "changes" | "undo" | "redo" | "choose" | "compare" | "close" | "forget")
             ),
             "act" => args["path"].as_str().is_some_and(|p| p == "tune" || p.starts_with("tune/")),
-            "hash" | "state" | "set" | "send" | "step" | "stats" | "log" | "pause" | "resume" | "describe"
+            "hash" | "state" | "set" | "send" | "step" | "stats" | "log" | "pause" | "resume" | "describe" | "why"
             | "scene" | "scenes" | "scenario" | "scenarios" | "inspect" | "ui" | "player" | "controls" | "input"
             | "hold" | "release" | "axis" => false,
             _ => true,

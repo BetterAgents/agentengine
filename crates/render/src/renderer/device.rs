@@ -818,7 +818,7 @@ impl Renderer {
         let r = &mut self.resources;
         r.programs.anticipate(gpu, &r.shaders, shader)
     }
-    /// The surface functions of the game, all that there are: each is prepared for every way that a picture is drawn. Call
+    /// The functions of the game, all that there are: each is prepared for every way that a picture is drawn. Call
     /// before loading, or before [`Self::reload`] after an edit.
     pub fn set_functions(&mut self, all: Vec<crate::Function>) -> Result<()> {
         self.resources.programs.set_functions(all)
@@ -1082,6 +1082,10 @@ impl Renderer {
             r.programs.focus(gpu, &r.shaders, &r.layouts, key, Some(&pass.materials))
         });
         let focus = focus.transpose()?;
+        let screens = match &view.environment.screen {
+            Some(_) => r.programs.screens(gpu, &r.shaders)?,
+            None => None,
+        };
         self.drawn += 1;
         let begin = |slot: &mut Slot| {
             (slot.age, slot.drawn) = (0, self.drawn);
@@ -1111,8 +1115,8 @@ impl Renderer {
         camera.camera = camera.camera.relative(pass.batch.origin);
         let record = Phase::Record.start();
         let rays = Some(&mut r.rays);
-        let stats =
-            pass.encode(gpu, graph, &camera, guest, merge.as_deref(), bloom.as_ref(), focus, reflection, rays)?;
+        let (merge, bloom) = (merge.as_deref(), bloom.as_ref());
+        let stats = pass.encode(gpu, graph, &camera, guest, merge, bloom, focus, reflection, rays, screens.as_ref())?;
         if let Some(t) = dest {
             graph.encoder.copy_texture_to_texture(pass.output.as_image_copy(), t.as_image_copy(), t.size());
         }

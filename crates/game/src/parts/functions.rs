@@ -182,7 +182,7 @@ fn a_wrong_name_is_told_with_the_one_that_was_meant() {
     assert_eq!(alone.0, "`numbers` without a `shader`");
     // The shader of a whole pass is a mistake for a material alone.
     let (cause, file, _) = fault("shader = 'own_pass'");
-    assert_eq!((&*cause, &*file), ("this is a whole shader and no surface function", "shaders/own_pass.wgsl"));
+    assert_eq!((&*cause, &*file), ("this is a whole shader and not a surface function", "shaders/own_pass.wgsl"));
 }
 
 #[test]
