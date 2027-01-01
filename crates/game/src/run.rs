@@ -849,19 +849,39 @@ impl<G: Game> Screen<G> {
         }
         Ok(!self.again.waits())
     }
-    /// The window ends because of this. If it is for the card, the game of the player is kept, and they read what to do.
+    /// The window ends because of this. The game of the player is kept, and they read what to do.
     pub(crate) fn keep(&mut self, fault: Fault) -> Fault {
         let ends = agentengine_gpu::is_lost(&fault) || agentengine_gpu::is_full(&fault);
         let gone = self.gone().or_else(|| ends.then(|| fault.clone()));
-        let Some(gone) = gone else { return fault };
         let session = &mut self.host.session;
+        let Some(gone) = gone else {
+            // An author reads the cause. What was broken before is told and kept.
+            let is_new = session.reports.is_some() && session.broken.is_none();
+            return if is_new { unfinished::also(fault, &self.kept()) } else { fault };
+        };
         session.fault(&gone);
-        let kept = match &self.offer {
+        unfinished::told(&gone, &self.kept())
+    }
+    fn kept(&mut self) -> Result<Kept> {
+        match &self.offer {
             // The one that they were asked about is still there.
             Some(_) => Ok(Kept::Offered),
-            None => session.keep_unfinished(self.live.as_ref().map_or(Place::Alone, |live| live.place())),
-        };
-        unfinished::told(&gone, &kept)
+            None => {
+                let place = self.live.as_ref().map_or(Place::Alone, |live| live.place());
+                self.host.session.keep_unfinished(place)
+            }
+        }
+    }
+    /// This state has no picture, whatever the card does. An author can still look at it. A player would only see that it is
+    /// over, so their game is kept.
+    pub(crate) fn has_no_picture(&mut self, fault: Fault) {
+        let session = &mut self.host.session;
+        // What they are asked about stays where it is, and how they answer is not known.
+        let is_new = session.reports.is_some() && session.broken.is_none() && self.offer.is_none();
+        session.has_no_picture(fault);
+        if is_new && let Some(broken) = self.host.session.broken.take() {
+            self.host.session.broken = Some(unfinished::also(broken, &self.kept()));
+        }
     }
 
     fn open(&mut self, window: &Arc<Window>) -> Result<()> {
@@ -939,7 +959,12 @@ impl<G: Game> Screen<G> {
         if let Some(offer) = &self.offer
             && !matches!(
                 event,
-                Input::Quit | Input::Resize { .. } | Input::Focus(_) | Input::Pad { .. } | Input::Modifiers { .. }
+                Input::Quit
+                    | Input::Resize { .. }
+                    | Input::Focus(_)
+                    | Input::Leave
+                    | Input::Pad { .. }
+                    | Input::Modifiers { .. }
             )
         {
             if let Some(answer) = offer.answer(event) {
@@ -1046,8 +1071,7 @@ impl<G: Game> Screen<G> {
             // What was clicked belongs to the next tick.
             let size = self.host.size;
             if let Err(fault) = self.host.describe_ui(size, false) {
-                self.host.session.fault(&fault);
-                self.host.session.break_off(fault);
+                self.has_no_picture(fault);
             }
         }
         #[cfg(feature = "mods")]
@@ -1275,11 +1299,10 @@ impl<G: Game> Screen<G> {
                 if let Some(gone) = self.gone() {
                     return Err(gone);
                 }
-                // An author can still look at the state. A player would only see that it is over.
                 if self.host.session.reports.is_some() && agentengine_gpu::is_full(&fault) {
                     return Err(fault);
                 }
-                self.host.session.has_no_picture(fault);
+                self.has_no_picture(fault);
                 return Ok(());
             }
         };

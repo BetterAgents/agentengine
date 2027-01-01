@@ -23,6 +23,7 @@ pub struct Heights {
 impl Physics {
     /// The same as [`add_model`](Self::add_model) for ground from heights: rows from north to south with `columns`
     /// heights each, over `size` metres along x and z around the entity.
+    /// Bodies stay on its upper side, and come through from below. So do they below a parent that mirrors it.
     pub fn add_heights(&mut self, name: &str, size: Vec2, columns: u32, heights: &[f32]) {
         let rows = heights.len() as u32 / columns.max(1);
         let mut points = vec![Vec3::new(size.x, 0., size.y)];
@@ -61,6 +62,15 @@ pub fn ground(model: &Model<Point>, scale: Vector) -> Option<Result<SharedShape,
     let scale = Vector::new(size.x, 1., size.z) * scale;
     // Nobody stumbles over the edges between its triangles.
     Some(Ok(field([rows, columns], &heights, scale, HeightFieldFlags::FIX_INTERNAL_EDGES)))
+}
+
+/// What belongs to the place of ground from heights below a mirrored parent, where `turn` is how it lies in the world. A
+/// mirrored matrix is a turn and a mirror in all three directions, or half a turn more and a mirror in one. Only the side of
+/// the ground along its own Y is solid, so take the one of the two with which that is above.
+pub fn upright(model: &Model<Point>, turn: Rotation, scale: Vector) -> Option<(Rotation, Vector)> {
+    let is_over = scale.max_element() < 0. && (turn * Vector::Y).y < 0.;
+    let is_ground = matches!(model.triangles[..], [[_, _, HEIGHTS]]);
+    (is_ground && is_over).then(|| (Rotation::from_xyzw(1., 0., 0., 0.), scale * Vector::new(1., -1., -1.)))
 }
 
 /// Ground from rows of heights. Rapier finds nothing on one with a scale below 0, so the heights themselves are mirrored.

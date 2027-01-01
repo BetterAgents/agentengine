@@ -39,6 +39,8 @@ impl Physics {
             let carrier = std::iter::successors(Some(entity), |e| world.parent(*e))
                 .find(|e| world.has::<Body>(*e) || world.has::<Character>(*e));
             let (_, scale) = carrier.map_or_else(|| global(world, entity), |parent| relative(world, entity, parent));
+            let turn = || global(world, entity).0.rotation * offset(collider).rotation;
+            let scale = self.upright(&collider.shape, turn(), scale).map_or(scale, |(_, scale)| scale);
             ready.add(self, collider, outward(scale)).map_err(|fault| Fault {
                 cause: format!("collider of `{}`: {}", world.label(entity), fault.cause),
                 ..fault

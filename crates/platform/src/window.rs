@@ -5,7 +5,7 @@ use gilrs::{
     ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -102,6 +102,41 @@ impl Mouse {
     }
 }
 
+/// Whether the mouse is over the window. The systems do not agree: macOS and Windows tell at the edge that it leaves, also
+/// while something is dragged, and say nothing more once the button comes up outside. X11 can do so too, and Wayland waits
+/// until then.
+#[derive(Default)]
+struct Presence {
+    is_out: bool,
+    buttons: BTreeSet<MouseButton>,
+    /// Without the focus nobody tells for certain that a button comes up. macOS does.
+    unsure: bool,
+}
+impl Presence {
+    fn moved(&mut self) {
+        self.is_out &= !self.buttons.is_empty();
+    }
+    /// Whether it is gone now, as in the others.
+    fn left(&mut self) -> bool {
+        self.is_out = true;
+        self.unsure || self.buttons.is_empty()
+    }
+    fn click(&mut self, button: MouseButton, down: bool) -> bool {
+        if down {
+            self.buttons.insert(button);
+            return false;
+        }
+        self.buttons.remove(&button) && self.is_out && self.buttons.is_empty()
+    }
+    fn focus(&mut self, focused: bool) -> bool {
+        self.unsure = !focused;
+        if focused {
+            self.buttons.clear();
+        }
+        !focused && self.is_out
+    }
+}
+
 /// A key held across a window switch can generate a synthetic press (Windows)
 /// and real repeats (also macOS). Only repeat a press we actually received.
 #[derive(Default)]
@@ -166,6 +201,7 @@ pub struct Desktop {
     focused: bool,
     cursor: Vec2,
     modifiers: ModifiersState,
+    presence: Presence,
     /// The left button went down with Control, on a Mac.
     secondary: bool,
     last_click: Option<(u8, Vec2, Instant)>,
@@ -235,6 +271,9 @@ impl Desktop {
                 self.settle();
                 self.last_click = None;
                 emit(Input::Focus(focused));
+                if self.presence.focus(focused) {
+                    emit(Input::Leave);
+                }
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => emit(self.resize()),
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
@@ -277,7 +316,15 @@ impl Desktop {
                     emit(input);
                 }
             }
+            WindowEvent::CursorEntered { .. } => self.presence.is_out = false,
+            // One that is captured belongs to the game wherever it is.
+            WindowEvent::CursorLeft { .. } => {
+                if self.presence.left() && self.mouse.actual != MouseMode::Captured {
+                    emit(Input::Leave);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                self.presence.moved();
                 if let Some(input) =
                     self.mouse.absolute(&mut self.cursor, Vec2::new(position.x as f32, position.y as f32))
                 {
@@ -285,6 +332,7 @@ impl Desktop {
                 }
             }
             WindowEvent::MouseInput { button, state, .. } => {
+                let is_gone = self.presence.click(button, state == ElementState::Pressed);
                 let button = match button {
                     MouseButton::Left => 1,
                     MouseButton::Right => 2,
@@ -300,6 +348,9 @@ impl Desktop {
                     button
                 };
                 emit(click(&mut self.last_click, button, down, at, Instant::now()));
+                if is_gone && self.mouse.actual != MouseMode::Captured {
+                    emit(Input::Leave);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => match delta {
                 MouseScrollDelta::LineDelta(x, y) => emit(Input::Wheel { delta: Vec2::new(x, y), at }),
@@ -579,6 +630,7 @@ impl<A: App> ApplicationHandler for Runner<A> {
                 mouse: Mouse::default(),
                 cursor: Vec2::ZERO,
                 modifiers: ModifiersState::empty(),
+                presence: Presence::default(),
                 secondary: false,
                 last_click: None,
                 shaking: Shaking::default(),
@@ -1072,4 +1124,31 @@ fn iso_key_released_across_an_editing_change() {
         assert!(held.keys.is_empty() && keyboard.pressed.is_empty());
     }
     crate::macos::editing(false);
+}
+
+#[test]
+fn the_mouse_is_gone_at_the_edge_or_when_what_it_drags_is_let_go() {
+    let (left, right) = (MouseButton::Left, MouseButton::Right);
+    let mut mouse = Presence::default();
+    assert!(!mouse.click(left, true) && !mouse.click(left, false), "a click in the window");
+    assert!(mouse.left());
+    mouse.moved();
+    assert!(!mouse.is_out && !mouse.click(left, true));
+    // It is dragged out, and still moves there.
+    assert!(!mouse.left() && !mouse.click(right, true));
+    mouse.moved();
+    assert!(!mouse.click(left, false) && mouse.click(right, false));
+    // Out and back again, as Windows tells it: that it is there, and then where.
+    mouse.is_out = false;
+    assert!(!mouse.click(left, true) && !mouse.left());
+    mouse.is_out = false;
+    assert!(!mouse.click(left, false));
+    // The window loses the focus meanwhile. Some systems still tell what happens outside, and that the button comes up.
+    assert!(!mouse.click(left, true) && !mouse.left() && mouse.focus(false));
+    mouse.moved();
+    assert!(mouse.click(left, false));
+    // Others do not, and it is over the window once more before that has the focus again.
+    mouse.is_out = false;
+    assert!(!mouse.click(left, true) && !mouse.focus(false) && mouse.left() && !mouse.focus(true));
+    assert!(!mouse.click(left, false) && mouse.left());
 }

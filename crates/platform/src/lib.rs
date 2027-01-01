@@ -41,6 +41,9 @@ pub enum Input {
         at: Vec2,
         delta: Vec2,
     },
+    /// The mouse has left the window. While a button is down it still moves and comes up outside, so this comes after that.
+    /// `Move` says that it is back.
+    Leave,
     Wheel {
         delta: Vec2,
         at: Vec2,

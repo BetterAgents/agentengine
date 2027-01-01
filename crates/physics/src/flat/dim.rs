@@ -266,6 +266,9 @@ pub fn like_a_ball(mass: f32, radius: f32) -> MassProperties {
 pub fn ground(_: &crate::common::Model<Point>, _: Vector) -> Option<Result<SharedShape, Refusal>> {
     None
 }
+pub fn upright(_: &crate::common::Model<Point>, _: Rotation, _: Vector) -> Option<(Rotation, Vector)> {
+    None
+}
 
 /// The shapes that space does not have.
 pub fn special(shape: &Shape2, scale: Vector) -> Result<SharedShape, Refusal> {

@@ -131,7 +131,8 @@ pictures before this one that smooth it. For a game without a window the next ca
 The game ends if no card opens within 15 seconds, if the fourth one goes within a minute, or if the card has no memory
 left. Then the engine keeps the state in `player.unfinished.json` beside the profile, and the next start asks whether to
 go on from there. No list shows the file, and no saved game of the player is touched. A room is kept at its host as the
-saved room `unfinished`, for the menu of `lobby`. Your own game leaves a state in `.x/crash`, and says the `--state` that
+saved room `unfinished`, for the menu of `lobby`. A picture that fails for another reason ends the game of a player too,
+with a report, and their state is kept in the same way. Your own game leaves a state in `.x/crash`, and says the `--state` that
 goes on from it.
 
 `agentengine call card lose=true` takes the card away from a game that runs, other than one with a `lobby`. The log tells

@@ -527,6 +527,12 @@ impl Physics {
         }
     }
 
+    /// For ground below a mirrored parent: what turns it, and the scale that is left.
+    pub(super) fn upright(&self, shape: &Shape, turn: Rotation, scale: Vector) -> Option<(Rotation, Vector)> {
+        let Shape::Model { name, .. } = shape else { return None };
+        upright(self.state.models.get(name)?, turn, scale)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fit(
         &mut self,
@@ -539,7 +545,10 @@ impl Physics {
         prepared: &PreparedColliders,
         later: &mut Later,
     ) -> Outfit {
-        let (within, scale) = scaled(scale, &offset(collider));
+        let (mut within, mut scale) = scaled(scale, &offset(collider));
+        if let Some((half, now)) = self.upright(&collider.shape, link.pose.rotation * within.rotation, scale) {
+            (within.rotation, scale) = (within.rotation * half, now);
+        }
         let pose = seen * within;
         let glance = figure(&collider.shape, true);
         let carrier_bits = carrier.map(Entity::to_bits);

@@ -189,9 +189,55 @@ fn only_a_game_that_is_whole_is_kept() {
     std::fs::create_dir_all(home.path().join(FILE).join("full")).unwrap();
     let told = told(&lost(), &session.keep_unfinished(Place::Alone));
     assert!(told.fix.contains("could not be kept"), "{told}");
-    // Any other fault stays what it is.
-    let other = Fault::new("the window has no format that can be drawn");
-    assert_eq!(window(session).keep(other.clone()).to_string(), other.to_string());
+    // Any other fault keeps its cause.
+    let other = window(session).keep(Fault::new("the window has no format that can be drawn"));
+    assert!(other.cause.starts_with("the window has no") && other.fix.contains("could not be kept"), "{other}");
+}
+
+#[test]
+fn a_picture_that_fails_does_not_take_the_game_away() {
+    let (files, home) = folders();
+    let mut session = start(files.path(), home.path());
+    go(&mut session, 12);
+    let hash = session.hash();
+    let mut screen = window(session);
+    for _ in 0..2 {
+        screen.has_no_picture(Fault::new("a symptom"));
+        let broken = screen.host.session.broken.clone().unwrap();
+        assert_eq!(
+            (broken.cause.as_str(), broken.fix.matches("offers to go on").count()),
+            ("a symptom", 1),
+            "{broken}"
+        );
+        assert!(broken.fix.contains("begin as usual. And a report lies in"), "{broken}");
+    }
+    // What ends the window then says nothing new, and does not take away what is kept.
+    assert_eq!(screen.keep(Fault::new("the end")).to_string(), Fault::new("the end").to_string());
+    drop(screen);
+
+    let mut screen = window(start(files.path(), home.path()));
+    // A picture that fails while they are asked leaves it there as well, and promises nothing.
+    screen.has_no_picture(Fault::new("a symptom"));
+    assert!(!screen.host.session.broken.as_ref().unwrap().fix.contains("offers to go on"));
+    drop(screen);
+    let mut session = start(files.path(), home.path());
+    assert!(Offer::of(&session).unwrap().settle(Answer::GoOn, &mut session).is_none());
+    assert_eq!((session.tick.0, session.hash()), (12, hash));
+
+    // The same if the window ends for a reason of its own.
+    go(&mut session, 3);
+    let told = window(session).keep(Fault::new("the window is gone").fix("open another one"));
+    assert!(told.cause == "the window is gone" && told.fix.contains("offers to go on"), "{told}");
+    assert!(told.fix.ends_with("And open another one"), "{told}");
+    assert!(Offer::of(&start(files.path(), home.path())).is_some());
+
+    // An author looks at the state where it is.
+    let mut session = Session::<Count>::new(7, None, files.path().into()).unwrap();
+    go(&mut session, 12);
+    let mut screen = window(session);
+    screen.has_no_picture(Fault::new("a symptom"));
+    assert_eq!(screen.host.session.broken.as_ref().unwrap().to_string(), Fault::new("a symptom").to_string());
+    assert!(!files.path().join(crate::crash::FOLDER).exists());
 }
 
 #[test]

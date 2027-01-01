@@ -273,7 +273,7 @@ pub fn like_a_ball(mass: f32, radius: f32) -> MassProperties {
     MassProperties::new(Vector::ZERO, mass, Vector::splat(0.4 * mass * radius * radius))
 }
 
-pub use super::heights::ground;
+pub use super::heights::{ground, upright};
 
 /// The shapes that the plane does not have.
 pub fn special(shape: &Shape, scale: Vector) -> Result<SharedShape, Refusal> {

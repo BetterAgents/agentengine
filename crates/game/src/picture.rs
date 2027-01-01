@@ -669,10 +669,10 @@ impl Composer {
             view,
             motion: shot.motion,
             eye: eye.or_else(|| scene.and_then(|world| camera(world, who, &session.places, shot.weight))),
-            pointer: match &pane {
+            pointer: session.controls.points().then(|| match &pane {
                 Some(pane) => pane.pointer(session.controls.pointer(), session.settings.canvas),
                 None => session.controls.pointer(),
-            },
+            }),
             sky,
             post_process: screen,
             background: session.settings.background,
