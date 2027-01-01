@@ -711,6 +711,17 @@ impl Physics {
                 continue;
             }
             let pushed = way.solid(stop.solid).is_some_and(|solid| way.is_dynamic(solid));
+            // Somebody who swims or flies glides under a ceiling as others walk over the ground. Where that leads nowhere
+            // its edge is a wall, and also for somebody who rises and so gets around it.
+            if flies && rise <= 0. && !pushed && stop.normal.dot(up) <= -way.flat {
+                let here = way.pose;
+                if way.go(slide(left, stop.normal), None).is_none() {
+                    level = slide(level, stop.normal);
+                    level -= up * level.dot(up);
+                    break;
+                }
+                way.pose = here;
+            }
             // How fast it can go on behind what it pushes.
             let mut follows = 0.;
             if pushed {

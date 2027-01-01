@@ -173,5 +173,6 @@ fn go(game: &State, hero: Entity, to: Vec3) -> (Vec3, bool) {
     let weight = 2. * legs.height / (legs.fall * legs.fall);
     let time = body.velocity.y / weight + real::sqrt(f64::from(2. * high / weight).max(0.)) as f32;
     let short = high < 0.1 || time * legs.run < far - 0.7;
-    (way, short && far > 0.5 && legs.notes.air_jumps > 0 && !legs.notes.jump)
+    // Whoever is right below a cloud needs it too.
+    (way, short && (far > 0.5 || high < -0.3) && legs.notes.air_jumps > 0 && !legs.notes.jump)
 }
