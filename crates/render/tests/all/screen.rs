@@ -140,7 +140,11 @@ fn it_knows_how_far_things_are_where_they_are_and_how_they_are_turned() -> Resul
 #[test]
 fn an_outline_goes_around_a_thing_and_not_over_its_faces() -> Result<()> {
     for (samples, smoothing) in [(1, Smoothing::Samples), (4, Smoothing::Best)] {
-        let mut stage = Stage::new(samples, smoothing, &[("ink", "return vec3f(1.0 - outline(at, 45.0));")])?;
+        let mut stage = Stage::new(
+            samples,
+            smoothing,
+            &[("ink", "return vec3f(1.0 - outline(at, 45.0));"), ("none", "return vec3f(1.0 - outline(at, 0.0));")],
+        )?;
         stage.view.environment.screen = Some(screen("ink"));
         let ink = stage.draw()?;
         // Across the box: paper, a line of two pixels, paper, a line, paper.
@@ -150,6 +154,8 @@ fn an_outline_goes_around_a_thing_and_not_over_its_faces() -> Result<()> {
         assert_eq!(lines, 4, "{row:?}");
         assert!(row.iter().filter(|dark| **dark).count() <= 12, "{row:?}");
         assert_eq!(pixel(&ink, 32, 24), [255; 3]);
+        stage.view.environment.screen = Some(screen("none"));
+        assert!(stage.draw()?.iter().all(|pixel| pixel[..3] == [255; 3]), "a line without width");
     }
     Ok(())
 }

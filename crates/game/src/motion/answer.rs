@@ -257,6 +257,23 @@ impl<G: Game> Answers<G> {
         if new.is_empty() { command.filter(|_| !goes_on).into_iter().collect() } else { new }
     }
 
+    /// The hands as they are, without what is new. What was let go at the same time is let go in both games: else they
+    /// would differ because of that.
+    fn without_news(&self, session: &Session<G>) -> Controls {
+        let mut hands = self.controls.clone();
+        let now = session.controls.fingers();
+        for (name, before) in &self.fingers {
+            match now.get(name) {
+                None if hands.release(name).is_err() => drop(hands.push(name, None)),
+                Some(value) if value.abs() < before.abs() && value * before >= 0. => {
+                    drop(hands.push(name, Some(*value)));
+                }
+                _ => {}
+            }
+        }
+        hands
+    }
+
     pub fn before(&mut self, session: &mut Session<G>, size: [u32; 2]) {
         self.size = size;
         if std::mem::replace(&mut self.edits, session.edits) != session.edits {
@@ -273,7 +290,7 @@ impl<G: Game> Answers<G> {
         if self.done.len() >= KEYS || same >= AGAIN {
             return;
         }
-        let Ok(mut without) = session.copy_with(self.controls.clone()) else { return };
+        let Ok(mut without) = session.copy_with(self.without_news(session)) else { return };
         // So that both interfaces have the same clock.
         without.smooth = true;
         let lookers = self.lookers.get_or_insert_with(|| {

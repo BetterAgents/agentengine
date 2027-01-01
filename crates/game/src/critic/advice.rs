@@ -63,6 +63,7 @@ impl Advice {
                     Flaw::new(Topic::Speed, "contact pass", 0.24, 1.)
                         .of(&name)
                         .at(tick, None)
+                        .seen("the settings of that sky")
                         .what(format!("sky `{name}` uses an extra full-screen contact pass without occlusion"))
                         .fix(fix),
                 );

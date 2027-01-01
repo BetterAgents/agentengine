@@ -126,6 +126,21 @@ fn keys(pressed: &[(String, u64)], tick: u64) -> Vec<(&str, u64)> {
     all
 }
 
+/// How often it was pressed without a jump after it. One press can come before two jumps, such as one and its rebound.
+fn vain(pressed: &[(String, u64)], input: &str, jumps: usize) -> usize {
+    pressed.iter().filter(|(own, _)| own == input).count().saturating_sub(jumps)
+}
+
+/// After how many ticks the key for jumping usually lifts somebody, if it is that key at all. Whoever pushes a stick many
+/// times and is thrown up once was not lifted by the stick, and a press in the air that waits for the ground is meant.
+fn usual(jumps: &[Vec<(&str, u64)>], pressed: &[(String, u64)], own: &str) -> Option<u64> {
+    let mut all: Vec<u64> =
+        jumps.iter().flatten().filter(|(input, _)| *input == own).map(|(_, ticks)| *ticks).collect();
+    all.sort_unstable();
+    let middle = *all.get(all.len().checked_sub(1)? / 2)?;
+    (middle <= SOON || vain(pressed, own, all.len()) <= all.len()).then_some(middle)
+}
+
 /// One key is for jumping. Whoever goes ahead over a stone, or is thrown by a blow, leaves the ground by itself, and
 /// another key can have been pressed shortly before that. So it is the one that came before the most jumps, did not
 /// come long before, was not pressed for something else, and came last.
@@ -135,12 +150,10 @@ fn own_key<'a>(jumps: &[Vec<(&'a str, u64)>], pressed: &[(String, u64)]) -> Opti
         let (count, all) = known.entry(input).or_default();
         (*count, *all) = (*count + 1, *all + ticks);
     }
-    // One press can come before two jumps, such as a jump and its rebound.
-    let vain = |input: &str, count: usize| pressed.iter().filter(|(own, _)| own == input).count().saturating_sub(count);
     let rank = |(input, (count, ticks)): &(&'a str, (usize, u64))| {
         let (count, ticks) = (*count, *ticks);
         let mean = ticks / count as u64;
-        (Reverse(count), mean > SOON, vain(input, count), mean)
+        (Reverse(count), mean > SOON, vain(pressed, input, count), mean)
     };
     known.into_iter().min_by_key(rank).map(|(input, _)| input)
 }
@@ -247,8 +260,9 @@ pub fn judge(scene: &Scene, id: Id, track: &Track, findings: &mut Vec<Finding>) 
         let meant = own.and_then(|own| keys.iter().find(|(input, _)| *input == own));
         jump.key = meant.or(keys.first()).map(|(input, ticks)| ((*input).to_owned(), *ticks));
     }
-    let keyed = jumps.iter().filter_map(|jump| Some((jump, jump.key.as_ref()?)));
-    let late = keyed.filter(|(_, (input, _))| Some(input.as_str()) == own).max_by_key(|(_, (_, ticks))| *ticks);
+    let usual = own.and_then(|own| usual(&before, &scene.log.pressed, own));
+    let mut keyed = jumps.iter().filter_map(|jump| Some((jump, jump.key.as_ref()?)));
+    let late = keyed.find(|(_, (input, ticks))| Some(input.as_str()) == own && Some(*ticks) == usual);
     if let Some((jump, (input, ticks))) = late.filter(|(_, (_, ticks))| *ticks >= 6) {
         findings.push(Finding {
             about: About::Jump,
@@ -288,4 +302,21 @@ fn the_key_for_jumping_is_not_the_one_before() {
     assert_eq!(key(&[("alt", 10), ("space", 35), ("space", 50)], &[37]).unwrap(), "space");
     // One press before two jumps: the second one is a rebound, or a throw by a drum.
     assert_eq!(key(&[("space", 35)], &[36, 50]).unwrap(), "space");
+}
+
+#[test]
+fn a_key_is_only_late_if_it_is_the_one_that_lifts() {
+    let late = |pressed: &[(&str, u64)], left: &[u64]| {
+        let pressed: Vec<(String, u64)> = pressed.iter().map(|(key, at)| ((*key).into(), *at)).collect();
+        let jumps: Vec<_> = left.iter().map(|tick| keys(&pressed, *tick)).collect();
+        usual(&jumps, &pressed, own_key(&jumps, &pressed)?)
+    };
+    // A wind-up before each jump.
+    assert_eq!(late(&[("space", 10), ("space", 110)], &[33, 133]), Some(24));
+    // Somebody walks here and there, and a blow throws them up once.
+    assert_eq!(late(&[("ahead", 10), ("ahead", 60), ("ahead", 110), ("ahead", 160)], &[33]), None);
+    // The second press was in the air, and waited for the ground.
+    assert_eq!(late(&[("space", 10), ("space", 40)], &[10, 52]), Some(1));
+    // One press before two jumps: the second one is a rebound.
+    assert_eq!(late(&[("space", 35)], &[36, 50]), Some(2));
 }

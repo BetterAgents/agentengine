@@ -1,0 +1,3 @@
+# Only to look at. The blow comes from `system/orders`.
+spawned = true
+mesh.model.file = "models/shot-arrow.glb"

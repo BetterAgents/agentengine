@@ -1,0 +1,71 @@
+about = "Orders to many, as in a strategy game: choose with a box or a click, groups on the number keys, walk in a formation that is dragged, attack, fight on the way, rings and places on the ground, and a view from above that moves at the edges of the picture."
+tags = ["rts", "strategy", "select", "selection", "units", "box", "marquee", "drag", "orders", "command", "army", "squad", "formation", "attack move", "control groups", "camera", "pan", "edge scrolling", "top-down", "battle", "tactics"]
+world = "space"
+needs = ["system/health", "system/moves", "camera/top", "sound/combat"]
+use = """
+# In a scene, in place of the `player` and the `camera` of a new game. The view looks at the one who commands:
+[entities.player]
+at = [0, 0, 6]
+commander = { player = true, team = "us" }
+[entities.camera]
+prefab = "camera-top"
+[entities.camera.rig]
+target = "player"
+distance = 26
+mouse = 0
+fades = 0
+ahead = 0
+dead_zone = [0, 0]
+damping = 0.12
+limits = { from = [-40, -5, -40], to = [40, 20, 40] }      # The view stays in there.
+
+# In `assets/prefabs/soldier.toml`. Any figure will do. This one has no blow to show. With `extends = "knight"` of
+# `character/knight` in place of the first four lines they strike with a sword:
+character = {}
+collider = { shape.capsule = { radius = 0.35, height = 1.7 }, offset = [0, 0.85, 0] }
+animator = { model = "mannequin", graph = "person" }
+turns = {}
+walker = { speed = 3.6 }      # `rank = 1` stands behind those with 0, for archers.
+health = { most = 60, team = "us" }
+unit = { reach = 0.7, harm = 12, sound = "swing" }     # An archer: reach = 11, sight = 13, shows = "shoot"
+# In the scene again. Everybody with a `health` of another team is an enemy, a house or a gate too:
+[entities.soldier]
+prefab = "soldier"
+at = [[-4, 0, 2], [-2.5, 0, 2], [-1, 0, 2], [-4, 0, 3.5], [-2.5, 0, 3.5], [-1, 0, 3.5]]
+[entities.raider]
+prefab = "soldier"
+at = [[9, 0, 0], [9, 0, 1.5]]
+health = { most = 40, team = "them" }
+material.color = "#b04a3a"
+
+// In src/state.rs, at the top:
+use crate::kit::{health, orders};
+
+// In `settings`. The left button chooses, and a drag draws the box. The right one sends them or attacks, and a drag
+// draws the front of the formation. Shift adds and takes away, Ctrl fights on the way, Ctrl and a number gives the
+// number, the number alone chooses, twice brings the view there. X stops. WASD, arrows and the edges move the view.
+orders::Wish::keys(&mut settings.bindings);
+// In `enum Command`:
+Orders(orders::Wish),
+// In `controls`:
+send.extend(orders::Wish::read(&self.world, input, &self.physics).map(Command::Orders));
+// In `step`, with the other commands:
+Command::Orders(wish) => wish.give(&mut self.world),
+// In `step`, before `step.navigate(..)` and `step.physics(..)`, which a new game has already:
+let told = orders::step(&mut self.world, step, &self.physics, &self.navigation.mesh);
+let mut hits = told.hits;
+hits.extend(health::step(&mut self.world));
+// In `draw`:
+orders::draw(&self.world, frame);
+// In place of `if self.menu || self.is_won()` in `mouse`, as the pointer is needed:
+Mouse::Visible
+
+// `feel/hit` and `feel/numbers` show `hits`, with bars over the heads. `told.order` and `told.chosen` are for a voice that
+// answers, `told.begins` for arrows. With `harm = 0` the game hurts by itself: `told.blows` says who strikes whom.
+// Orders without a mouse, for the interface, an agent or an opponent of your own with `player = false`:
+orders::Wish { order: Some(orders::Order::Attack(gate)), ..Default::default() }.give(&mut self.world);
+self.world.get_mut::<orders::Commander>(king).unwrap().wish = wish;
+"""
+
+[picture]
+script = "step 30; input pointer 250 150; hold choose; step 2; input pointer 760 640; step 2; release choose; step 2; input pointer 900 200; step 2; hold order; step 2; input pointer 960 480; step 4"

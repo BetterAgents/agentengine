@@ -1,0 +1,10 @@
+# One of ours with a sword. `walker` gives it room in the formation, and `unit` its strength.
+spawned = true
+
+extends = "knight-blue"
+walker = { speed = 3.6 }
+health = { most = 60, team = "us" }
+unit = { reach = 0.7, harm = 12 }
+voice = "man"
+bar = {}
+on_ground = {}

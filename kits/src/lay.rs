@@ -1,5 +1,5 @@
-//! Brings the files of all pieces to the places that they would have in a game: `kits/assets` for the game that shows
-//! them, and a folder of its own for each starting point. The build does it, and the running game does it again
+//! Brings the files of all pieces to the places that they would have in a game: `kits/assets` and `kits/shaders` for the
+//! game that shows them, and a folder of its own for each starting point. The build does it, and the running game does it again
 //! when something has changed, so a file that was edited in a piece is seen within seconds, and with `reload` at once.
 use crate::reader::kit::{Kit, START, files_in, with_needs};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,9 +14,14 @@ pub const KITS: &str = env!("CARGO_MANIFEST_DIR");
 /// Tells Git to leave the folder alone, and this code that everything in it is a copy.
 const MARK: &str = ".gitignore";
 
+/// The folders of a game that are made of copies.
+const PLACES: [&str; 2] = ["assets", "shaders"];
+
 /// A folder of a piece, and where its files go.
 pub struct Source {
     folder: PathBuf,
+    /// The folder of the game that they go to: one of [`PLACES`].
+    place: &'static str,
     /// The name of the piece, if this is its folder `demo`. Its scenes get that name, and what lies in folders there is
     /// laid as it is: `demo/dialogues/inn.txt` is `assets/dialogues/inn.txt`.
     scenes: Option<String>,
@@ -30,7 +35,7 @@ pub fn pieces() -> Vec<String> {
     };
     let kits = Path::new(KITS);
     let mut all: Vec<String> = Vec::new();
-    for group in folders(kits).into_iter().filter(|group| !["src", "assets"].contains(&group.as_str())) {
+    for group in folders(kits).into_iter().filter(|group| !["src", "assets", "shaders"].contains(&group.as_str())) {
         let names = folders(&kits.join(&group)).into_iter().map(|name| format!("{group}/{name}"));
         all.extend(names.filter(|name| kits.join(name).join("kit.toml").is_file()));
     }
@@ -42,30 +47,30 @@ fn is_start(name: &str) -> bool {
     name.split('/').next() == Some(START)
 }
 
-fn assets(name: &str) -> Source {
-    Source { folder: Path::new(KITS).join(name).join("assets"), scenes: None }
+fn files(name: &str) -> [Source; 2] {
+    PLACES.map(|place| Source { folder: Path::new(KITS).join(name).join(place), place, scenes: None })
 }
 fn demo(name: &str) -> Source {
     let folder = Path::new(KITS).join(name).join("demo");
-    Source { folder, scenes: Some(name.into()) }
+    Source { folder, place: "assets", scenes: Some(name.into()) }
 }
 
 /// For the game that shows all pieces. A starting point is a game of its own, whose scenes need its own code.
 pub fn of_all() -> Vec<Source> {
     let names = pieces().into_iter().filter(|name| !is_start(name));
-    names.flat_map(|name| [assets(&name), demo(&name)]).collect()
+    names.flat_map(|name| files(&name).into_iter().chain([demo(&name)])).collect()
 }
 
 /// What a new game gets when somebody adds only this piece.
 pub fn of_one(kits: &[Kit], name: &str) -> Vec<Source> {
-    with_needs(kits, &[name.to_owned()]).iter().map(|kit| assets(&kit.name)).collect()
+    with_needs(kits, &[name.to_owned()]).iter().flat_map(|kit| files(&kit.name)).collect()
 }
 
 /// For one starting point: what a new game would get.
 pub fn of_start(kits: &[Kit], name: &str) -> Vec<Source> {
     let mut all = of_one(kits, name);
-    let folder = Path::new(KITS).join(name).join("game").join("assets");
-    all.push(Source { folder, scenes: None });
+    let game = Path::new(KITS).join(name).join("game");
+    all.extend(PLACES.map(|place| Source { folder: game.join(place), place, scenes: None }));
     all
 }
 
@@ -122,17 +127,21 @@ pub fn scenes(piece: &str) -> Vec<String> {
     files.filter_map(|(path, _)| Some(scene_name(piece, path.strip_suffix(".toml")?))).collect()
 }
 
-/// Make `folder/assets` exactly what these sources are. Only what differs is written.
+/// Make `folder/assets` and `folder/shaders` exactly what these sources are. Only what differs is written.
 pub fn lay(folder: &Path, sources: &[Source]) -> Result<()> {
-    let assets = folder.join("assets");
+    PLACES
+        .into_iter()
+        .try_for_each(|place| lay_in(&folder.join(place), sources.iter().filter(|one| one.place == place)))
+}
+fn lay_in<'a>(assets: &Path, sources: impl Iterator<Item = &'a Source>) -> Result<()> {
     let mark = assets.join(MARK);
     if !mark.is_file() {
-        if fs::read_dir(&assets).is_ok_and(|mut files| files.next().is_some()) {
+        if fs::read_dir(assets).is_ok_and(|mut files| files.next().is_some()) {
             let cause =
                 format!("{} has files that no piece brings. Move them away: it is made of copies", assets.display());
             return Err(Error::other(cause));
         }
-        fs::create_dir_all(&assets)?;
+        fs::create_dir_all(assets)?;
         // Old, because the build runs again when this file is newer than the last one, or gone.
         write(&mark, SystemTime::UNIX_EPOCH + Duration::from_hours(24 * 365 * 40), |file| fs::write(file, "*\n"))?;
     }
@@ -155,7 +164,7 @@ pub fn lay(folder: &Path, sources: &[Source]) -> Result<()> {
         copy(from, to)?;
     }
     let known: BTreeSet<_> = wanted.into_keys().chain([mark]).collect();
-    for (_, file) in files_in(&assets) {
+    for (_, file) in files_in(assets) {
         if !known.contains(&file) && !unfinished(&file) {
             // Another process can have been faster.
             let _ = fs::remove_file(&file);

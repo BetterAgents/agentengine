@@ -415,7 +415,7 @@ impl Kit {
         let all = files_in(&self.folder);
         for (path, _) in &all {
             let own = ["kit.toml", "picture.jpg", "cost.toml", code.as_str()].contains(&path.as_str())
-                || ["assets/", "demo/", "art/"].iter().any(|folder| path.starts_with(folder))
+                || ["assets/", "shaders/", "demo/", "art/"].iter().any(|folder| path.starts_with(folder))
                 || (path.starts_with("game/") && self.is_start());
             if own {
                 continue;
@@ -423,7 +423,7 @@ impl Kit {
             let fix = match path.split('/').next() {
                 Some("src") => format!("the code of a piece is one file: {code}"),
                 Some("game") => "only a piece of the group `start` has a folder `game`".into(),
-                _ => "assets/, src/, demo/, and art/ for what made the files".into(),
+                _ => "assets/, shaders/, src/, demo/, and art/ for what made the files".into(),
             };
             reader.flaw("", format!("nobody uses {path}"), fix);
         }
@@ -436,7 +436,9 @@ impl Kit {
             }
         }
         let foreign = |path: &str| self.from.iter().flat_map(|from| &from.files).any(|named| covers(named, path));
-        let copied = |path: &str| path.starts_with("assets/") || self.is_start() && path.starts_with("game/");
+        let copied = |path: &str| {
+            path.starts_with("assets/") || path.starts_with("shaders/") || self.is_start() && path.starts_with("game/")
+        };
         let mut unknown =
             all.iter().map(|(path, _)| path).filter(|path| copied(path) && !is_text(path) && !foreign(path));
         if self.made.is_empty()
@@ -538,8 +540,11 @@ impl Kit {
 
     /// What a game gets.
     pub fn files(&self) -> Vec<File> {
-        let assets = files_in(&self.folder.join("assets")).into_iter();
-        let mut files: Vec<File> = assets.map(|(path, from)| File { to: format!("assets/{path}"), from }).collect();
+        let of = |folder: &'static str| {
+            let files = files_in(&self.folder.join(folder)).into_iter();
+            files.map(move |(path, from)| File { to: format!("{folder}/{path}"), from })
+        };
+        let mut files: Vec<File> = of("assets").chain(of("shaders")).collect();
         files.extend(self.code().map(|from| File { to: code_at(&self.module()), from }));
         files.sort();
         files

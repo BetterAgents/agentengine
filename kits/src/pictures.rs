@@ -13,6 +13,8 @@ use std::process::{Command, ExitCode};
 /// A little below the limit of the tests, in bytes.
 const MOST: usize = 145_000;
 const SIZE: &str = "1280x720";
+/// Of a picture with so many details that the large one goes beyond the limit, such as one of dots.
+const SMALL: &str = "640x360";
 
 pub fn take(names: &[String]) -> ExitCode {
     match all(names) {
@@ -68,6 +70,7 @@ fn one(tool: &Path, kit: &Kit) -> Result<String, String> {
     let folder = Path::new(KITS).join(".x").join("pictures");
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let shot = folder.join(format!("{}.png", kit.name.replace('/', "-")));
+    let small = shot.with_extension("small.png");
     let mut command = Command::new(tool);
     command.arg("-C").arg(KITS).args(["--json", "--timeout", "600", "run", "--beside", "--keep", "2m"]);
     if let Some(scene) = &kit.picture.scene {
@@ -78,9 +81,10 @@ fn one(tool: &Path, kit: &Kit) -> Result<String, String> {
     let mut script = kit.picture.script.clone();
     let _ = write!(
         script,
-        "\nshot {:?} --size {SIZE} --view {:?}\nstats 24 --size {SIZE}\nquit",
+        "\nshot {:?} --size {SIZE} --view {view:?}\nshot {:?} --size {SMALL} --view {view:?}\nstats 24 --size {SIZE}\nquit",
         shot.to_string_lossy(),
-        kit.picture.view
+        small.to_string_lossy(),
+        view = kit.picture.view
     );
     let out = command.arg(script).output().map_err(|e| format!("{}: {e}", tool.display()))?;
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -91,9 +95,15 @@ fn one(tool: &Path, kit: &Kit) -> Result<String, String> {
         }
         return Err(format!("{said}{}", String::from_utf8_lossy(&out.stderr)).trim().to_owned());
     }
-    let (bytes, quality) = jpeg(&shot)?;
+    let (bytes, quality, size) = match jpeg(&shot)? {
+        Some((bytes, quality)) => (bytes, quality, SIZE),
+        None => {
+            let (bytes, quality) = jpeg(&small)?.ok_or("the picture has too many details for 150 KB")?;
+            (bytes, quality, SMALL)
+        }
+    };
     std::fs::write(kit.picture_file(), &bytes).map_err(|e| e.to_string())?;
-    let mut line = format!("picture.jpg with {} KB at quality {quality}", bytes.len().div_ceil(1000));
+    let mut line = format!("picture.jpg, {size}, with {} KB at quality {quality}", bytes.len().div_ceil(1000));
     let stats =
         said.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find_map(|value| stats(&value));
     let stats = stats.ok_or("the game tells no times")?;
@@ -144,15 +154,15 @@ fn cost(stats: &Value, old: Option<&Cost>) -> String {
     text
 }
 
-/// As good as the limit allows.
-fn jpeg(file: &Path) -> Result<(Vec<u8>, u8), String> {
+/// As good as the limit allows. Nothing if it has too many details for that.
+fn jpeg(file: &Path) -> Result<Option<(Vec<u8>, u8)>, String> {
     let picture = image::open(file).map_err(|e| format!("{}: {e}", file.display()))?.to_rgb8();
     for quality in (40..=90).rev().step_by(4) {
         let mut bytes = Vec::new();
         picture.write_with_encoder(JpegEncoder::new_with_quality(&mut bytes, quality)).map_err(|e| e.to_string())?;
         if bytes.len() <= MOST {
-            return Ok((bytes, quality));
+            return Ok(Some((bytes, quality)));
         }
     }
-    Err("the picture has too many details for 150 KB".into())
+    Ok(None)
 }

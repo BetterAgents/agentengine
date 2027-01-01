@@ -27,8 +27,12 @@ struct Pixel {
 }
 
 // How much of a line lies here, from 0 to 1. Lines go around what stands before something else, and along each edge where
-// two faces meet at a clear angle. `width` is in points, half of it on each side. Along an edge the line is thinner.
+// two faces meet at a clear angle. `width` is in points, half of it on each side, and 0 is no line. Along an edge the line
+// is thinner.
 fn outline(at: Pixel, width: f32) -> f32 {
+    if width <= 0.0 {
+        return 0.0;
+    }
     // A line thinner than a pixel would come and go.
     let r = 0.5 * max(width, 1.5 * at.pixel);
     let s = 0.7071 * r;

@@ -193,8 +193,8 @@ impl<G: Game> Host<G> {
                 // Every key needs a copy for every moment, and a large world takes long.
                 wanted = [part(0.6)].into();
             }
-            let hands = crate::controls::Controls::new(copy.controls.bindings().clone())?;
-            let mut one = copy.copy_with(hands)?;
+            // Whoever sits at the game stays there: with other hands the first key would only bring a player back.
+            let mut one = copy.copy_with(copy.controls.empty())?;
             one.set_free();
             moments.push(one);
             Ok(true)
@@ -217,26 +217,55 @@ impl<G: Game> Host<G> {
         let begun = begins.restart(None).is_ok();
         let mut starts: Vec<(Session<G>, Option<String>)> = Vec::new();
         if begun {
-            let title = self.on_copy(&mut begins, |host| {
+            let has_title = self.on_copy(&mut begins, |host| {
                 (0..3).for_each(|_| host.session.step());
-                host.page()
+                Ok(host.page()?.usable().count() > 0 || host.reads_as_title()?)
             })?;
-            if title.usable().count() == 0 {
+            if !has_title {
                 flaws.add(
                     Flaw::new(Topic::Menu, "no title", 0.25, 0.85)
                         .what("the game begins in the middle of play, without a title page")
+                        .seen("the first 3 ticks, in which no button and no text with its name can be seen")
                         .fix("begin with a page of `Game::ui` that has the name, a button to play, settings and quit")
                         .seek("menu pause settings"),
                 );
             }
             starts.push((begins, None));
         }
-        // One in which the keys do something: nobody pauses on the title page.
+        // First one in which the keys do something: nobody pauses on the title page. Then the others, for a countdown or a
+        // film can be a moment in which nobody may pause.
         let middle = live.get(live.len() / 2).copied().unwrap_or(playing.len() / 2);
-        if let Some(mut middle) = playing.into_iter().nth(middle) {
-            if self.judge_pause(&mut middle, flaws)? {
-                starts.push((middle, Some("escape".into())));
+        let mut order: Vec<usize> = (0..playing.len()).collect();
+        order.sort_by_key(|i| (*i != middle, !live.contains(i)));
+        let (mut tried, mut silent) = (Vec::new(), None);
+        for i in order {
+            let (key, does) = self.judge_pause(&playing[i], flaws)?;
+            tried.push(playing[i].tick.0);
+            match does {
+                Pause::Nothing => silent = silent.or(Some(key)),
+                Pause::Something => {
+                    silent = None;
+                    break;
+                }
+                Pause::Opens => {
+                    silent = None;
+                    starts.push((playing[i].copy()?, Some(key)));
+                    break;
+                }
             }
+        }
+        if let Some(key) = silent {
+            let ticks = tried.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            // One moment says little: it can be the only one in which nobody may pause.
+            let sure = if tried.len() > 1 { 0.85 } else { 0.55 };
+            flaws.add(
+                Flaw::new(Topic::Menu, "no pause", 0.42, sure)
+                    .at(tried[0], None)
+                    .what(format!("`{key}` does nothing: there is no way to pause, to change settings or to leave"))
+                    .seen(format!("`{key}` pressed at tick {ticks}, with the state and the page 6 ticks later"))
+                    .fix("open a page with resume, settings and quit, and let `step` do nothing while it is open")
+                    .seek("menu pause settings"),
+            );
         }
         self.judge_menus(starts, &mut texts, sources, flaws, facts)
     }
@@ -400,9 +429,17 @@ impl Host<dyn AnyGame> {
     }
 }
 
+/// What the key for a pause has done.
+enum Pause {
+    Nothing,
+    Something,
+    /// There is a page with buttons to look at.
+    Opens,
+}
+
 impl<G: Game> Host<G> {
-    /// Whether escape opens something, and whether the world waits for it. `true` if there is a page to look at.
-    fn judge_pause(&mut self, middle: &mut Session<G>, flaws: &mut Flaws) -> Result<bool> {
+    /// Which key is for the pause, what it does, and whether the world waits for it.
+    fn judge_pause(&mut self, middle: &Session<G>, flaws: &mut Flaws) -> Result<(String, Pause)> {
         let bindings = middle.controls.bindings();
         // `back` can also be a step that is taken back.
         let called = |word: &str| bindings.actions().iter().find(|(name, _)| says(name, &[word]));
@@ -436,15 +473,12 @@ impl<G: Game> Host<G> {
         // Whoever plays with the mouse has a button for it.
         let words = |one: &Widget| format!("{} {}", one.path.rsplit('/').next().unwrap_or_default(), one.text);
         let has_button = page.usable().any(|one| says(&words(one), &["pause", "menu", "settings", "options"]));
-        if !opens && !has_button && hash == without.1 && page.shape == without.0 {
-            flaws.add(
-                Flaw::new(Topic::Menu, "no pause", 0.42, 0.85)
-                    .at(tick, None)
-                    .what(format!("`{key}` does nothing: there is no way to pause, to change settings or to leave"))
-                    .fix("open a page with resume, settings and quit, and let `step` do nothing while it is open")
-                    .seek("menu pause settings"),
-            );
-        }
+        let does = match opens {
+            true => Pause::Opens,
+            // The state can be the same and the page another one: the game keeps that somewhere else.
+            false if !has_button && hash == without.1 && page.shape == without.0 => Pause::Nothing,
+            false => Pause::Something,
+        };
         if let Some(who) = goes.filter(|_| opens) {
             flaws.add(
                 Flaw::new(Topic::Menu, "no rest", 0.5, 0.75)
@@ -454,11 +488,7 @@ impl<G: Game> Host<G> {
                     .fix("leave out the rules and the physics in `step` while the game is paused"),
             );
         }
-        if opens {
-            // Those who look at its pages open it themselves.
-            return Ok(true);
-        }
-        Ok(false)
+        Ok((key, does))
     }
 
     /// Open every page of the menus, read what is on it, and see whether the settings are kept.
@@ -564,6 +594,23 @@ impl<G: Game> Host<G> {
 }
 
 impl Host<dyn AnyGame> {
+    /// Whether the picture has the name of the game on it, or asks for a key to begin. A title without a button is one
+    /// too, as in a game for several gamepads. `Game::draw` can write it as well as `Game::ui`.
+    fn reads_as_title(&mut self) -> Result<bool> {
+        let picture = self.compose(&Shot::new(self.size))?;
+        let written = self.written(&picture)?;
+        let plain = |text: &str| -> String {
+            text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+        };
+        let all: Vec<&str> = written.iter().map(|one| one.text.as_str()).collect();
+        let name = plain(&self.session.settings.title);
+        // The name can be in two lines, or be written letter by letter.
+        let is_named = name.chars().count() > 2 && plain(&all.concat()).contains(&name);
+        let asks = all.iter().any(|text| says(text, &["press", "push", "tap"]));
+        let begins = all.iter().any(|text| says(text, &["start", "begin", "play", "join", "continue"]));
+        Ok(is_named || asks && begins)
+    }
+
     /// Let a page move in until it stands.
     fn settle(&mut self) -> Result<()> {
         let mut before = Vec::new();

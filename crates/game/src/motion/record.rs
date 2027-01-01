@@ -146,6 +146,8 @@ pub struct Stand {
     /// Where it looks.
     pub way: Vec3,
     pub walk: Option<Walk>,
+    /// How much larger it is than its model, without its `build`.
+    pub scale: f64,
     /// How far that on which it stands has carried it in this tick.
     pub carried: Vec3,
     pub state: String,
@@ -218,6 +220,8 @@ pub struct Log {
     pub busy: bool,
     /// Whom the camera of a flat world follows.
     pub follows: Option<Entity>,
+    /// What hangs on a body that physics move, such as the wheels of a car. None of it jumps by itself.
+    pub parts: BTreeSet<Entity>,
 }
 
 /// Takes notes while the game goes on. See [`Host::step`].
@@ -282,6 +286,21 @@ pub fn walk(world: &World, entity: Entity) -> Option<Walk> {
     }
     let _ = (world, entity);
     None
+}
+
+fn hangs_on_body(world: &World, entity: Entity) -> bool {
+    std::iter::successors(world.parent(entity), |one| world.parent(*one)).any(|one| {
+        #[cfg(feature = "physics")]
+        if world.has::<crate::physics::Body>(one) {
+            return true;
+        }
+        #[cfg(feature = "physics-flat")]
+        if world.has::<crate::physics::Body2>(one) {
+            return true;
+        }
+        let _ = one;
+        false
+    })
 }
 
 /// Hands that hang on a camera. They have a figure, but no feet that anybody sees and no way of their own.
@@ -545,6 +564,8 @@ impl<G: Game> Watch<G> {
             host.menu.clock += Tick::DT;
         }
         let passed = self.log.beats.len() as u64;
+        let edited = std::mem::replace(&mut self.edits, host.session.edits) != host.session.edits;
+        let another = host.session.world().is_some_and(|world| self.is_another(world));
         // The pictures of the faster screen that come before the next tick. It began half a picture before the first.
         let rate = u64::from(self.log.rate);
         let first = (passed * rate + 30).div_euclid(60);
@@ -569,7 +590,7 @@ impl<G: Game> Watch<G> {
         let mut beat = Beat {
             tick: session.tick.0,
             picture: self.log.views.len() - 1,
-            broken: std::mem::replace(&mut self.edits, session.edits) != session.edits,
+            broken: edited || another,
             cuts: self.cuts(session),
             turned: session.controls.turning(),
             told: session.told_last(),
@@ -621,6 +642,33 @@ impl<G: Game> Watch<G> {
         }
         self.log.beats.push(beat);
         self.answers.after(&mut host.session)
+    }
+
+    /// Whether the game has put another world in place of its own, such as that of a level. It gives the same numbers to
+    /// other things, and then most of them are somewhere else at once, or are called something else.
+    fn is_another(&self, world: &World) -> bool {
+        let last = self.log.views.len();
+        let there = self.log.tracks.iter().filter_map(|(id, track)| match id {
+            Id::Entity(entity) if track.seen.last().is_some_and(|run| run.end == last) => Some((*entity, track)),
+            _ => None,
+        });
+        let (mut others, mut all) = (0, 0);
+        for (entity, track) in there {
+            all += 1;
+            let now = match world.contains(entity) {
+                false => None,
+                true if world.has::<Transform2>(entity) => {
+                    let at = agentengine_sprite::global2(world, entity).origin;
+                    Some(Vec3::new(at.x, at.y, 0.))
+                }
+                true => Some(world.global(entity) * track.spot),
+            };
+            let stays = now
+                .zip(track.places.last())
+                .is_some_and(|(now, (_, last))| (now - last.at).length() <= 4. * track.half.max(0.1));
+            others += usize::from(!stays || !track.figure && world.label(entity) != track.name);
+        }
+        others >= 4 && others * 2 > all
     }
 
     /// What was put somewhere else, with all that hangs on it.
@@ -712,6 +760,9 @@ impl<G: Game> Watch<G> {
                 let spot = known.unwrap_or_else(|| item.bounds.get_center());
                 let place = Place { at: item.place * spot, way: (item.place.basis * Vec3::FORWARD).normalized() };
                 let half = item.around().size.y() * 0.5;
+                if known.is_none() && hangs_on_body(world, item.entity) {
+                    self.log.parts.insert(item.entity);
+                }
                 self.follow(number, id, place, || (world.label(item.entity), false, spot, half));
             }
         }
@@ -725,6 +776,9 @@ impl<G: Game> Watch<G> {
                 if !known && is_part(entity) || world.has::<Hidden>(entity) {
                     self.skipped.insert(entity);
                     continue;
+                }
+                if !known && hangs_on_body(world, entity) {
+                    self.log.parts.insert(entity);
                 }
                 let place = flat_place(session, world, entity, weight);
                 let at = Place { at: Vec3::new(place.origin.x, place.origin.y, 0.), way: space(place).basis.column(0) };
@@ -787,6 +841,7 @@ impl<G: Game> Watch<G> {
                 root: place.origin,
                 way: (place.basis * Vec3::FORWARD).normalized(),
                 walk,
+                scale: place.basis.column(1).length(),
                 carried,
                 state: String::new(),
                 settled: true,

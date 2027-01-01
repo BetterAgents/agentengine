@@ -63,6 +63,7 @@ The next `send` takes them out of this group. For one of them `walker.go(place)`
 back. Archers with `walker.rank = 1` stand behind those with 0. `Group::to(house)` stops before the wall of a house.
 `order.places(&self.navigation.mesh, 24, 0.35)` gives the places before the order, to draw them while the player drags.
 In a flat game it is `step.navigate2`, `Vec2` and `&self.navigation.grid`.
+With a box to choose them and a front that the player drags: [command an army](command-an-army.md).
 
 ```sh
 agentengine run "step 60; shot; until there == true --max 900; expect there == true"

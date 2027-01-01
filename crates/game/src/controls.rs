@@ -736,6 +736,19 @@ impl Controls {
         let (eye, pointer, size) = self.looks()?;
         eye.ground(pointer, size, height)
     }
+    /// Where a place of the world is on the canvas, as [`pointer`](Self::pointer) has it, in the picture of the last tick.
+    /// So a game finds who is in a box that the player has drawn, or who is nearest to a click. `None` behind the camera,
+    /// and without one. In [`Game::draw`](crate::Game::draw) it is [`Frame::at`](crate::Frame::at).
+    pub fn at(&self, place: impl Into<crate::Spot>) -> Option<Vec2> {
+        match place.into() {
+            crate::Spot::Space(place) => self.eye.as_ref()?.project(place, self.size),
+            crate::Spot::Flat(place) => Some(self.flat?.to_canvas(place)),
+        }
+    }
+    /// How large the canvas is, for a pointer at the edge of the picture. The same as [`Frame::size`](crate::Frame::size).
+    pub fn size(&self) -> Vec2 {
+        self.size
+    }
     /// What the pointer is on, with the place: the first collider under it. `.entity` says whose it is.
     #[cfg(feature = "physics")]
     pub fn hit(&self, physics: &crate::physics::Physics) -> Option<crate::physics::Hit> {
@@ -861,6 +874,17 @@ impl Controls {
         axes.into_keys().for_each(|name| self.stick(&name, 0.));
         (self.pressed, self.released) = (BTreeSet::new(), BTreeSet::new());
         (self.tapped, self.lifted) = (BTreeSet::new(), BTreeSet::new());
+    }
+
+    /// The same hands with nothing in them, whoever holds it. Everybody keeps the place that they have.
+    pub(crate) fn empty(&self) -> Self {
+        let mut hands = self.clone();
+        hands.let_go();
+        hands.down.clear();
+        hands.pads.values_mut().for_each(|pad| pad.sticks = [0.; 6]);
+        (hands.motion, hands.turned, hands.wheel, hands.last) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, None);
+        hands.text.clear();
+        hands
     }
 
     /// The motion that a picture between the last two ticks does not show yet: what came after them, and the part of
@@ -1223,6 +1247,18 @@ mod tests {
     fn key(name: &str, down: bool) -> Input {
         let Source::Key(code) = Source::parse(name).unwrap() else { panic!("{name}") };
         Input::Key { code, label: code, down, repeat: false }
+    }
+
+    #[test]
+    fn a_place_of_the_world_is_where_the_pointer_finds_it() {
+        let (mut input, place) = (controls(), Vec3::new(3., 0., -2.));
+        assert!(input.at(place).is_none() && input.at(Vec2::ONE).is_none(), "nobody looks");
+        input.eye = Some(crate::view::Eye::looking(Vec3::new(0., 9., 6.), Vec3::ZERO, crate::Camera::default()));
+        input.pointer = input.at(place).unwrap();
+        assert!((input.ground(0.).unwrap() - place).length() < 0.001);
+        assert!(input.at(Vec3::new(0., 20., 15.)).is_none(), "behind the eye");
+        input.flat = Some(crate::Flat::new(Vec2::new(4., 1.), 10., input.size()));
+        assert_eq!(input.at(Vec2::new(4., 1.)), Some(input.size() * 0.5));
     }
 
     #[test]

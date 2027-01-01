@@ -37,6 +37,8 @@ pub struct Written {
     pub clip: Option<Edges>,
     /// Of the font, in pixels of the picture.
     pub size: f32,
+    /// How far it is turned, in radians. Then `rect` is the box around the turned one.
+    pub turn: f32,
     /// As it is in the picture. Its alpha says how far it has faded.
     pub color: Color,
     /// The box that it stands in, and how high that is.
@@ -47,6 +49,8 @@ pub struct Written {
     pub interface: bool,
     /// Something was drawn over most of it.
     pub covered: bool,
+    /// Something of the flat world that is no text lies over a part of it.
+    below: bool,
     /// A page of the interface lies over it like a pane of glass. Nobody has to read it now.
     pub behind: bool,
     /// The earlier text into which it is written, by its place in this list.
@@ -56,6 +60,24 @@ pub struct Written {
     /// Letters that no font of the game has: boxes, and those that another font of this computer has.
     pub boxes: String,
     pub borrowed: String,
+}
+
+impl Written {
+    /// What of it can be seen, as it is for somebody who turns their head by so much.
+    fn seen(&self, turn: f32) -> Edges {
+        let rect = self.clip.map_or(self.rect, |clip| common(self.rect, clip));
+        let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
+        let (sin, cos) = (turn.sin().abs(), turn.cos().abs());
+        // Near 45 degrees the box around it does not tell how long and how high it is.
+        if turn.abs() < 0.01 || cos < sin * 1.2 {
+            return rect;
+        }
+        let wide = ((w * cos - h * sin) / (cos * cos - sin * sin)).clamp(0., w) * 0.5;
+        let high = ((h * cos - w * sin) / (cos * cos - sin * sin)).clamp(0., h) * 0.5;
+        let middle = Vec2::new(rect[0] + rect[2], rect[1] + rect[3]) * 0.5;
+        let at = Transform2D::from_rotation(f64::from(-turn), Vec2::ZERO) * middle;
+        [at.x - wide, at.y - high, at.x + wide, at.y + high]
+    }
 }
 
 /// Signs alone have no size and no contrast that a reader needs.
@@ -214,11 +236,13 @@ pub fn written(
                         rect: on(now, letters),
                         clip,
                         size: high * scale,
+                        turn: 0.,
                         color: faded,
                         home: None,
                         index,
                         interface: i >= interface,
                         covered: false,
+                        below: false,
                         behind: false,
                         over: None,
                         cut: mode == TextMode::Line && width > 0. && long > width * 1.03,
@@ -475,22 +499,30 @@ impl Host<dyn AnyGame> {
         let Some(look) = picture.look else { return all };
         let Some(world) = self.session.world().filter(|world| world.first::<Text2>().is_some()) else { return all };
         let Some(shot) = picture.plane(self.session.live(), &art) else { return all };
-        for seen in agentengine_sprite::inspect(&shot) {
+        let all_seen = agentengine_sprite::inspect(&shot);
+        let things: BTreeSet<&str> =
+            all_seen.iter().filter(|one| !one.shows.starts_with("text")).map(|one| one.name.as_str()).collect();
+        for seen in &all_seen {
             let Some(text) = world.get::<Text2>(seen.entity) else { continue };
             if matches!(seen.sight, Sight::Outside | Sight::Invisible) || !seen.shows.starts_with("text") {
                 continue;
             }
             let (at, end) = (seen.rect.position, seen.rect.end());
+            // A card that somebody takes up is drawn larger, with all that is written on it.
+            let place = agentengine_sprite::global2(world, seen.entity);
+            let turn = agentengine_core::real::atan2(place.x.y.into(), place.x.x.into()) as f32;
             all.push(Written {
                 text: text.text.clone(),
                 rect: [at.x, at.y, end.x, end.y],
                 clip: None,
-                size: text.size * look.scale,
+                size: text.size * look.scale * place.y.length() as f32,
+                turn,
                 color: text.color,
                 home: None,
                 index: 0,
                 interface: false,
                 covered: seen.sight == Sight::Hidden || seen.free < 0.5,
+                below: seen.behind.iter().any(|name| things.contains(name.as_str())),
                 behind: false,
                 over: None,
                 cut: false,
@@ -886,6 +918,12 @@ fn misplaced(one: &Written, [width, height]: [f32; 2]) -> Vec<Wrong> {
     // What is mostly outside is on its way in or out.
     if past > 2.5 && (0.02..0.8).contains(&out) {
         let what = format!("sticks out of the picture by {past:.0} pixels");
+        if one.index == 0 {
+            // What stands in a world is at the edge now and then, as all that the camera shows.
+            let fix = "if it is to be read there, move it or the camera";
+            all.push(("outside", 0.3, 0.6, what, fix));
+            return all;
+        }
         all.push(("outside", 0.6, 0.85, what, "place it by the edges of `frame.size`, not by fixed numbers"));
     } else if one.cut {
         let what = "is longer than the width that it was given, and its end is missing".to_owned();
@@ -915,7 +953,7 @@ fn misplaced(one: &Written, [width, height]: [f32; 2]) -> Vec<Wrong> {
 /// The earlier text into whose place the text `i` is written, unless something was drawn between the two.
 fn overlapping(i: usize, all: &[Written], boxes: &[Box]) -> Option<usize> {
     let one = &all[i];
-    let seen = |one: &Written| one.clip.map_or(one.rect, |clip| common(one.rect, clip));
+    let seen = |other: &Written| other.seen(one.turn);
     let readable = |one: &Written| !one.covered && !one.behind && one.color.a > 0.5;
     if !readable(one) {
         return None;
@@ -928,6 +966,11 @@ fn overlapping(i: usize, all: &[Written], boxes: &[Box]) -> Option<usize> {
                 && area(common(between.rect, both)) > 0.5 * area(both)
         };
         readable(other)
+            // A thing with a text on it, such as a badge, lies over the other one and its text.
+            && !one.below
+            && !other.below
+            // What is turned another way lies over it, such as a card over the next one.
+            && (one.turn - other.turn).abs() < 0.1
             && area(both) > 0.15 * area(seen(one)).min(area(seen(other)))
             // The first is a mark below the letters, such as a large pale number.
             && (one.size / other.size < 3. && other.size / one.size < 3.)

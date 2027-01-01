@@ -303,7 +303,8 @@ impl Motion {
             Some(CameraWay { follows: Some(name), .. }) => track.name == *name,
             _ => track.figure,
         };
-        for (id, track) in log.tracks.iter().filter(|(_, track)| steered(track) && track.moves()) {
+        let is_part = |id: &Id| matches!(id, Id::Entity(entity) if log.parts.contains(entity));
+        for (id, track) in log.tracks.iter().filter(|(id, track)| steered(track) && track.moves() && !is_part(id)) {
             jumps.extend(jump::judge(&scene, *id, track, &mut findings));
         }
         late::answers(&log, &mut findings);

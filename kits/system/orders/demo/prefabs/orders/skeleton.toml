@@ -1,0 +1,11 @@
+extends = "skeleton"
+spawned = true
+
+remove = ["parts.glow"]
+walker = { speed = 3.2 }
+health = { most = 45, team = "foes" }
+unit = { reach = 0.7, harm = 8 }
+surface = "bone"
+voice = "bones"
+bar = {}
+on_ground = {}

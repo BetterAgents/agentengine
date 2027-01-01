@@ -14,6 +14,8 @@ struct Court {
     page: Page,
     volume: f32,
     taken: u32,
+    /// Whether the one who plays without buttons sits there.
+    seated: bool,
 }
 
 #[derive(Clone, Copy, Reflect, PartialEq)]
@@ -31,6 +33,7 @@ enum Command {
     Strike,
     Go(Page),
     Volume(f32),
+    Seat(bool),
     Quit,
 }
 
@@ -69,7 +72,7 @@ impl Game for Court {
         let how = world.first::<Wrong>().map(|(_, wrong)| wrong.how.clone()).unwrap_or_default();
         let page = if how == "no title" { Page::Play } else { Page::Title };
         let volume = start.kept("volume").unwrap_or(0.8);
-        Ok(Self { world, physics: Physics::new(), how, page, volume, taken: 0 })
+        Ok(Self { world, physics: Physics::new(), how, page, volume, taken: 0, seated: false })
     }
     fn step(&mut self, step: &mut Step<Command>) {
         let (mut walk, mut jump, mut strike) = (Vec3::ZERO, false, false);
@@ -85,6 +88,7 @@ impl Game for Court {
                         step.keep("volume", volume);
                     }
                 }
+                Command::Seat(here) => self.seated = here,
                 Command::Quit => step.quit(),
             }
         }
@@ -115,7 +119,17 @@ impl Game for Court {
             });
             (self.world, self.physics) = (next, Physics::new());
         }
+        // Somebody takes it up.
+        if self.is("a card") && step.tick.0 == 200 {
+            let card = self.world.find("card").unwrap();
+            self.world.insert(card, Transform2::at(Vec2::ZERO));
+        }
         let hero = self.world.find("hero").unwrap();
+        if self.is("drum") || self.is("statue") {
+            let drum = self.world.find("hero.drum").unwrap();
+            let drum = self.world.get_mut::<Transform>(drum).unwrap();
+            *drum = drum.turned(Vec3::RIGHT, 9.);
+        }
         let at = self.world.global(hero).origin;
         let character = self.world.get_mut::<Character>(hero).unwrap();
         (character.walk, character.gravity_scale) = (walk, 2.5);
@@ -149,6 +163,20 @@ impl Game for Court {
         Some(&mut self.world)
     }
     fn controls(&self, input: &Controls, send: &mut Vec<Command>) {
+        // Only who came in with a key may do anything, as in a game for several gamepads, and not in the first seconds.
+        if self.is("no buttons") {
+            input.join("jump", 2);
+            let one = input.player(1);
+            if one.here() != self.seated {
+                return send.push(Command::Seat(one.here()));
+            }
+            if !self.seated || self.page == Page::Play && self.taken == 0 && one.pressed("escape") {
+                return;
+            }
+            if self.page == Page::Title {
+                return send.push(Command::Go(Page::Play));
+            }
+        }
         let walk = input.vector("right", "ahead");
         if walk != Vec2::ZERO {
             send.push(Command::Walk { x: walk.x, y: walk.y });
@@ -237,6 +265,10 @@ impl Game for Court {
         }
     }
     fn ui(&self, ui: &mut Ui, send: &mut Vec<Command>) {
+        if self.is("no buttons") && self.page != Page::Play {
+            let text = if self.page == Page::Title { "The Court" } else { "Paused" };
+            return ui.anchor(Anchor::Center).width(480).id("page").hud(|ui| ui.title(text));
+        }
         match self.page {
             Page::Title => ui.anchor(Anchor::Center).width(480).id("title").panel(|ui| {
                 ui.title("The Court");
@@ -372,6 +404,32 @@ fn scene(how: &str) -> String {
         "silent steps" => with("sounds = {}", "sounds = { footstep = \"\" }"),
         "no music" => with("sound = { file = \"wind\", volume = 0.2 }\n", ""),
         "stiff" => with("graph = \"person\"", "graph = \"statue\""),
+        // Alone, so that nobody else asks for the bones of this model. And what turns on it cannot be seen.
+        "statue" => {
+            let alone = with(person, "mesh.model.file = \"mannequin\"\nparts.drum = { at = [0, 0.4, 0] }\n");
+            let (hero, rest) = alone.split_once("[entities.guard]").unwrap();
+            format!("{hero}[entities.block]{}", rest.split_once("[entities.block]").unwrap().1)
+        }
+        "drum" => with(
+            &format!("{person}{hat}"),
+            "mesh.model.file = \"mannequin\"\nparts.drum = { at = [0, 0.4, 0], mesh.box.size = [0.9, 0.5, 0.5] }\n",
+        ),
+        "lands on stone" => with("sounds = {}", "sounds = { land = \"step\" }"),
+        "a warning" => with("camera = { fov = 60 }", "camera = { fov = 60, aperture = 2 }"),
+        // Two parts of one wall that overlap, with the same pattern: whichever is seen looks the same.
+        "sheets" => {
+            let sheet = "mesh.box.size = [2.3, 0.2, 1.7]\nmaterial = { color = \"#3040ff\", texture = \"grid\" }";
+            and(&format!("at = [-1.5, 0.3, 1]\n{sheet}\n[entities.twin]\nat = [-1.2, 0.3, 1]\n{sheet}"))
+        }
+        // A card in a hand: small, turned, and with its lower edge below the picture.
+        "a card" => and("[entities.table]\ncamera2 = { height = 720 }\n\
+             [entities.card]\ntransform2 = { position = [330, 322], degrees = 14, scale = [0.4, 0.4] }\n\
+             [entities.card.parts.says]\ntransform2.position = [0, -50]\n\
+             text2 = { text = \"Two more for a friend\", size = 20, wrap = 220 }\n\
+             [entities.card.parts.kind]\ntransform2.position = [0, 0]\ntext2 = { text = \"Spell\", size = 20 }\n\
+             [entities.next]\ntransform2 = { position = [352, 300], degrees = 14, scale = [0.4, 0.4] }\n\
+             shape2 = { form.rect.size = [90, 90], fill = \"#a02030\", layer = 2 }\n\
+             [entities.next.parts.number]\ntransform2.position = [0, 0]\ntext2 = { text = \"3\", size = 40, layer = 3 }"),
         "never plays" => with("graph = \"person\"", "graph = \"lost\""),
         "misnamed" => with("sounds = {}", "sounds = { jump = \"boink\" }"),
         "dark" => {
@@ -455,7 +513,9 @@ fn judge(how: &str, parts: &[Part]) -> Critique {
     }
     let critique = play.critic_of(parts, |play| {
         play.step(12);
-        if !["no title", "still", "still film"].contains(&how) {
+        if how == "no buttons" {
+            play.press("jump").step(3);
+        } else if !["no title", "still", "still film"].contains(&how) {
             play.click("title/play").unwrap();
         }
         play.step(20).axis("ahead", 1.).step(75).axis("ahead", 0.).step(20);
@@ -514,6 +574,50 @@ fn a_good_game_is_left_alone() {
         "{critique}"
     );
     assert!((3..=8).contains(&critique.questions.len()), "{critique}");
+}
+
+/// Each of these was called bad in a game in which it was right.
+fn leaves_alone(how: &str, part: Part, faults: &[&str]) {
+    let critique = judge(how, &[part]);
+    assert!(critique.is_good(), "{how}\n{critique}");
+    assert!(critique.flaws.iter().all(|one| !faults.contains(&one.fault.as_str())), "{how}\n{critique}");
+}
+
+#[test]
+fn pages_without_buttons_are_a_title_and_a_pause() {
+    leaves_alone("no buttons", Part::Hands, &["no title", "no pause"]);
+}
+
+#[test]
+fn a_figure_that_rolls_is_no_statue() {
+    agentengine_testkit::at_night!();
+    leaves_alone("drum", Part::Look, &["stiff"]);
+}
+
+#[test]
+fn a_landing_can_sound_like_a_step() {
+    agentengine_testkit::at_night!();
+    leaves_alone("lands on stone", Part::Look, &["silent"]);
+}
+
+#[test]
+fn parts_of_one_wall_that_overlap_do_not_flicker() {
+    agentengine_testkit::at_night!();
+    leaves_alone("sheets", Part::Look, &["flickers"]);
+}
+
+#[test]
+fn a_card_in_the_hand_is_read_when_it_is_taken_up() {
+    agentengine_testkit::at_night!();
+    leaves_alone("a card", Part::Look, &["too small", "overlap"]);
+}
+
+#[test]
+fn a_warning_is_a_note() {
+    agentengine_testkit::at_night!();
+    let critique = judge("a warning", &[Part::Look]);
+    let told = critique.flaws.iter().find(|one| one.about == Topic::Errors).expect("it is told");
+    assert!(told.what.contains("aperture") && critique.is_good(), "{critique}");
 }
 
 #[test]
@@ -606,6 +710,7 @@ fn figures_that_do_not_move_as_they_should_are_found() {
     agentengine_testkit::at_night!();
     finds(&[
         ("stiff", Topic::Animation, "stiff", "hero"),
+        ("statue", Topic::Animation, "stiff", "hero"),
         ("never plays", Topic::Animation, "never plays", "hero"),
         ("no reaction", Topic::Animation, "no reaction", "guard"),
         ("vanishes", Topic::Animation, "vanishes", "guard"),

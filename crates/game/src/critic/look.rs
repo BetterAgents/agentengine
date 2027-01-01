@@ -297,11 +297,11 @@ impl<G: Game> Host<G> {
             let (what, fix) =
                 text.split_once(" (fix: ").map_or((text, ""), |(what, fix)| (what, fix.trim_end_matches(')')));
             let (what, fix) = (what.replace('\n', " "), fix.replace('\n', " "));
-            // A file that nobody uses hurts no player.
+            // What is only a warning can be meant, and a file that nobody uses hurts no player.
             let weight = match level {
                 "error" => 0.85,
                 _ if what.contains("uses this one") => 0.2,
-                _ => 0.41,
+                _ => WARNING,
             };
             let flaw = Flaw::new(Topic::Errors, "problem", weight, 0.95)
                 .of(named(&what))
@@ -349,6 +349,10 @@ impl<G: Game> Host<G> {
     }
 }
 
+/// How much a warning takes from the game. It is a note: whoever sees the game sees nothing of most of them, and what can
+/// be seen is found in the picture too.
+const WARNING: f64 = 0.35;
+
 /// What cannot be read or found, each once.
 fn tell_faults(faults: Vec<Fault>, tick: u64, flaws: &mut Flaws) {
     for fault in faults {
@@ -358,7 +362,8 @@ fn tell_faults(faults: Vec<Fault>, tick: u64, flaws: &mut Flaws) {
             continue;
         }
         // The game runs in spite of it, as with one of the log.
-        let (cause, weight) = cause.strip_prefix("warning: ").map_or((cause.clone(), 0.7), |rest| (rest.into(), 0.41));
+        let (cause, weight) =
+            cause.strip_prefix("warning: ").map_or((cause.clone(), 0.7), |rest| (rest.into(), WARNING));
         let known =
             |old: &Flaw| old.about == Topic::Errors && (is_told(&old.what, &cause) || follows(&old.place, &cause));
         if flaws.0.iter().any(known) {

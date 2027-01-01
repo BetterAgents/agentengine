@@ -192,7 +192,9 @@ fn judge(context: &mut Context, wish: Wish, began: Instant) -> Result<()> {
             let times = times.game.call(context, "critic", json!({"parts": ["time"]}))?.value;
             let mut flaws: Vec<Value> = Vec::new();
             for one in [&critique, &hands?.1, &times] {
-                flaws.extend(one["flaws"].as_array().into_iter().flatten().cloned());
+                // All of them together are asked once more what is meant.
+                let all = [&one["flaws"], &one["meant"]].into_iter().filter_map(Value::as_array);
+                flaws.extend(all.flatten().cloned());
             }
             flaws.extend(moved(&moves?));
             let left = left_over(&built.root);
@@ -205,7 +207,7 @@ fn judge(context: &mut Context, wish: Wish, began: Instant) -> Result<()> {
             for flaw in &mut flaws {
                 advise(flaw, shelf.as_ref(), flat);
             }
-            critique["flaws"] = flaws.into();
+            (critique["flaws"], critique["meant"]) = (flaws.into(), json!([]));
             Ok(game.game.call(context, "critic", json!({"critique": critique, "sheet": file}))?.value)
         })?
     };
@@ -340,13 +342,27 @@ fn moved(motion: &Value) -> Vec<Value> {
         };
         let cause = text("cause");
         let entity = text("entity");
+        // A key that was pressed once may have come in the one moment in which it has to wait, such as the turn of a foe.
+        // And whoever left the ground once after it can have been thrown up by something else.
+        let count = |all: &str, key: &str, name: &str| {
+            motion[all].as_array().into_iter().flatten().filter(|one| one[key] == name).count() == 1
+        };
+        let once = match text("about") {
+            "jump" if text("fault") == "late" => count("jumps", "entity", entity),
+            _ => about == "keys" && count("answers", "input", entity),
+        };
         let who =
             if entity.is_empty() || text("what").contains(entity) { String::new() } else { format!("`{entity}`: ") };
         let why = if cause.is_empty() { String::new() } else { format!(". The cause: {cause}") };
         let what = format!("{who}{}{why}", text("what"));
         json!({
-            "about": about, "fault": text("fault"), "weight": weight, "sure": 0.85, "entity": text("entity"),
-            "tick": one["ticks"][0], "what": what,
+            "about": about, "fault": text("fault"), "weight": weight, "sure": if once { 0.55 } else { 0.85 },
+            "entity": text("entity"), "tick": one["ticks"][0], "what": what,
+            "seen": if once {
+                format!("the one time that it was measured, in tick {}", one["ticks"][0])
+            } else {
+                format!("what `motion` measures in ticks {} to {}", one["ticks"][0], one["ticks"][1])
+            },
             "fix": format!("{}; `agentengine motion` measures it again", text("fix")),
         })
     })
@@ -461,6 +477,13 @@ mod tests {
         assert_eq!(faults, ["slides", "leaps"]);
         assert_eq!(found[0]["what"], "`hero`: it moves. The cause: a rule");
         assert!(found[1]["weight"].as_f64() < Some(0.4), "a cut that nobody has named is a note");
+        // Once can be the one moment in which a key has to wait.
+        let sure = |times: usize| {
+            let answers = vec![json!({"input": "hero"}); times];
+            let found = moved(&json!({"findings": [one("answer", "late", 100., 16, true)], "answers": answers}));
+            found[0]["sure"].as_f64().unwrap()
+        };
+        assert!(sure(1) < 0.6 && sure(2) > 0.6);
     }
 
     #[test]

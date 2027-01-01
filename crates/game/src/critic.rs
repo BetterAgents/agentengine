@@ -17,6 +17,8 @@ mod look;
 #[cfg(not(feature = "packaged"))]
 pub(crate) mod lookdev;
 #[cfg(not(feature = "packaged"))]
+mod meant;
+#[cfg(not(feature = "packaged"))]
 mod route;
 mod sheet;
 mod solid;
@@ -58,6 +60,10 @@ use std::collections::BTreeSet;
 pub struct Critique {
     /// What hurts the game most comes first.
     pub flaws: Vec<Flaw>,
+    /// What the game has answered in `assets/critic.toml`, with the reason that stands there. None of it is bad.
+    pub meant: Vec<(Flaw, String)>,
+    /// Answers in that file to which nothing was found this time.
+    pub idle: Vec<String>,
     /// What no program can judge: look at the pictures and answer them.
     pub questions: Vec<String>,
     /// The first and the last tick.
@@ -124,6 +130,22 @@ impl Topic {
             Self::Keys => "keys",
         }
     }
+    /// From what a flaw was told that does not say it itself.
+    fn seen(self) -> &'static str {
+        match self {
+            Self::Errors => "what the game tells by itself",
+            Self::Art => "the scene and the files of the game",
+            Self::Text | Self::Picture => "the picture",
+            Self::Sound => "what was heard in the run",
+            Self::Animation => "how it moved in the run",
+            Self::Motion => "what `motion` measures",
+            Self::Camera => "where the camera was",
+            Self::Speed => "the clock of this computer",
+            Self::World => "the scene and the picture",
+            Self::Menu => "pages that were opened in a copy",
+            Self::Keys => "keys that were pressed in a copy",
+        }
+    }
 }
 
 /// Something that somebody would criticise.
@@ -140,6 +162,8 @@ pub struct Flaw {
     pub entity: String,
     /// Others with the same fault.
     pub others: Vec<String>,
+    /// The second of two things that only have it together.
+    pub with: String,
     /// When it could be seen first.
     pub tick: u64,
     /// Left, top, width and height in the picture of that tick.
@@ -151,6 +175,8 @@ pub struct Flaw {
     /// The file and the line that it comes from, if that is known.
     pub place: String,
     pub what: String,
+    /// From what it was told: what was pressed, heard or measured, and when.
+    pub seen: String,
     pub fix: String,
     /// Words that find a ready piece: `agentengine kits WORDS`. Empty when none would help.
     pub seek: String,
@@ -170,12 +196,14 @@ impl Flaw {
             sure,
             entity: String::new(),
             others: Vec::new(),
+            with: String::new(),
             tick: 0,
             at: None,
             window: None,
             longer: false,
             place: String::new(),
             what: String::new(),
+            seen: String::new(),
             fix: String::new(),
             seek: String::new(),
         }
@@ -184,12 +212,20 @@ impl Flaw {
         self.entity = entity.into();
         self
     }
+    fn with(mut self, other: impl Into<String>) -> Self {
+        self.with = other.into();
+        self
+    }
     fn at(mut self, tick: u64, rect: Option<[i32; 4]>) -> Self {
         (self.tick, self.at) = (tick, rect);
         self
     }
     fn what(mut self, what: impl Into<String>) -> Self {
         self.what = what.into();
+        self
+    }
+    fn seen(mut self, seen: impl Into<String>) -> Self {
+        self.seen = seen.into();
         self
     }
     fn fix(mut self, fix: impl Into<String>) -> Self {
@@ -252,9 +288,13 @@ pub(crate) struct Flaws(Vec<Flaw>);
 impl Flaws {
     /// The same fault of another coin only adds a name. Settings are forgotten together, whatever they are called.
     fn add(&mut self, flaw: Flaw) {
+        let words = |one: &Flaw| one.what.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
         let same = |old: &&mut Flaw| {
             old.about == flaw.about
                 && old.fault == flaw.fault
+                && kind(&old.with) == kind(&flaw.with)
+                // Each mistake of the game is one of its own, also if two are about the same thing.
+                && (flaw.about != Topic::Errors || words(old) == words(&flaw))
                 && (old.kind() == flaw.kind() || flaw.fault == "forgets")
                 && old.seek == flaw.seek
         };
@@ -321,6 +361,9 @@ impl Critique {
                 (at[i], at[i + 2]) = (from, to - from);
             }
         }
+        self.sort();
+    }
+    fn sort(&mut self) {
         self.flaws.sort_by(|a, b| {
             let bad = b.is_bad().cmp(&a.is_bad());
             bad.then(b.counts().total_cmp(&a.counts())).then((a.about, a.tick).cmp(&(b.about, b.tick)))
@@ -365,7 +408,10 @@ impl<G: Game> Host<G> {
         }
         if !args["critique"].is_null() {
             // Several copies of the game have shared the work, and somebody has put it together.
-            let critique = Critique::from_value(&args["critique"])?;
+            #[cfg_attr(feature = "packaged", expect(unused_mut))]
+            let mut critique = Critique::from_value(&args["critique"])?;
+            #[cfg(not(feature = "packaged"))]
+            critique.answer(&self.session.base().folder);
             if let Some(file) = args["sheet"].as_str() {
                 self.critic_sheet(&critique, std::path::Path::new(file))?;
             }
@@ -425,6 +471,8 @@ impl<G: Game> Host<G> {
         }
         critique.flaws = flaws.0;
         critique.tidy();
+        #[cfg(not(feature = "packaged"))]
+        critique.answer(&self.session.base().folder);
         if parts.contains(&Part::Look) {
             critique.questions = ask::questions(&critique);
         }

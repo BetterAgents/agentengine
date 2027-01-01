@@ -109,7 +109,7 @@ add                       bring all pieces of the game up to date with its engin
   --preview               show the writes and local changes kept, without installing
   --patch NAME            preview and save .x/kits/NAME.patch. Apply from the game folder with
                           git apply -p2 .x/kits/NAME.patch and undo with git apply -p2 --reverse .x/kits/NAME.patch
-  Files go to assets/.. and src/kit/NAME.rs. The answer says how to use the piece, and names what is left to do
+  Files go to assets/.., shaders/.. and src/kit/NAME.rs. The answer says how to use the piece, and names what is left to do
   by hand. From then on all of it belongs to the game: change what you want. A file that the game has changed, or
   had before, is left alone and named; --force takes the new one for the pieces that are named, and keeps the old
   one in .x/kits. To take a piece out, delete its files and call `add`. kits.toml lists the pieces, and CREDITS.md
@@ -277,8 +277,11 @@ critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [
     world      what floats, sinks, or can be walked through
     speed      ticks and pictures that take too long, and why. `--release` measures it as players have it
     menu       no title, no pause, a world that goes on behind the pause, settings that are forgotten
-  BAD is what hurts the game and is at least likely, a note is small or can be meant so. Each has the file with its
-  line, the tick, the place in the picture and a fix, with a finished piece (`kits`) where one fits. The picture
+  BAD is what hurts the game and is at least likely, a note is small or can be meant so. Each says how sure it is
+  and from what, the file with its line, the tick, the place in the picture and a fix, with a finished piece
+  (`kits`) where one fits. What is meant so is answered once, in assets/critic.toml, and then listed with your reason:
+    meant = [{ fault = \"stiff\", of = \"roller\", because = \"it is a drum and rolls\" }]
+  `of` is the entity, widget, action or file that it names; leave it out for a fault of the whole game. The picture
   (.x/critic/critic.png) has the marks of all. The questions at the end are for you: look at the picture and
   answer them. --check fails when something is BAD, --json has all. In a test of cargo:
   `play.critic(|play| ..)?.check()?`, see `describe Critique`. It cannot tell whether a game is fun.

@@ -639,7 +639,8 @@ def skin():
     """The outside of half a cell of wall. It ends at a slant, so that two of them meet at a corner."""
     shape = Shape()
     side(shape, E, N, OUTSIDE, lambda p, _: [(-0.9 - p, 0.9 + p)])
-    y, out = TOP - 0.001, 0.07
+    # As far out as the trim below it, or a dark crack is left open between them.
+    y, out = TOP - 0.001, 0.1
     shape.face([(-0.9, y, -0.14), (0.9, y, -0.14), (0.9 + out, y, -0.15 - out), (-0.9 - out, y, -0.15 - out)], "trim")
     return shape
 
