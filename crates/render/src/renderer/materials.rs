@@ -1374,7 +1374,7 @@ impl Materials {
                     if s.own_shadow {
                         let used = layout(&[Some(&layouts.frame), Some(&kind.layout)]);
                         // Half a thing has half a shadow.
-                        let cut = kind.constants.iter().any(|(name, _)| name == "CUT_AWAY");
+                        let cut = s.cuts || kind.constants.iter().any(|(name, _)| name == "CUT_AWAY");
                         let shadow = Recipe {
                             layout: used,
                             vertex: if cut { "vs_cut" } else { "vs_shadow" },

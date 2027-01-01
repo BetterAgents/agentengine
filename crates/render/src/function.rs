@@ -26,6 +26,8 @@ pub const NUMBERS: usize = 4;
 /// Of a screen function.
 pub const SCREEN_NUMBERS: usize = 16;
 
+/// The fields of `Look` that `Point` does not have.
+const LOOK: &str = "cut";
 const NOISE: &str = "include/noise.wgsl";
 /// No such folder: from there comes the text of the engine alone. The renderer has that of the project.
 const NOWHERE: &str = "/agentengine";
@@ -83,8 +85,9 @@ impl Role {
             Self::Screen => "include/pixel.wgsl",
         }
     }
-    fn shell(self, folder: &Path) -> PathBuf {
+    fn shell(self, folder: &Path, uses: Uses) -> PathBuf {
         folder.join(match self {
+            Self::Surface if uses.cut => "include/function_cut.wgsl",
             Self::Surface => "include/function.wgsl",
             Self::Screen => "include/screen.wgsl",
         })
@@ -117,6 +120,47 @@ impl std::fmt::Display for Role {
     }
 }
 
+/// What a surface function does beside its color and light. Nobody says so: the engine sees it in the text, and only who
+/// does it has the shader and the passes for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Uses {
+    /// It sets `look.cut`.
+    cut: bool,
+}
+impl Uses {
+    const NONE: Self = Self { cut: false };
+    /// What its words allow. A number or a field of its own can have the same name.
+    fn hinted(words: &[Word], role: Role) -> Self {
+        let named = |name: &str| words.windows(2).any(|pair| pair[0].text == "." && pair[1].text == name);
+        Self { cut: role == Role::Surface && named("cut") }
+    }
+    /// What it does with its `Look`.
+    fn found(self, module: &naga::Module, info: &naga::valid::ModuleInfo) -> Self {
+        Self { cut: self.cut && touches(module, info, "cut") }
+    }
+}
+/// Whether a function of the author reaches for this field of a `Look`.
+fn touches(module: &naga::Module, info: &naga::valid::ModuleInfo, field: &str) -> bool {
+    let position = |ty: Handle<naga::Type>| {
+        let ty = &module.types[ty];
+        let naga::TypeInner::Struct { members, .. } = &ty.inner else { return None };
+        let at = || members.iter().position(|member| member.name.as_deref() == Some(field));
+        (ty.name.as_deref() == Some("Look")).then(at).flatten()
+    };
+    module.functions.iter().any(|(handle, function)| {
+        function.expressions.iter().any(|(_, expression)| {
+            let naga::Expression::AccessIndex { base, index } = expression else { return false };
+            let ty = &info[handle][*base].ty;
+            // A variable is known by the pointer to it.
+            let whole = match ty.inner_with(&module.types) {
+                naga::TypeInner::Pointer { base, .. } => Some(*base),
+                _ => ty.handle(),
+            };
+            whole.and_then(position) == Some(*index as usize)
+        })
+    })
+}
+
 /// A function that has passed every check. There is no other way to get one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
@@ -127,6 +171,7 @@ pub struct Function {
     operations: u32,
     role: Role,
     reads_depth: bool,
+    uses: Uses,
 }
 
 /// What [`Function::read`] has understood, for a further check. The text of the author comes first in the module, so that
@@ -175,29 +220,18 @@ impl Function {
         size::deep(&words).and_then(|()| size::written_out(&words)).map_err(here)?;
         names(&words, role).and_then(|()| size::types(&words)).map_err(here)?;
 
-        // The text of the author first: then all lines are right.
-        let near = if role == Role::Screen { NEAR } else { "" };
-        let joined = format!("{text}\n;{}{}{near}{}", made(&numbers, role), engine(role.include()), engine(NOISE));
-        let module = naga::front::wgsl::parse_str(&joined).map_err(|e| {
-            let at = e.labels().next().map_or(Span::UNDEFINED, |(span, _)| span);
-            let cause = e.message().to_owned();
-            let fix = advice(&cause, &words, &numbers, role);
-            Fault::new(cause).at(file, line(text, at)).fix(fix)
-        })?;
+        // With a field that is not for everyone, if its name is there. The plain form comes second: what names something
+        // else like it stays what it was.
+        let hinted = Uses::hinted(&words, role);
+        let checked = |uses| understood(file, text, &words, &numbers, role, uses);
+        let (module, info, uses) = match checked(hinted) {
+            Ok((module, info)) if hinted.found(&module, &info) == hinted => (module, info, hinted),
+            first => match checked(Uses::NONE) {
+                Ok((module, info)) => (module, info, Uses::NONE),
+                Err(_) => first.map(|(module, info)| (module, info, hinted))?,
+            },
+        };
         let entry = signature(&module, &words, role).map_err(here)?;
-        let mut validator = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), Default::default());
-        let info = validator.validate(&module).map_err(|e| {
-            // It names the function and the place in it. The smallest one says most.
-            let own = e.spans().map(|(span, _)| *span).filter(|span| line(text, *span) > 0);
-            let at = own.min_by_key(|span| span.to_range().map(|range| range.len())).unwrap_or_default();
-            let mut inner: &dyn std::error::Error = e.as_inner();
-            while let Some(next) = inner.source() {
-                inner = next;
-            }
-            let there = at.to_range().and_then(|range| text.get(range)).and_then(|there| there.lines().next());
-            let there = there.map(|there| format!(", at `{there}`")).unwrap_or_default();
-            Fault::new(format!("{inner}{there}")).at(file, line(text, at)).fix("correct the WGSL there")
-        })?;
         let each = count::operations(&module, &info, role, entry);
         let operations = each.get(entry.index()).copied().unwrap_or(u32::MAX);
         let read =
@@ -205,15 +239,25 @@ impl Function {
         count::limits(&read)?;
         check(&read)?;
         let reads_depth = role == Role::Screen && count::reads_depth(&module, &info, entry);
-        let function =
-            Self { name: name.into(), file: file.into(), text: text.into(), numbers, operations, role, reads_depth };
+        let function = Self {
+            name: name.into(),
+            file: file.into(),
+            text: text.into(),
+            numbers,
+            operations,
+            role,
+            reads_depth,
+            uses,
+        };
         function.whole(Path::new(NOWHERE))?;
         Ok(function)
     }
     /// The shader with this function in it, from the includes that this folder has.
     pub(crate) fn whole(&self, folder: &Path) -> Result<agentengine_gpu::Reflected> {
-        let text = format!("{}\n{}", self.text, made(&self.numbers, self.role));
-        agentengine_gpu::reflect_with(self.role.shell(folder), &self.file, &text)
+        let time = scan::words(&self.text)?.windows(2).any(|pair| pair[0].text == "." && pair[1].text == "time");
+        let more = if self.uses == Uses::NONE { String::new() } else { look(self.uses) + asked_time(time) };
+        let text = format!("{}\n{}{more}", self.text, made(&self.numbers, self.role));
+        agentengine_gpu::reflect_with(self.role.shell(folder, self.uses), &self.file, &text)
     }
     /// The same for a screen function, over a scene with one sample for each pixel or with several.
     pub(crate) fn over(&self, folder: &Path, sampled: bool) -> Result<naga::Module> {
@@ -259,6 +303,10 @@ impl Function {
     pub fn is_screen(&self) -> bool {
         self.role == Role::Screen
     }
+    /// Whether it makes holes, with `look.cut`. Then it is drawn from both sides and has a shadow of its own.
+    pub fn cuts(&self) -> bool {
+        self.uses.cut
+    }
     /// Whether a screen function asks how far away things are, where they are or how they are turned.
     pub fn reads_depth(&self) -> bool {
         self.reads_depth
@@ -275,6 +323,48 @@ impl Function {
             .at(late.file.as_str(), 0)
             .fix(format!("give one of them numbers instead of a second file, or remove one: {}", names.join(", "))))
     }
+}
+
+/// The checked form of a text, with the text of the engine that it needs behind it. So all lines are right.
+fn understood(
+    file: &str,
+    text: &str,
+    words: &[Word],
+    numbers: &[(String, f32)],
+    role: Role,
+    uses: Uses,
+) -> Result<(naga::Module, naga::valid::ModuleInfo)> {
+    let near = if role == Role::Screen { NEAR.into() } else { look(uses) };
+    let joined = format!("{text}\n;{}{}{near}{}", made(numbers, role), engine(role.include()), engine(NOISE));
+    let module = naga::front::wgsl::parse_str(&joined).map_err(|e| {
+        let at = e.labels().next().map_or(Span::UNDEFINED, |(span, _)| span);
+        let cause = e.message().to_owned();
+        let fix = advice(&cause, words, numbers, role);
+        Fault::new(cause).at(file, line(text, at)).fix(fix)
+    })?;
+    // It may be no function for the engine at all, and that says more than what is wrong inside.
+    signature(&module, words, role).map_err(|fault| {
+        let line = fault.line;
+        fault.at(file, line)
+    })?;
+    let mut validator = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), Default::default());
+    let info = validator.validate(&module).map_err(|e| {
+        // It names the function and the place in it. The smallest one says most.
+        let own = e.spans().map(|(span, _)| *span).filter(|span| line(text, *span) > 0);
+        let at = own.min_by_key(|span| span.to_range().map(|range| range.len())).unwrap_or_default();
+        let mut inner: &dyn std::error::Error = e.as_inner();
+        while let Some(next) = inner.source() {
+            inner = next;
+        }
+        let there = at.to_range().and_then(|range| text.get(range)).and_then(|there| there.lines().next());
+        let there = there.map(|there| format!(", at `{there}`")).unwrap_or_default();
+        let cause = format!("{inner}{there}");
+        let few = uses != Uses::NONE && cause.contains("components but");
+        let fix =
+            if few { "start from `plain(at)`, which has all fields of a `Look`" } else { "correct the WGSL there" };
+        Fault::new(cause).at(file, line(text, at)).fix(fix)
+    })?;
+    Ok((module, info))
 }
 
 /// The names and usual values of the numbers.
@@ -338,22 +428,39 @@ fn made(numbers: &[(String, f32)], role: Role) -> String {
     )
 }
 
+/// `Look` and `plain()`, with the fields that not everyone has.
+fn look(uses: Uses) -> String {
+    let mut text = engine("include/look.wgsl").to_owned();
+    if uses.cut {
+        text = text.replacen("normal: vec3f,", "normal: vec3f, cut: f32,", 1);
+        text = text.replacen("at.normal)", "at.normal, 0.0)", 1);
+    }
+    text
+}
+/// The seconds for a shell that also draws the maps of lamps. Those of a function that never asks can stay.
+fn asked_time(asked: bool) -> &'static str {
+    if asked { "fn ae_time() -> f32 { return frame.time; }\n" } else { "fn ae_time() -> f32 { return 0.0; }\n" }
+}
+
 fn engine(file: &str) -> &'static str {
     agentengine_gpu::library(file).unwrap_or_default()
 }
 
 /// All names that the text around a function declares.
-fn around(role: Role) -> &'static BTreeSet<String> {
-    static AROUND: [OnceLock<BTreeSet<String>>; 2] = [const { OnceLock::new() }; 2];
-    AROUND[role as usize].get_or_init(|| {
-        let text = agentengine_gpu::unchecked(role.shell(Path::new(NOWHERE))).unwrap_or_default();
+fn around(role: Role, uses: Uses) -> &'static BTreeSet<String> {
+    static AROUND: [OnceLock<BTreeSet<String>>; 3] = [const { OnceLock::new() }; 3];
+    AROUND[if uses.cut { 2 } else { role as usize }].get_or_init(|| {
+        let mut text = agentengine_gpu::unchecked(role.shell(Path::new(NOWHERE), uses)).unwrap_or_default();
+        if uses != Uses::NONE {
+            text += &look(uses);
+        }
         let all = scan::words(&text).unwrap_or_default();
         declared(&all).into_iter().map(|(_, name)| name.text.to_owned()).collect()
     })
 }
 /// What the author declares may not hide anything that the text around it uses.
 fn names(words: &[Word], role: Role) -> Result<()> {
-    let around = around(role);
+    let around = around(role, Uses::hinted(words, role));
     let fault = |word: &Word, cause: String, fix: &str| Err(Fault::new(cause).at("", word.line).fix(fix));
     for (i, word) in words.iter().enumerate() {
         let next = words.get(i + 1);
@@ -433,7 +540,11 @@ fn advice(cause: &str, words: &[Word], numbers: &[(String, f32)], role: Role) ->
         Some(closest(name, known)).filter(|advice| advice.starts_with("did you mean"))
     };
     if before.contains("field accessor") {
-        let all = fields.split(", ").chain(numbers.iter().map(|(name, _)| name.as_str()));
+        if role == Role::Surface && LOOK.split(", ").any(|field| field == name) {
+            return format!("`{name}` is a field of `Look`, such as `look.{name}`");
+        }
+        let of_look = if role == Role::Surface { LOOK } else { "" };
+        let all = fields.split(", ").chain(of_look.split(", ")).chain(numbers.iter().map(|(name, _)| name.as_str()));
         return near(&mut all.into_iter()).unwrap_or_else(|| format!("{point} has {fields}"));
     }
     if !before.contains("identifier") {
@@ -455,7 +566,7 @@ fn advice(cause: &str, words: &[Word], numbers: &[(String, f32)], role: Role) ->
     let known =
         own.chain(engine.iter().copied()).chain(noise).chain(naga::keywords::wgsl::BUILTIN_IDENTIFIERS.iter().copied());
     near(&mut known.into_iter())
-        .filter(|_| !around(role).contains(name))
+        .filter(|_| !around(role, Uses::NONE).contains(name))
         .unwrap_or_else(|| format!("{role} knows only `at`, which has {fields}"))
 }
 

@@ -82,7 +82,7 @@ fn what_a_surface_cannot_do_is_refused_with_its_line() {
     refused(&body("for (var i = 0; i < 4; i++) { look.color *= 0.5; }"), 4, "a loop", "write its rounds out");
     refused(&body("while at.time > 1.0 { look.color *= 0.5; }"), 4, "a loop", "write its rounds out");
     refused(&body("loop { break; }"), 4, "a loop", "write its rounds out");
-    refused(&body("discard;"), 4, "discard", "color");
+    refused(&body("discard;"), 4, "discard", "look.cut");
     refused(&body("look.color *= dpdx(at.uv.x);"), 4, "a derivative", "at.pixel");
     refused(&body("look.color *= fwidth(at.uv.x);"), 4, "a derivative", "at.pixel");
     refused(&body("storageBarrier();"), 4, "only calculates", only);
@@ -455,4 +455,29 @@ fn what_is_wrong_with_a_screen_function_is_told_in_its_words() {
     );
     let most = "sin(near(near(at, vec2f(1.0)), vec2f(1.0)).color) * ".repeat(80);
     refused(&screen(&format!("return {most} 1.0;")), 2, "a screen function has at most 4096", "near");
+}
+#[test]
+fn only_a_function_that_sets_the_cut_of_its_look_makes_holes() -> Result<()> {
+    let cuts = |text: &str| read(text).map(|function| function.cuts());
+    assert!(cuts(&body("look.cut = at.uv.x - 0.5;"))?);
+    assert!(cuts(
+        "fn hole(look: ptr<function, Look>) { (*look).cut = 1.0; }\nfn surface(at: Point) -> Look { var all = plain(at); hole(&all); return all; }"
+    )?);
+    assert!(!cuts(PLAIN)? && !cuts(LAVA)?);
+    // A number or a field with this name stays what it was, also beside a look that is written out.
+    let out = "return Look(at.color * at.my.cut, 0.0, 1.0, at.light, at.normal);";
+    assert!(!cuts(&format!("//! numbers cut=1\nfn surface(at: Point) -> Look {{ {out} }}"))?);
+    let own = format!("struct Cell {{ cut: f32 }}\n{}", body("let cell = Cell(0.5); look.color *= cell.cut;"));
+    assert!(!cuts(&own)?);
+    let both = body("look.cut = at.my.cut;").replace("const HALF = 0.5;", "//! numbers cut=0.5");
+    assert!(cuts(&both)?);
+    // A screen function can call its own things so.
+    read("fn plain(c: vec3f) -> vec3f { return c; }\nfn screen(at: Pixel) -> vec3f { return plain(at.color); }")?;
+    refused(&body("look.cutt = 1.0;"), 4, "cutt", "did you mean `cut`?");
+    refused(&body("look.color *= at.cut;"), 4, "cut", "a field of `Look`, such as `look.cut`");
+    let out = "look = Look(at.color, 0.0, 1.0, at.light, at.normal); look.cut = 1.0;";
+    refused(&body(out), 4, "6 components", "start from `plain(at)`");
+    refused(&body("look.cut = vec3f(1.0);"), 4, "", "correct the WGSL");
+    refused(&body("look.cut = at.colour.x;"), 4, "colour", "did you mean `color`?");
+    Ok(())
 }

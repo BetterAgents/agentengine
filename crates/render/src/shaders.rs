@@ -53,6 +53,8 @@ pub struct ShaderState {
     /// `fs_half` draws. Without a name it always does.
     pub levels: Vec<String>,
     pub own_shadow: bool,
+    /// `shadow=cut`: its own shadow always has holes, from `vs_cut` and `fs_cut`.
+    pub cuts: bool,
     /// It casts none, and is in no picture of the depth alone: its vertices are not where the mesh has them.
     pub no_shadow: bool,
     pub black: Vec<String>,
@@ -116,6 +118,7 @@ impl ShaderState {
             early: false,
             levels: vec![],
             own_shadow: false,
+            cuts: false,
             no_shadow: false,
             black: vec![],
             zero: vec![],
@@ -154,6 +157,7 @@ impl ShaderState {
                     s.levels = names.split(',').map(str::to_owned).collect()
                 }
                 ("shadow", "own") => s.own_shadow = true,
+                ("shadow", "cut") => (s.own_shadow, s.cuts) = (true, true),
                 ("shadow", "none") => s.no_shadow = true,
                 ("shadow", "shared") => s.own_shadow = false,
                 ("black", names) if names.split(',').all(|n| !n.is_empty()) => {

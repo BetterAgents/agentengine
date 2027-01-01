@@ -299,6 +299,38 @@ fn water_and_weather_leave_a_function_alone() {
     }
 }
 
+/// Gone up to the height that the number says, with a glowing rim.
+const DISSOLVE: &str = "//! numbers gone=0
+fn surface(at: Point) -> Look {
+    var look = plain(at);
+    look.cut = at.my.gone - at.own.x;
+    look.light = vec3f(0.0, 1.0, 0.0) * f32(look.cut > -0.1);
+    return look;
+}";
+
+#[test]
+fn a_function_that_cuts_shows_what_is_behind_a_thing_and_a_figure() {
+    let (_folder, mut host) = boxed(&[("gone", DISSOLVE)], "{ color = '#c02020', shader = 'gone' }");
+    assert_eq!(told(&mut host), []);
+    let red = |host: &mut Host<Parts>| {
+        view(host).rgba.as_chunks().0.iter().filter(|[r, g, _, _]| r.saturating_sub(*g) > 40).count()
+    };
+    for is_figure in [false, true] {
+        if is_figure {
+            to_figure(&mut host);
+        }
+        set(&mut host, |own| _ = own.numbers.insert("gone".into(), -9.));
+        let whole = red(&mut host);
+        let before = made(&mut host);
+        set(&mut host, |own| _ = own.numbers.insert("gone".into(), 0.));
+        let half = red(&mut host);
+        set(&mut host, |own| _ = own.numbers.insert("gone".into(), 9.));
+        assert!(whole > 100 && half > whole / 10 && half < whole * 2 / 3, "{is_figure}: {whole} and {half}");
+        assert_eq!(red(&mut host), 0);
+        assert_eq!(made(&mut host), before, "a number compiles nothing");
+    }
+}
+
 #[test]
 fn a_figure_and_a_flash_go_through_the_function_and_a_fading_thing_is_plain() {
     let shiny = "fn surface(at: Point) -> Look {
