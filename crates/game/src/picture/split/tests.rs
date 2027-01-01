@@ -287,6 +287,8 @@ fn players_come_and_go_and_a_scene_for_all_takes_the_whole_window() -> Result<()
 
 /// What the window shows after some pictures in a row, each of which was presented.
 fn shown(host: &mut Host<Yard>, shot: &Shot, pictures: usize) -> Result<Vec<u8>> {
+    // No time passes between two pictures, however busy this computer is: after a pause a view begins anew.
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
     let mut last = Vec::new();
     for _ in 0..pictures {
         let view = host.show(shot)?;
@@ -294,7 +296,7 @@ fn shown(host: &mut Host<Yard>, shot: &Shot, pictures: usize) -> Result<Vec<u8>>
         let gpu = painter.gpu.clone();
         last = gpu.arrived(gpu.bring(view.texture())?)?;
         painter.take_motions().into_iter().for_each(|view| view.presented());
-        painter.presented_at(std::time::Instant::now());
+        painter.presented_at(later);
         host.session.motion_history.presented();
     }
     Ok(last)
