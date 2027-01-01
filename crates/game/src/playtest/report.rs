@@ -4,8 +4,9 @@ use super::explore::Shared;
 use super::map::{self, Marks};
 use super::moves::script;
 use super::runner::Runner;
-use super::skill::{Run, SKILLS, is_luck, is_noise, median};
+use super::skill::{Death, Run, SKILLS, is_luck, is_noise, median};
 use super::values::{Compared, Matters};
+use super::why::Stood;
 use super::{Options, checks};
 use crate::base::Base;
 use crate::game::Game;
@@ -499,7 +500,7 @@ impl Report {
         drop(archive);
         let all = self.runs.iter().chain(self.compared.with.iter().flat_map(|(_, runs)| runs));
         for run in all {
-            for (level, at) in &run.deaths {
+            for Death { level, at, .. } in &run.deaths {
                 if let Some((marks, _)) = levels.get_mut(level) {
                     marks.deaths.push(*at);
                 }
@@ -686,7 +687,7 @@ impl Report {
             lines.push(format!("  guessed from names: {}; `Game::playtest` says it for sure", guesses.join(", ")));
         }
         let deaths = spots(&runs);
-        let total: usize = deaths.iter().map(|(_, count)| count).sum();
+        let total: usize = deaths.iter().map(|one| one.count).sum();
         let died: u32 = runs.iter().map(|run| run.died).sum();
         if died as usize > total {
             lines.push(format!(
@@ -696,16 +697,19 @@ impl Report {
             ));
         }
         if total > 0 {
-            let worst: Vec<String> = deaths
-                .iter()
-                .take(4)
-                .map(|(at, count)| format!("{} ({})", show(*at), percent(*count, total)))
-                .collect();
+            let worst: Vec<String> =
+                deaths.iter().take(4).map(|one| format!("{} ({})", one.place(), percent(one.count, total))).collect();
             lines.push(format!("  most die at {}", worst.join(", ")));
         }
+        lines.extend(stood(&runs).map(|(line, _)| line));
+        lines.extend(tricks(&runs));
         data["skills"] = summary(&self.runs);
-        data["deaths"] =
-            deaths.iter().take(20).map(|(at, count)| json!({"at": at.to_array(), "count": count})).collect();
+        data["stood"] = stood(&runs).map_or(Value::Null, |(_, data)| data);
+        data["deaths"] = deaths
+            .iter()
+            .take(20)
+            .map(|one| json!({"at": one.at.to_array(), "count": one.count, "by": one.by}))
+            .collect();
         data["guessed"] = json!(guesses);
     }
 
@@ -899,17 +903,64 @@ impl Report {
     }
 }
 
-/// Where deaths are close to each other, the most first.
-pub fn spots(runs: &[&Run]) -> Vec<(Vec3, usize)> {
-    let mut all: Vec<(usize, Vec3, usize)> = Vec::new();
-    for (level, at) in runs.iter().flat_map(|run| &run.deaths) {
-        match all.iter_mut().find(|(own, there, _)| own == level && there.distance_to(*at) < 2.5) {
-            Some((.., count)) => *count += 1,
-            None => all.push((*level, *at, 1)),
+/// Where deaths are close to each other, and what was there most of the times.
+pub struct Spot {
+    pub at: Vec3,
+    pub count: usize,
+    pub by: Option<String>,
+}
+impl Spot {
+    pub fn place(&self) -> String {
+        let by = self.by.as_ref().map_or(String::new(), |by| format!(" {by}"));
+        format!("{}{by}", show(self.at))
+    }
+}
+
+/// The places of all deaths, the most first.
+pub fn spots(runs: &[&Run]) -> Vec<Spot> {
+    let mut all: Vec<(usize, Vec3, usize, BTreeMap<String, usize>)> = Vec::new();
+    for death in runs.iter().flat_map(|run| &run.deaths) {
+        let known = all.iter().position(|(level, at, ..)| *level == death.level && at.distance_to(death.at) < 2.5);
+        let i = known.unwrap_or_else(|| {
+            all.push((death.level, death.at, 0, BTreeMap::new()));
+            all.len() - 1
+        });
+        all[i].2 += 1;
+        if let Some(by) = &death.by {
+            *all[i].3.entry(by.kind()).or_default() += 1;
         }
     }
     all.sort_by_key(|one| std::cmp::Reverse(one.2));
-    all.into_iter().map(|(_, at, count)| (at, count)).collect()
+    let most = |by: BTreeMap<String, usize>, of: usize| {
+        by.into_iter().max_by_key(|(_, count)| *count).filter(|(_, count)| count * 2 > of).map(|(by, _)| by)
+    };
+    all.into_iter().map(|(_, at, count, by)| Spot { at, count, by: most(by, count) }).collect()
+}
+
+/// In how many games a bot stood and could not come to where the plan sends it, with the longest time and why.
+pub fn stood(runs: &[&Run]) -> Option<(String, Value)> {
+    let all: Vec<&Stood> = runs.iter().filter_map(|run| run.stood.as_ref()).collect();
+    let worst = all.iter().max_by_key(|one| one.until - one.tick)?;
+    let long = clock((worst.until - worst.tick).into());
+    let line = format!(
+        "  in {} of {} a bot stood and came no farther, for {long} at {}: {}",
+        all.len(),
+        many(runs.len(), "game"),
+        show(worst.at),
+        worst.why.text
+    );
+    let data = json!({"games": all.len(), "ticks": worst.until - worst.tick, "at": worst.at.to_array(), "why": worst.why.text});
+    Some((line, data))
+}
+
+/// How often the tricks that the game teaches were any good.
+pub fn tricks(runs: &[&Run]) -> Option<String> {
+    let mut all: BTreeMap<&str, u32> = BTreeMap::new();
+    for (name, count) in runs.iter().flat_map(|run| &run.tricks) {
+        *all.entry(name).or_default() += count;
+    }
+    let told: Vec<String> = all.iter().map(|(name, count)| format!("{name} {count}")).collect();
+    (!told.is_empty()).then(|| format!("  tricks done where walking did not help: {}", told.join(", ")))
 }
 
 /// The games of each skill.
