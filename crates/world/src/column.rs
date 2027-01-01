@@ -104,12 +104,14 @@ impl<T: Component> Column<T> {
         page[place % 64].as_ref()?;
         Arc::make_mut(page)[place % 64].as_mut()
     }
+    /// By index. Places without an item cost nothing, so the few cameras among thousands of things are found at once.
     pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> + '_ {
-        let dense = self.items.iter().enumerate().filter_map(|(i, item)| Some((i as u32, item.as_ref()?)));
-        let pages = self.pages.iter().flatten().enumerate().filter_map(|(word, page)| Some((word, page.as_ref()?)));
-        dense.chain(pages.flat_map(|(word, page)| {
-            page.iter().enumerate().filter_map(move |(bit, item)| Some(((word * 64 + bit) as u32, item.as_ref()?)))
-        }))
+        let words = self.bits.iter().enumerate();
+        let places = words.flat_map(|(word, bits)| {
+            let rest = std::iter::successors(Some(*bits), |bits| Some(bits & bits.wrapping_sub(1)));
+            rest.take_while(|bits| *bits != 0).map(move |bits| (word * 64) as u32 + bits.trailing_zeros())
+        });
+        places.filter_map(|index| Some((index, self.get(index)?)))
     }
     pub fn first(&self) -> Option<(u32, &T)> {
         let word = self.bits.iter().position(|bits| *bits != 0)?;

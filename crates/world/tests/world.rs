@@ -95,6 +95,25 @@ fn first_follows_the_occupied_slots_across_words_and_generations() {
 }
 
 #[test]
+fn all_of_a_type_come_by_index_with_any_gaps_between_them() {
+    for mut world in [World::new(), World::sparse(Types::new())] {
+        let slots: Vec<_> = (0..400).map(|_| world.spawn_unnamed()).collect();
+        let (mut random, mut wanted) = (Random::new(5), std::collections::BTreeMap::new());
+        for step in 0..600 {
+            // One word is full at first, and others have a bit at either end or none at all.
+            let i = if step < 64 { step + 128 } else { *random.pick(&[0, 63, 64, 127, 140, 191, 300, 399]).unwrap() };
+            if step < 64 || random.chance(0.6) {
+                world.insert(slots[i], Health(step as i32));
+                wanted.insert(slots[i], Health(step as i32));
+            } else {
+                assert_eq!(world.remove::<Health>(slots[i]), wanted.remove(&slots[i]));
+            }
+            assert!(world.all::<Health>().eq(wanted.iter().map(|(entity, health)| (*entity, health))), "{step}");
+        }
+    }
+}
+
+#[test]
 fn a_union_visits_each_match_once_and_respects_the_rest_of_the_query() {
     let mut world = World::new();
     let slots: Vec<_> = (0..130).map(|_| world.spawn_unnamed()).collect();
