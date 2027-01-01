@@ -233,6 +233,9 @@ impl<G: Multiplayer> Guest<G> {
                 self.client.control(session, &self.plan, &packet)?;
             }
         }
+        for question in self.client.ground.out.drain(..) {
+            self.pipe.control(question)?;
+        }
         let previous = self.client.confirmed;
         for _ in 0..64 {
             let Some(packet) = self.pipe.read_datagram() else { break };

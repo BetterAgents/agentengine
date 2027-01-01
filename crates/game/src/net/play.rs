@@ -428,6 +428,9 @@ impl<G: Multiplayer> NetPlay<G> {
                 self.authority.request(id, &packet)?;
             }
             guest.client.begin(&mut guest.play.host.session);
+            for question in guest.client.ground.out.drain(..) {
+                guest.requests.send(now, question)?;
+            }
             let first = now.0 + guest.lead;
             if guest.adjust && now.0.is_multiple_of(8) {
                 let wanted = u64::from(guest.client.timing.lead());

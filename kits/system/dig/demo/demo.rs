@@ -4,6 +4,8 @@ use crate::kit::dig::{self, Deed, Told};
 use crate::kit::dig::{Charge, Digger, Hard, Hardness, No};
 use crate::kit::first_person;
 use agentengine_game::Blocks;
+#[cfg(test)]
+use agentengine_game::Solid;
 use agentengine_game::land::Noise;
 use agentengine_game::physics::Physics;
 #[cfg(test)]
@@ -681,4 +683,175 @@ fn who_sits_on_a_body_is_no_part_of_it() -> Result<()> {
     let speed = play.game().world.get::<Body>(boat).unwrap().velocity.length();
     assert!(speed < 0.1, "{speed}");
     Ok(())
+}
+
+/// The same piece in a room: what a game has to write for it.
+#[cfg(test)]
+mod room {
+    use super::*;
+    use agentengine_game::net::{HOST, Network, Owner, PeerId, Plan};
+
+    #[derive(Clone, Default, Reflect, Component)]
+    struct Mate;
+    net::message! {
+        #[derive(Clone, Copy, Default, PartialEq, Reflect)]
+        struct Input { walk: i8, hand: dig::Hand }
+    }
+    #[derive(Clone, Reflect)]
+    struct Crew {
+        world: World,
+        physics: Physics,
+        /// Where the camera of this player looks.
+        look: Vec3,
+    }
+    #[derive(Clone, Reflect)]
+    struct Order {
+        peer: PeerId,
+        /// Nothing for whoever has just come.
+        input: Option<Input>,
+    }
+    fn drive(character: &mut Character, input: &Input, _: Tick) {
+        character.walk = Vec3::new(f32::from(input.walk) * 3., 0., 0.);
+    }
+    impl Crew {
+        fn mate(&self, peer: PeerId) -> Option<Entity> {
+            self.world.all::<Owner>().find_map(|(who, owner)| (owner.0 == peer).then_some(who))
+        }
+        fn ground(&self) -> &Blocks {
+            self.world.get(self.world.find("ground").unwrap()).unwrap()
+        }
+    }
+    impl Game for Crew {
+        const NAME: &str = "crew";
+        type Command = Order;
+        fn settings(settings: &mut Settings) {
+            dig::Wish::keys(&mut settings.bindings);
+            settings.bindings.axis("side", ["a/d"]);
+        }
+        fn types(types: &mut Types) {
+            crate::kit::types(types);
+            types.add::<Mate>().add::<Owner>();
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            let mut world = start.world();
+            let ground = world.spawn("ground");
+            let mut blocks = Blocks::default();
+            blocks.cells.fill([-8, -3, -8], [16, 3, 16], "earth");
+            blocks.kinds.insert("planks".into(), Material::default());
+            world.with(ground, blocks).with(ground, Solid::default()).with(ground, Transform::default());
+            world.insert(ground, Hardness { seconds: 0.2, ..Default::default() });
+            let camera = world.spawn("camera");
+            world.with(camera, Camera::default()).with(camera, Transform::default());
+            Ok(Self { world, physics: Physics::new(), look: Vec3::new(0., -1., -1.) })
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+        fn world_mut(&mut self) -> Option<&mut World> {
+            Some(&mut self.world)
+        }
+        fn step(&mut self, step: &mut Step<Order>) {
+            for Order { peer, input } in step.commands {
+                let Some(input) = input else {
+                    let at = Transform::at(Vec3::new(*peer as f32 * 2. - 4.5, 0., 0.5));
+                    let who = step.spawn(&mut self.world, "dig-mate", "", at).unwrap();
+                    let bag = [("planks".to_owned(), 2), ("stone".to_owned(), 1)].into();
+                    self.world.with(who, Mate).with(who, Owner(*peer)).with(who, Character::default());
+                    self.world.insert(who, Digger { bag, shows: String::new(), ..Default::default() });
+                    continue;
+                };
+                let Some(who) = self.mate(*peer) else { continue };
+                input.hand.give(&mut self.world, who);
+                drive(self.world.get_mut::<Character>(who).unwrap(), input, step.tick);
+            }
+            dig::step(&mut self.world, step, &self.physics);
+            step.physics(&mut self.world, &mut self.physics);
+            self.present(HOST);
+        }
+    }
+    impl Multiplayer for Crew {
+        type Input = Input;
+        type View = ();
+        fn network(plan: &mut Plan<Self>) {
+            plan.prefab::<Mate>("dig-mate").sample::<Transform>().owner_only::<Digger>();
+            plan.character::<Mate>(|game| &game.physics, drive);
+            plan.acts(|game, physics, who, input, _| dig::ahead(&mut game.world, physics, who, input.hand));
+        }
+        fn input(&self, _: PeerId, controls: &Controls) -> Input {
+            Input { walk: controls.axis("side") as i8, hand: dig::Hand::read(&self.world, controls) }
+        }
+        fn missing(last: Option<&Input>, ticks: u32) -> Input {
+            last.filter(|_| ticks <= 3).map_or(Input::default(), |last| Input { hand: last.hand.held(), ..*last })
+        }
+        fn joined(peer: PeerId) -> Option<Order> {
+            Some(Order { peer, input: None })
+        }
+        fn command(peer: PeerId, input: Input) -> Order {
+            Order { peer, input: Some(input) }
+        }
+        fn view_for(&self, _: PeerId) {}
+        fn apply(&mut self, _: PeerId, _: ()) -> Result {
+            Ok(())
+        }
+        fn present(&mut self, peer: PeerId) {
+            let Some(feet) = self.mate(peer).map(|who| self.world.global(who).origin) else { return };
+            if let Some(camera) = self.world.find("camera") {
+                let eyes = feet + Vec3::UP * 1.6;
+                self.world.insert(camera, Transform::at(eyes).look_at(eyes + self.look));
+            }
+        }
+    }
+    fn same(room: &NetPlay<Crew>, peers: &[PeerId]) -> Result {
+        for peer in peers {
+            assert!(room.peer(*peer)?.game().ground().cells == room.peer(HOST)?.game().ground().cells, "player {peer}");
+        }
+        Ok(())
+    }
+    fn digger(room: &NetPlay<Crew>, seen_by: PeerId, who: PeerId) -> Result<Option<&Digger>> {
+        let game = room.peer(seen_by)?.game();
+        Ok(game.mate(who).and_then(|who| game.world.get(who)))
+    }
+
+    #[test]
+    fn several_dig_and_build_in_a_room_and_each_has_an_own_bag() -> Result {
+        let mut room = NetPlay::<Crew>::with(1, 3, Network::rtt(100))?;
+        room.step(60)?;
+        assert!(!room.stats(2)?.unsupported);
+        let count = |room: &NetPlay<Crew>, peer| -> Result<usize> { Ok(room.peer(peer)?.game().ground().count()) };
+        let all = count(&room, HOST)?;
+        room.hold(2, "dig")?;
+        // 0.2 seconds are 12 ticks.
+        let took = room.until(2, 40, |game| game.ground().count() < all)?;
+        assert!((12..=14).contains(&took), "{took}");
+        assert_eq!(count(&room, HOST)?, all, "the host hears of it later");
+        room.release(2, "dig")?;
+        for _ in 0..40 {
+            room.step(1)?;
+            assert_eq!(count(&room, 2)?, all - 1, "it came back in between");
+        }
+        same(&room, &[2, 3])?;
+        assert_eq!(digger(&room, 2, 2)?.unwrap().bag["earth"], 1);
+        assert!(digger(&room, 3, 2)?.is_none(), "nobody sees the bag of another one");
+        assert_eq!(digger(&room, HOST, 3)?.unwrap().bag.len(), 2);
+
+        // The kind at the second place of the bar, at once.
+        room.press(2, "block_2")?.step(1)?;
+        assert_eq!(digger(&room, 2, 2)?.unwrap().chosen, "planks");
+        room.hold(2, "build")?.step(1)?.release(2, "build")?.step(1)?;
+        assert_eq!(room.peer(2)?.game().ground().kinds().get("planks"), Some(&1));
+        room.step(40)?;
+        same(&room, &[2, 3])?;
+        assert_eq!(room.peer(HOST)?.game().ground().kinds()["planks"], 1);
+        let own = digger(&room, 2, 2)?.unwrap();
+        assert_eq!((own.bag["planks"], own.chosen.as_str(), own.player), (1, "planks", true));
+
+        // The host digs as well, and a late guest has it all.
+        room.hold(HOST, "dig")?.step(30)?.release(HOST, "dig")?;
+        let late = room.join(Network::rtt(60))?;
+        room.step(40)?;
+        assert!(count(&room, HOST)? < all);
+        same(&room, &[2, 3, late])?;
+        assert_eq!(room.stats(2)?.prediction.corrections, 0);
+        room.check()
+    }
 }

@@ -7,10 +7,12 @@ use std::sync::{Arc, OnceLock};
 
 /// Blocks along each side of a chunk. A change costs as much as the chunks that it touches.
 pub const SIDE: i32 = 16;
-const ALL: usize = (SIDE * SIDE * SIDE) as usize;
+pub(super) const ALL: usize = (SIDE * SIDE * SIDE) as usize;
 /// 0 is air. Others are the place of a name, counted from 1.
 pub(super) type Code = u16;
-const LAST: usize = Code::MAX as usize;
+pub(super) const LAST: usize = Code::MAX as usize;
+/// The name of a kind and its hash.
+pub(super) type Named = (String, u64);
 
 /// The cell of a block: to the right, up and back.
 pub type Cell = [i32; 3];
@@ -19,7 +21,7 @@ pub type Cell = [i32; 3];
 #[derive(Clone)]
 pub(super) struct Chunk {
     /// X runs first, then Z, then Y, so that level ground is short to write.
-    cells: [Code; ALL],
+    pub(super) cells: [Code; ALL],
     used: u32,
     /// Of its blocks by their names, and the codes that occur in it. Asked for the first time after a change.
     hash: OnceLock<(u64, Box<[Code]>)>,
@@ -56,7 +58,7 @@ pub(super) fn within() -> impl Iterator<Item = Cell> {
 pub struct Cells {
     chunks: BTreeMap<Cell, Arc<Chunk>>,
     /// The names with their hashes. Their order depends on the past, so nobody may see it.
-    names: Vec<(String, u64)>,
+    names: Vec<Named>,
 }
 
 impl Chunk {
@@ -67,7 +69,7 @@ impl Chunk {
     pub(super) fn code(&self, [x, y, z]: [usize; 3]) -> Code {
         self.cells[(y * SIDE as usize + z) * SIDE as usize + x]
     }
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self { cells: [0; ALL], used: 0, hash: OnceLock::new() }
     }
 
@@ -77,10 +79,10 @@ impl Chunk {
         self.hash = OnceLock::new();
     }
     /// Two chunks with the same blocks have the same, also when the names have other numbers.
-    fn hash(&self, names: &[(String, u64)]) -> u64 {
+    pub(super) fn hash(&self, names: &[Named]) -> u64 {
         self.summary(names).0
     }
-    fn summary(&self, names: &[(String, u64)]) -> &(u64, Box<[Code]>) {
+    fn summary(&self, names: &[Named]) -> &(u64, Box<[Code]>) {
         self.hash.get_or_init(|| {
             let mut hash = StateHash::new();
             // The numbers in the order in which they come.
@@ -182,6 +184,14 @@ impl Cells {
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
+    /// How many chunks have a block.
+    pub fn chunks_in_all(&self) -> usize {
+        self.chunks.len()
+    }
+    /// What the names of all kinds take, also of some that do not occur any more.
+    pub fn bytes_of_names(&self) -> usize {
+        self.names.iter().map(|(name, _)| name.len()).sum()
+    }
     /// How many blocks there are.
     pub fn count(&self) -> usize {
         self.chunks.values().map(|chunk| chunk.used as usize).sum()
@@ -228,6 +238,26 @@ impl Cells {
     pub(super) fn chunks(&self) -> &BTreeMap<Cell, Arc<Chunk>> {
         &self.chunks
     }
+    pub(super) fn named(&self) -> &[Named] {
+        &self.names
+    }
+    /// So many names can be added without giving others new numbers.
+    pub(super) fn have_room_for(&mut self, names: usize) {
+        if self.names.len() + names > LAST {
+            self.forget();
+        }
+    }
+    /// Change one chunk. The second argument of `change` gives the code of a name.
+    pub(super) fn change_chunk(&mut self, place: Cell, change: impl FnOnce(&mut Chunk, &mut dyn FnMut(&str) -> Code)) {
+        let mut chunk = self.chunks.remove(&place).unwrap_or_else(|| Arc::new(Chunk::empty()));
+        let own = Arc::make_mut(&mut chunk);
+        change(own, &mut |name| self.encode(name));
+        own.used = own.cells.iter().filter(|code| **code != 0).count() as u32;
+        own.hash = OnceLock::new();
+        if own.used > 0 {
+            self.chunks.insert(place, chunk);
+        }
+    }
     pub(super) fn name(&self, code: Code) -> Option<&str> {
         Some(self.names.get((code as usize).checked_sub(1)?)?.0.as_str())
     }
@@ -255,7 +285,7 @@ impl Cells {
         place as Code + 1
     }
     /// Leave out the names that no block has any more.
-    fn forget(&mut self) {
+    pub(super) fn forget(&mut self) {
         let used = self.names().into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
         let mut codes = vec![0; self.names.len() + 1];
         let mut names = Vec::new();

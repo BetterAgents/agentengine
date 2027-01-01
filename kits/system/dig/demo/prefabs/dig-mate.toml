@@ -1,0 +1,3 @@
+# Somebody in a room. Who cannot run into others walks ahead of the host.
+spawned = true
+collider = { shape = { capsule = { radius = 0.3, height = 1.8 } }, offset = [0, 0.9, 0], layers = "mate", hits = "!mate" }

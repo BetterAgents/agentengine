@@ -1,4 +1,5 @@
 use super::crowd::{Load, Watch};
+use super::ground::{BUDGET, GROUND, Grounds, Known, Starts, Telling};
 use super::messages::{self, Emitted, Inbox, Requests};
 use super::replicate::{HEAD, Objects, PART, Projection, Replica, Space};
 use super::{HOST, Multiplayer, PLAYERS, PeerId, Plan, Who, Wire, crew::Crew};
@@ -12,6 +13,7 @@ use crate::session::Session;
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_net::stream::{BACKLOG, FRAME, MESSAGES, malformed};
 use agentengine_net::{DATAGRAM, History, Inputs, SNAPSHOT, decode, encode};
+use agentengine_world::{Entity, Transform, World};
 use std::collections::BTreeMap;
 
 pub(super) const SAMPLE: u8 = 3;
@@ -22,6 +24,17 @@ mod scenery;
 
 pub(super) fn absent(id: PeerId) -> Fault {
     Fault::new(format!("no player {id} in the room")).fix("use a connected player number, starting at 1 for the host")
+}
+
+/// What `replica` makes for everybody. Only a game with ground of blocks needs it.
+fn starts<G: Multiplayer>(session: &Session<G>) -> Starts {
+    // In a game that goes on, the ground of the scene can be gone.
+    let has_ground = |world: &&World| world.first::<crate::Blocks>().is_some() || session.tick > Tick(0);
+    let Some(world) = session.world().filter(has_ground) else { return Starts::none() };
+    let mut start = crate::Start::new(session.seed, session.scene().as_deref(), session.base(), &Default::default());
+    // A guest that cannot be made says why by itself. Whoever gets another ground than this asks for all of it.
+    let replica = G::replica(&mut start, HOST + 1).ok();
+    replica.as_ref().and_then(G::world).map_or_else(Starts::default, |begun| Starts::new(begun, world))
 }
 
 fn sample<G: Multiplayer>(session: &mut Session<G>, id: PeerId) -> Result<G::Input> {
@@ -37,6 +50,7 @@ pub(super) struct Player<G: Multiplayer> {
     pub grant: u32,
     pub inbox: Inbox<G>,
     projection: Projection,
+    ground: Telling,
     pace: Pace,
     changed: bool,
     pub active: bool,
@@ -130,6 +144,8 @@ pub(super) struct Authority<G: Multiplayer> {
     pub tick: Tick,
     watch: Watch,
     salt: String,
+    /// The ground that each guest begins with.
+    starts: Starts,
 }
 
 impl<G: Multiplayer> Authority<G> {
@@ -156,6 +172,7 @@ impl<G: Multiplayer> Authority<G> {
             tick: session.tick,
             watch: Watch::default(),
             salt: crew.salt,
+            starts: starts(session),
         };
         room.reserve(HOST, host.unwrap_or_default())?;
         if host.is_some() {
@@ -206,6 +223,7 @@ impl<G: Multiplayer> Authority<G> {
                 grant: id,
                 inbox: Inbox::new(),
                 projection: Projection::default(),
+                ground: Telling::default(),
                 pace: Pace::default(),
                 changed: false,
             },
@@ -233,6 +251,7 @@ impl<G: Multiplayer> Authority<G> {
             return Err(malformed());
         }
         player.projection = Projection::default();
+        player.ground = Telling::default();
         player.changed = false;
         Ok(())
     }
@@ -251,7 +270,11 @@ impl<G: Multiplayer> Authority<G> {
         Ok(())
     }
     pub fn request(&mut self, id: PeerId, packet: &[u8]) -> Result {
-        self.players.get_mut(&id).filter(|p| p.active).ok_or_else(|| absent(id))?.inbox.receive(&self.plan, packet)
+        let player = self.players.get_mut(&id).filter(|p| p.active).ok_or_else(|| absent(id))?;
+        if let Some((&GROUND, question)) = packet.split_first() {
+            return player.ground.asks(question);
+        }
+        player.inbox.receive(&self.plan, packet)
     }
     pub fn receive(&mut self, id: PeerId, packet: &[u8]) -> Result {
         self.receive_at(id, packet, self.tick.next())
@@ -409,6 +432,41 @@ impl<G: Multiplayer> Authority<G> {
         if !baseline && !peer.active {
             return Ok(out);
         }
+        let mut needed = Some(0);
+        if let Some(world) = game.world() {
+            // The one that walks ahead of the host, or else any.
+            let owned = self.objects.owned(id);
+            let is_ahead = |root: &Entity| {
+                let marker = self.objects.kind(*root).map(|kind| self.plan.kinds[kind].marker);
+                self.plan.rules.iter().any(|rule| Some(rule.marker) == marker)
+            };
+            let who = owned.iter().find(|root| is_ahead(root)).or(owned.first());
+            let at = who.filter(|who| world.has::<Transform>(**who)).map(|who| world.global(*who).origin);
+            let known = Known {
+                is_root: &|entity| self.objects.id(entity).is_some(),
+                names: &view.names,
+                is_of_map: &|entity| game.map().is_some_and(|map| map.owner(entity).is_some()),
+                starts: &self.starts,
+            };
+            peer.ground.look(world, &known, at, &mut view.faults);
+            self.objects.faults.append(&mut view.faults);
+            if !baseline {
+                // Nothing far away stands before what somebody digs beside the player.
+                let budget = match line.is_busy() {
+                    false if line.queued == 0 => BUDGET,
+                    _ if turn && line.queued < PART => PIECE,
+                    _ => 0,
+                };
+                // What a slow link has not taken yet comes first, and then the newest state of the ground.
+                out.reliable.extend(peer.ground.frames(
+                    world,
+                    session.tick,
+                    budget,
+                    line.queued < BUDGET && line.free > 0,
+                )?);
+            }
+            needed = peer.ground.needed(world, at, session.tick);
+        }
         out.datagrams.push(snapshot(session, id, view.revision, peer.inputs.stats().arrival)?);
         if sample_now || baseline || before != view.revision {
             let mut fails = None;
@@ -418,7 +476,7 @@ impl<G: Multiplayer> Authority<G> {
                 id,
                 &view.names,
                 session.tick,
-                view.revision,
+                (view.revision, needed),
                 peer.grant,
                 |root| view.is_behind_a_cut(root),
                 &mut fails,
@@ -490,6 +548,7 @@ pub(super) struct Client<G: Multiplayer> {
     pub early: early::Early,
     pub vis: Presentation,
     scenery: scenery::Scenery,
+    pub ground: Grounds,
     effects: super::cue::Effects,
     pub requests: Requests,
     pub grant: u32,
@@ -509,6 +568,7 @@ impl<G: Multiplayer> Client<G> {
             early: early::Early::default(),
             vis: Presentation::default(),
             scenery: scenery::Scenery::default(),
+            ground: Grounds::default(),
             effects: super::cue::Effects::default(),
             requests: Requests::default(),
             grant: id,
@@ -525,7 +585,7 @@ impl<G: Multiplayer> Client<G> {
         self.scenery.check(session, expected)
     }
     pub fn finish(&mut self, session: &mut Session<G>, plan: &Plan<G>, now: Tick, delay: u64) -> Result {
-        self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)?;
+        self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis, &mut self.ground)?;
         session.state.game.present(self.id);
         if !plan.kinds.is_empty() {
             let ground = self.motion.ground(session.state.game.world());
@@ -555,7 +615,7 @@ impl<G: Multiplayer> Client<G> {
         }
         let earliest = Tick(session.tick.0.saturating_sub(agentengine_net::predict::INTERVAL - 1));
         self.motion.rebase(session.state.game.world_mut(), earliest.max(last_sent));
-        self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)?;
+        self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis, &mut self.ground)?;
         Ok(true)
     }
     pub fn input(&mut self, session: &mut Session<G>, plan: &Plan<G>, target: Tick) -> Result<Vec<u8>> {
@@ -565,7 +625,10 @@ impl<G: Multiplayer> Client<G> {
             input.write(&mut encoded)?;
             let canonical = motion::read::<G::Input>(&encoded)?;
             G::validate(&canonical)?;
-            self.motion.input(target, &canonical)?;
+            #[cfg(feature = "physics")]
+            self.act(session, plan, target, &canonical);
+            let around = motion::Around { base: &session.state.base, ground: &self.ground };
+            self.motion.input(target, &canonical, &around)?;
             if !plan.cues.is_empty()
                 && let Some(entity) = self.motion.entity()
                 && let Some((&id, _)) = self.replica.local.iter().find(|(_, e)| **e == entity)
@@ -577,11 +640,29 @@ impl<G: Multiplayer> Client<G> {
         session.controls.end_tick();
         Ok(packet)
     }
+    /// The rule of the game for what the own player does to the ground, ahead of the host.
+    #[cfg(feature = "physics")]
+    fn act(&mut self, session: &mut Session<G>, plan: &Plan<G>, target: Tick, input: &G::Input) {
+        let Some((entity, walking)) = self.motion.walking() else { return };
+        let root = self.replica.local.iter().find_map(|(id, own)| (*own == entity).then_some(id));
+        let Some(kind) = root.map(|id| self.replica.kinds[id] as usize) else { return };
+        let Some(act) = plan.rules.iter().find(|rule| rule.marker == plan.kinds[kind].marker).and_then(|rule| rule.act)
+        else {
+            return;
+        };
+        self.ground.guess(&mut session.state.game, target, G::world_mut, |game| {
+            act(game, walking.borrow_mut().scene().1, entity, input, target);
+        });
+    }
     pub fn control(&mut self, session: &mut Session<G>, plan: &Plan<G>, mut bytes: &[u8]) -> Result {
         if bytes.len() > FRAME {
             return Err(malformed());
         }
         match u8::read(&mut bytes)? {
+            GROUND => {
+                self.ground.receive(bytes);
+                Ok(())
+            }
             super::cue::CUE => self.effects.receive(plan, &self.replica, bytes),
             messages::RECEIPT => self.requests.receive(bytes),
             messages::EVENT => messages::event(&mut session.state.game, plan, bytes),
@@ -644,6 +725,7 @@ impl<G: Multiplayer> Client<G> {
         if let Some(&(motion::OWNER | SAMPLE)) = packet.get(1) {
             let mut head = &packet[2..];
             let (tick, revision) = (Tick(u64::read(&mut head)?), u64::read(&mut head)?);
+            let revision = if packet[1] == SAMPLE { revision } else { motion::revision_of(revision) };
             if revision <= self.replica.revision || packet.len() > DATAGRAM {
                 return self.moved(session, plan, packet);
             }

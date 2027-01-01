@@ -405,7 +405,7 @@ pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Vec<
     check(world, step);
     for who in world.having::<&Digger>() {
         let Some(mut own) = world.remove::<Digger>(who) else { continue };
-        one(world, step, physics, who, &mut own, &mut told);
+        one(world, Some(step), physics, who, &mut own, &mut told);
         own.wish = Wish::default();
         world.insert(who, own);
     }
@@ -452,9 +452,10 @@ fn aim(world: &World, physics: &Physics, who: Entity, own: &Digger) -> Option<(B
     Some((Block::hit(world, &hit).filter(|_| near)?, hit.point, hit.normal))
 }
 
+/// Without a step nobody hears or sees anything of it but the blocks.
 fn one<C>(
     world: &mut World,
-    step: &mut Step<C>,
+    mut step: Option<&mut Step<C>>,
     physics: &Physics,
     who: Entity,
     own: &mut Digger,
@@ -475,10 +476,12 @@ fn one<C>(
     }
     if !own.shows.is_empty() {
         let digs = own.wish.dig && aimed.is_some() && !own.now.refused;
-        if digs && !moves::shows(world, who, &own.shows) {
-            moves::play_over(world, step, who, &[&own.shows], 0.08);
-        } else if !digs && own.now.digs {
-            moves::stop(world, who, &own.shows, 0.15);
+        match &mut step {
+            Some(step) if digs && !moves::shows(world, who, &own.shows) => {
+                moves::play_over(world, step, who, &[&own.shows], 0.08);
+            }
+            Some(_) if !digs && own.now.digs => moves::stop(world, who, &own.shows, 0.15),
+            _ => {}
         }
         own.now.digs = digs;
     }
@@ -500,8 +503,11 @@ fn one<C>(
             own.now.refused = false;
             own.now.done += if hard.seconds > 0. { Tick::DT as f32 * speed / hard.seconds } else { 1. };
             let is_dug = own.now.done >= 1.;
-            if own.now.waits == 0 || is_dug {
+            let is_blow = own.now.waits == 0 || is_dug;
+            if is_blow {
                 own.now.waits = BLOW;
+            }
+            if let Some(step) = step.as_mut().filter(|_| is_blow) {
                 step.sound(&hard.sound, at);
                 let chips = step.effect(world, if is_dug { "dig-crumbs" } else { "dig-chips" }, at);
                 let color = hard.crumbs.or_else(|| looks(world, Some(block.entity), &kind).map(|(top, _)| top.color));
@@ -542,7 +548,9 @@ fn one<C>(
             if !own.free {
                 own.take(&kind, 1);
             }
-            step.sound("put-down", middle);
+            if let Some(step) = step {
+                step.sound("put-down", middle);
+            }
             tell(Deed::Built, &kind, middle);
         }
     }
@@ -740,5 +748,122 @@ pub fn picture(canvas: &mut Canvas, world: &World, kind: &str, size: Vec2) {
 }
 
 pub fn types(types: &mut Types) {
-    types.add::<Digger>().add::<Hardness>().add::<Charge>();
+    types.add::<Digger>().add::<Hardness>().add::<Charge>().add::<Ahead>();
+}
+
+/// What a guest in a room knows of its own [`Digger`] before the host has told it.
+#[derive(Clone, Debug, Default, Reflect, Component)]
+#[reflect(default)]
+struct Ahead {
+    now: Now,
+    /// The kind that it has just chosen, and for how many ticks that counts.
+    chosen: (String, u32),
+}
+
+agentengine_game::with_multiplayer! {
+    net::message! {
+        /// What a player in a room wants in one tick, as a field of `Multiplayer::Input`.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+        pub struct Hand { dig: bool, build: bool, next: i8, take: u8, look: [i16; 3] }
+    }
+
+    impl Hand {
+        /// In `Multiplayer::input`: what the keys of this player say, and where their camera looks. It has to be at the eyes.
+        pub fn read(world: &World, input: &Controls) -> Self {
+            let Wish { dig, build, next, take } = Wish::read(world, input).unwrap_or_default();
+            let way = Eye::of(world).map_or([0.; 3], |eye| eye.ahead().normalized().to_array());
+            Self { dig, build, next: next.clamp(-99, 99) as i8, take: take as u8, look: way.map(|n| (n * 32_000.) as i16) }
+        }
+        /// For `Multiplayer::missing`: the button is still held, but nothing is chosen again.
+        pub fn held(self) -> Self {
+            Self { next: 0, take: 0, ..self }
+        }
+        /// In `step` of the host, in place of [`Wish::give`] and before [`step`]: to the digger of this player.
+        pub fn give(self, world: &mut World, who: Entity) {
+            let feet = world.global(who).origin;
+            let is_host = world.get::<net::Owner>(who) == Some(&net::Owner(net::HOST));
+            let Some(own) = world.get_mut::<Digger>(who) else { return };
+            let way = Vec3::from(self.look.map(f32::from));
+            let looks = way != Vec3::ZERO;
+            own.player = is_host;
+            own.at = Toward::Point(feet + Vec3::UP * f64::from(own.eyes) + way.normalized() * 1000.);
+            own.wish = Wish {
+                dig: self.dig && looks,
+                build: self.build && looks,
+                next: self.next.into(),
+                take: self.take.into(),
+            };
+        }
+    }
+
+    /// In `Multiplayer::network`, so that the own player sees the hole in the same tick:
+    /// `plan.acts(|game, physics, who, input, _| dig::ahead(&mut game.world, physics, who, input.hand));`
+    pub fn ahead(world: &mut World, physics: &Physics, who: Entity, hand: Hand) {
+        hand.give(world, who);
+        let mut kept = world.remove::<Ahead>(who).unwrap_or_default();
+        let Some(mut own) = world.remove::<Digger>(who) else { return };
+        own.now = kept.now;
+        if kept.chosen.1 > 0 {
+            (own.chosen, kept.chosen.1) = (kept.chosen.0.clone(), kept.chosen.1 - 1);
+        }
+        let before = own.chosen.clone();
+        own.choose_what_is_there();
+        own.choose();
+        if own.chosen != before {
+            kept.chosen = (own.chosen.clone(), 30);
+        }
+        (own.wish.next, own.wish.take) = (0, 0);
+        // The bag comes from the host.
+        let (bag, chosen) = (own.bag.clone(), own.chosen.clone());
+        one::<()>(world, None, physics, who, &mut own, &mut Vec::new());
+        (own.bag, own.chosen, own.player, own.wish) = (bag, chosen, true, Wish::default());
+        kept.now = own.now;
+        world.with(who, kept).with(who, own);
+    }
+
+    /// For `owner_only`: whoever gets it is the player. What it does and where it looks they know before the host.
+    impl net::Wire for Digger {
+        fn write(&self, out: &mut Vec<u8>) -> Result {
+            for number in [self.reach, self.eyes, self.speed] {
+                number.write(out)?;
+            }
+            self.most.write(out)?;
+            self.free.write(out)?;
+            write_name(&self.shows, out)?;
+            write_name(&self.chosen, out)?;
+            (self.tools.len() as u16).write(out)?;
+            for (name, speed) in &self.tools {
+                write_name(name, out)?;
+                speed.write(out)?;
+            }
+            (self.bag.len() as u16).write(out)?;
+            for (name, count) in &self.bag {
+                write_name(name, out)?;
+                count.write(out)?;
+            }
+            Ok(())
+        }
+        fn read(bytes: &mut &[u8]) -> Result<Self> {
+            let [reach, eyes, speed] = <[f32; 3]>::read(bytes)?;
+            let (most, free) = (u32::read(bytes)?, bool::read(bytes)?);
+            let (shows, chosen) = (read_name(bytes)?, read_name(bytes)?);
+            let tools = (0..u16::read(bytes)?).map(|_| Ok((read_name(bytes)?, f32::read(bytes)?))).collect::<Result<_>>()?;
+            let bag = (0..u16::read(bytes)?).map(|_| Ok((read_name(bytes)?, u32::read(bytes)?))).collect::<Result<_>>()?;
+            Ok(Self { player: true, reach, eyes, speed, most, free, shows, chosen, tools, bag, ..Self::default() })
+        }
+    }
+
+    fn write_name(name: &str, out: &mut Vec<u8>) -> Result {
+        let long = u8::try_from(name.len()).map_err(|_| {
+            Fault::new(format!("`{name}` in a `digger` is too long for a room")).fix("use a name of at most 255 bytes")
+        })?;
+        net::Wire::write(&long, out)?;
+        out.extend(name.as_bytes());
+        Ok(())
+    }
+    fn read_name(bytes: &mut &[u8]) -> Result<String> {
+        let long = <u8 as net::Wire>::read(bytes)?;
+        let name = std::str::from_utf8(net::take(bytes, long.into())?);
+        Ok(name.map_err(|_| Fault::new("a name from the host is no text").fix("use the same game on both peers"))?.into())
+    }
 }

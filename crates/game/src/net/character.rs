@@ -1,10 +1,14 @@
 //! Fixed-width character fields and short names of local support colliders.
 //! The shared prefab supplies layer rules. Refuse a mismatch before applying a checkpoint.
-use super::motion::{Driver, Rule};
+#[cfg(feature = "physics")]
+use super::Owner;
+use super::motion::{Around, Driver, Rule};
 use super::{Multiplayer, Plan, Wire};
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_net::stream::malformed;
 use agentengine_reflect::{Component, state_hash};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 fn write_floor(out: &mut Vec<u8>, floor: Option<&str>) -> Result {
     let name = floor.unwrap_or_default();
@@ -106,17 +110,28 @@ macro_rules! dimension{
                         // shape that has no format. The room goes on.
                         Ok(encode(&stride).unwrap_or_default())
                     }),
-                    mount:Box::new(move|game,e|{
+                    #[cfg(feature="physics")]
+                    act:None,
+                    mount:Box::new(move|game,e,base|{
                         let world=game.world().ok_or_else(malformed)?;
                         let template=world.get::<$collider>(e).cloned().unwrap_or_default();
                         let local=template.clone();
-                        let mut query=physics(game).walking(world,e)?;
+                        let ready=ready(world,e,physics(game),base);
+                        let (world,physics)=ready.as_ref().map_or((world,physics(game)),|(world,physics)|(world,physics));
+                        let query=Rc::new(RefCell::new(physics.walking(world,e)?));
+                        #[cfg(feature="physics")]
+                        let walking=shared(&query);
+                        let mut laid=None;
                         Ok(Driver{
                             clear:|world,e|{world.remove::<$character>(e);},
                             ground:|world,e|world.get::<$character>(e).map(|c|c.on_ground||c.gravity_scale==0.),
-                            step:Box::new(move |bytes,input,tick|{
+                            #[cfg(feature="physics")]
+                            walking,
+                            step:Box::new(move |bytes,input,tick,around|{
                                 let mut stride=decode(bytes,&template)?;
                                 drive(&mut stride.character,input,tick);
+                                let mut query=query.borrow_mut();
+                                lay(&mut query,around,tick,&mut laid);
                                 query.advance(&mut stride)?;
                                 encode(&stride)?.ok_or_else(malformed)
                             }),
@@ -131,14 +146,72 @@ macro_rules! dimension{
 }
 
 #[cfg(feature = "physics")]
+pub(super) use space::renew;
+#[cfg(feature = "physics")]
 mod space {
     use super::*;
     dimension!(character,Physics,Character,Collider,Shape,Stride,Transform,Vec3,rotation,agentengine_core::Quat,
         crouch:Option<f32>,steep:Option<Vec3>,tall:Option<[f32;2]>);
+    use crate::base::Base;
+    use agentengine_physics::Walking;
+    use agentengine_world::{Entity, World};
+
+    fn ready(world: &World, own: Entity, physics: &Physics, base: &Base) -> Option<(World, Physics)> {
+        world.first::<crate::Solid>()?;
+        let mut physics = physics.clone();
+        Some((solid(world, own, &mut physics, base)?, physics))
+    }
+    /// A copy with the colliders of what is [`Solid`](crate::Solid). They come with the first step, which a guest never takes.
+    fn solid(world: &World, own: Entity, physics: &mut Physics, base: &Base) -> Option<World> {
+        world.first::<crate::Solid>()?;
+        let mut world = world.clone();
+        // Where others were once says nothing later.
+        for other in world.having::<&Owner>().into_iter().filter(|other| *other != own) {
+            world.remove::<Collider>(other);
+        }
+        crate::game::colliders(&mut world, physics, base, None, false);
+        Some(world)
+    }
+    /// Walk in the scenery as it is now. What has not changed since keeps its shapes, as those of a wide ground take long.
+    pub fn renew(query: &RefCell<Walking>, world: &World, own: Entity, base: &Base) -> Result {
+        let mut query = query.borrow_mut();
+        let solid = solid(world, own, query.scene().1, base);
+        query.renew(solid.as_ref().unwrap_or(world))
+    }
+    #[allow(clippy::unnecessary_wraps, reason = "it is nothing in the plane")]
+    fn shared(query: &Rc<RefCell<Walking>>) -> Option<super::super::motion::Walking> {
+        Some(query.clone())
+    }
+    /// The ground of this tick. That of another one is laid only if somebody digs.
+    fn lay(query: &mut Walking, around: &Around, tick: Tick, laid: &mut Option<(u64, usize)>) {
+        let now = Some(around.ground.state_at(tick));
+        if *laid != now {
+            let is_first = laid.is_none() && now == Some((0, 0));
+            *laid = now;
+            if !is_first {
+                let (world, physics) = query.scene();
+                around.ground.lay(world, tick);
+                crate::made::fit(world, &around.base.library);
+                crate::bodies::give_models(world, physics, &around.base.library, None, None);
+            }
+        }
+    }
 }
 #[cfg(feature = "physics-flat")]
 mod flat {
     use super::*;
     dimension!(character2,Physics2,Character2,Collider2,Shape2,Stride2,Transform2,Vec2,degrees,f32,
         corner:f32,reach:f32,top_down:bool);
+    use crate::base::Base;
+    use agentengine_physics::Walking2;
+    use agentengine_world::{Entity, World};
+
+    fn ready(_: &World, _: Entity, _: &Physics2, _: &Base) -> Option<(World, Physics2)> {
+        None
+    }
+    #[cfg(feature = "physics")]
+    fn shared(_: &Rc<RefCell<Walking2>>) -> Option<super::super::motion::Walking> {
+        None
+    }
+    fn lay(_: &mut Walking2, _: &Around, _: Tick, _: &mut Option<(u64, usize)>) {}
 }

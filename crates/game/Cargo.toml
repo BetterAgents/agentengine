@@ -18,7 +18,7 @@ workspace = true
 # twice for its tests, one after the other. A game says `default-features = false` and takes what it needs.
 default = ["remote", "physics", "physics-flat", "multiplayer"]
 # The protocol and tests in one process. No sockets.
-multiplayer = ["dep:agentengine-net"]
+multiplayer = ["dep:agentengine-net", "dep:zstd"]
 # Explicit host and join with an authenticated peer connection.
 p2p = ["multiplayer", "agentengine-net/p2p", "dep:blake3", "dep:getrandom"]
 voice = ["multiplayer", "dep:agentengine-voice", "agentengine-net/voice", "dep:getrandom"]
@@ -58,6 +58,7 @@ agentengine-animation.workspace = true
 agentengine-sprite.workspace = true
 agentengine-nav.workspace = true
 agentengine-land.workspace = true
+zstd = { workspace = true, optional = true }
 # Not from the workspace, which would take both dimensions.
 agentengine-physics = { path = "../physics", version = "0.1.0", optional = true, default-features = false }
 agentengine-remote = { workspace = true, optional = true, features = ["server"] }

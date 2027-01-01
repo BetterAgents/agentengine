@@ -15,7 +15,7 @@ The wire format, inputs and in-memory link for a game with peers. A game usually
 - `stream::Stream` preserves order through loss. It carries at most 256 frames of at most 64 KiB with a
   combined limit of 256 KiB. The link may hold a later frame while it retries a missing one.
 - `predict::Prediction` retains at most 128 inputs and replays at most 32 steps. Feed it only complete,
-  canonical owner checkpoints. `Timing` adjusts the lead from the host's first arrival for each target.
+  canonical owner checkpoints. `doubt` says that the world around has changed, so it replays once more. `Timing` adjusts the lead from the host's first arrival for each target.
 - The `world` feature adds fixed-width `Wire` formats for `Transform` and `Transform2`.
 - A `Quat` of another length goes out with a length of one, and as no turn if it has no direction. A receiver
   refuses every other one.

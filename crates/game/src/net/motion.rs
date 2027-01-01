@@ -1,7 +1,9 @@
 //! Only a movement function is replayed. A guest never steps the game to correct its position.
+use super::ground::Grounds;
 use super::plan::{Names, When};
 use super::replicate::{Objects, Replica};
 use super::{Multiplayer, NetId, Owner, PeerId, Plan, Wire};
+use crate::base::Base;
 use crate::session::Session;
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_net::predict::{Prediction, PredictionStats};
@@ -12,8 +14,17 @@ use agentengine_world::{Entity, Transform, Transform2, World};
 pub(super) const OWNER: u8 = 4;
 /// So many ticks later a guest tries again to predict what it could not. Each try copies the scenery.
 const REST: u64 = 30;
+/// So many motors wait at most for ground that has not come yet.
+pub(super) const SOON: usize = 16;
 
-pub(super) type Step<I> = Box<dyn FnMut(&[u8], &I, Tick) -> Result<Vec<u8>>>;
+/// What a step of a motor can depend on besides the motor.
+pub(super) struct Around<'a> {
+    #[cfg_attr(not(feature = "physics"), allow(dead_code, reason = "only ground of blocks needs it"))]
+    pub base: &'a Base,
+    #[cfg_attr(not(feature = "physics"), allow(dead_code, reason = "only ground of blocks needs it"))]
+    pub ground: &'a Grounds,
+}
+pub(super) type Step<I> = Box<dyn FnMut(&[u8], &I, Tick, &Around) -> Result<Vec<u8>>>;
 pub(super) type Install = Box<dyn Fn(&[u8], &mut World, Entity) -> Result>;
 pub(super) struct Driver<I> {
     pub step: Step<I>,
@@ -21,11 +32,18 @@ pub(super) struct Driver<I> {
     pub clear: fn(&mut World, Entity),
     /// Whether it stands on something, if the engine knows this motor.
     pub ground: fn(&World, Entity) -> Option<bool>,
+    /// The scenery in which it walks, for a rule that acts ahead of the host.
+    #[cfg(feature = "physics")]
+    pub walking: Option<Walking>,
 }
+#[cfg(feature = "physics")]
+pub(super) type Walking = std::rc::Rc<std::cell::RefCell<agentengine_physics::Walking>>;
+#[cfg(feature = "physics")]
+pub(super) type Act<G> = fn(&mut G, &agentengine_physics::Physics, Entity, &<G as Multiplayer>::Input, Tick);
 
 /// The motor of this tick, or nothing if it is not predicted. The last is for what the host has to hear of that.
 type Capture<G> = Box<dyn Fn(&G, Entity, &mut Option<Fault>) -> Result<Option<Vec<u8>>>>;
-type Mount<G> = Box<dyn Fn(&G, Entity) -> Result<Driver<<G as Multiplayer>::Input>>>;
+type Mount<G> = Box<dyn Fn(&G, Entity, &Base) -> Result<Driver<<G as Multiplayer>::Input>>>;
 
 pub(super) struct Rule<G: Multiplayer> {
     pub marker: &'static str,
@@ -34,6 +52,8 @@ pub(super) struct Rule<G: Multiplayer> {
     pub capture: Capture<G>,
     pub mount: Mount<G>,
     pub cut: f64,
+    #[cfg(feature = "physics")]
+    pub act: Option<Act<G>>,
 }
 
 pub(super) fn save<T: Wire>(value: &T) -> Result<Vec<u8>> {
@@ -81,6 +101,8 @@ impl<G: Multiplayer> Plan<G> {
             pose: T::NAME,
             name: M::schema(),
             cut: 1.,
+            #[cfg(feature = "physics")]
+            act: None,
             capture: Box::new(|g, e, fails| {
                 let world = g.world().ok_or_else(malformed)?;
                 let value = world.get::<M>(e).ok_or_else(|| {
@@ -101,13 +123,15 @@ impl<G: Multiplayer> Plan<G> {
                     }
                 })
             }),
-            mount: Box::new(move |_, _| {
+            mount: Box::new(move |_, _, _| {
                 Ok(Driver {
                     ground: |_, _| None,
+                    #[cfg(feature = "physics")]
+                    walking: None,
                     clear: |world, e| {
                         world.remove::<M>(e);
                     },
-                    step: Box::new(move |bytes, input, tick| {
+                    step: Box::new(move |bytes, input, tick, _| {
                         let mut motor = read::<M>(bytes)?;
                         step(&mut motor, input, tick);
                         save(&motor)
@@ -127,6 +151,19 @@ impl<G: Multiplayer> Plan<G> {
     pub fn smooth_below(&mut self, distance: f64) -> &mut Self {
         if let Some(rule) = self.rules.last_mut() {
             rule.cut = distance;
+        }
+        self
+    }
+    /// Let the owner of the last registered [`character`](Self::character) dig and build ahead of the host: `act` is the
+    /// rule of [`Game::step`](crate::Game::step) for one input, before the character moves. A guest calls it once for each of its
+    /// inputs. What it changes in the cells of [`Blocks`](crate::Blocks) is seen and walked on at once, and stays only if the host
+    /// comes to the same. Nothing else that it changes is put right, so leave a bag or a score to the host.
+    ///
+    /// The physics has the ground and what stands still, and nobody else who moves.
+    #[cfg(feature = "physics")]
+    pub fn acts(&mut self, act: Act<G>) -> &mut Self {
+        if let Some(rule) = self.rules.last_mut() {
+            rule.act = Some(act);
         }
         self
     }
@@ -153,7 +190,7 @@ impl<G: Multiplayer> Plan<G> {
         peer: PeerId,
         names: &Names,
         tick: Tick,
-        revision: u64,
+        (revision, ground): (u64, Option<u32>),
         grant: u32,
         is_behind_a_cut: impl Fn(NetId) -> bool,
         fails: &mut Option<Fault>,
@@ -178,9 +215,11 @@ impl<G: Multiplayer> Plan<G> {
                 if is_behind_a_cut(id) {
                     return Ok(None);
                 }
-                let down = objects.is_down(entity);
-                let bytes = if down { None } else { (rule.capture)(game, entity, fails)? }.unwrap_or_default();
-                packet = Some(encode(OWNER, tick, &Checkpoint { revision, grant, id, bytes })?);
+                // Without the ground around it nobody walks ahead.
+                let rests = objects.is_down(entity) || ground.is_none();
+                let ground = ground.unwrap_or(0);
+                let bytes = if rests { None } else { (rule.capture)(game, entity, fails)? }.unwrap_or_default();
+                packet = Some(encode(OWNER, tick, &Checkpoint { revision, ground, grant, id, bytes })?);
             }
         }
         Ok(packet)
@@ -202,27 +241,37 @@ pub(super) fn fits<G: Multiplayer>(
 }
 
 struct Checkpoint {
+    /// Below 2^32, for its upper half is the next one. In a room without blocks the bytes are as ever.
     revision: u64,
+    /// So many frames of ground belong to it.
+    ground: u32,
     grant: u32,
     id: NetId,
     bytes: Vec<u8>,
 }
 impl Wire for Checkpoint {
     fn write(&self, out: &mut Vec<u8>) -> Result {
-        self.revision.write(out)?;
+        (self.revision | u64::from(self.ground) << 32).write(out)?;
         self.grant.write(out)?;
         self.id.write(out)?;
         out.extend(&self.bytes);
         Ok(())
     }
     fn read(bytes: &mut &[u8]) -> Result<Self> {
+        let both = u64::read(bytes)?;
         Ok(Self {
-            revision: u64::read(bytes)?,
+            revision: revision_of(both),
+            ground: (both >> 32) as u32,
             grant: u32::read(bytes)?,
             id: u64::read(bytes)?,
             bytes: std::mem::take(bytes).to_vec(),
         })
     }
+}
+
+/// Without the number of ground frames.
+pub(super) fn revision_of(both: u64) -> u64 {
+    both & u64::from(u32::MAX)
 }
 
 struct Active<I> {
@@ -235,7 +284,8 @@ pub(super) struct OwnerMotion<I> {
     pub unsupported: bool,
     pub prediction: Prediction<I>,
     active: Option<Active<I>>,
-    newest: Option<(Tick, Checkpoint)>,
+    /// By their ticks. The last one counts for which the ground is there.
+    newest: Vec<(Tick, Checkpoint)>,
     last: Option<Tick>,
     /// Why the last input could not be predicted.
     failed: Option<Fault>,
@@ -250,7 +300,7 @@ impl<I> Default for OwnerMotion<I> {
             unsupported: false,
             prediction: Prediction::default(),
             active: None,
-            newest: None,
+            newest: Vec::new(),
             last: None,
             failed: None,
             rests: None,
@@ -280,18 +330,25 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         self.prediction.restart();
         let floor = earliest.0.checked_sub(1).map(Tick);
         self.last = self.last.max(floor);
-        self.newest = self.newest.take().filter(|(tick, _)| *tick >= earliest);
-        if self.newest.is_none() {
+        self.newest.retain(|(tick, _)| *tick >= earliest);
+        if self.newest.is_empty() {
             self.unmount(world);
         }
     }
     pub fn cuts(&mut self, tick: Tick, entities: &[Entity], world: Option<&mut World>) {
-        self.newest = None;
+        self.newest.clear();
         if self.entity().is_some_and(|e| entities.contains(&e)) {
             self.prediction.cut(tick);
             self.unmount(world);
             self.last = None;
         }
+    }
+    /// The scenery of the own character, if it is ahead of the host now.
+    #[cfg(feature = "physics")]
+    pub fn walking(&self) -> Option<(Entity, Walking)> {
+        let active = self.active.as_ref().filter(|_| self.enabled && self.prediction.current().is_some())?;
+        let is_ahead = !self.prediction.stats().waiting && self.failed.is_none();
+        active.driver.walking.clone().filter(|_| is_ahead).map(|walking| (active.entity, walking))
     }
     pub fn entity(&self) -> Option<Entity> {
         self.active.as_ref().map(|a| a.entity)
@@ -300,13 +357,14 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         let active = self.active.as_ref()?;
         (active.driver.ground)(world?, active.entity)
     }
-    pub fn input(&mut self, tick: Tick, input: &I) -> Result {
+    pub fn input(&mut self, tick: Tick, input: &I, around: &Around) -> Result {
         if !self.enabled {
             return Ok(());
         }
         self.prediction.push(tick, input.clone())?;
         if let Some(active) = &mut self.active {
-            self.failed = self.prediction.update(None, &mut active.driver.step).err();
+            let step = |motor: &[u8], input: &I, tick| (active.driver.step)(motor, input, tick, around);
+            self.failed = self.prediction.update(None, step).err();
         }
         Ok(())
     }
@@ -327,6 +385,7 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         world: &mut World,
         checkpoint: Option<(Tick, Vec<u8>)>,
         vis: &mut super::present::Presentation,
+        around: &Around,
     ) -> Result {
         let Some(active) = &mut self.active else { return Ok(()) };
         let e = active.entity;
@@ -338,7 +397,8 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         } else {
             None
         };
-        let corrected = self.prediction.update(checkpoint, &mut active.driver.step)?;
+        let step = |motor: &[u8], input: &I, tick| (active.driver.step)(motor, input, tick, around);
+        let corrected = self.prediction.update(checkpoint, step)?;
         if let Some(bytes) = self.prediction.current() {
             (active.driver.install)(bytes, world, e)?;
             if corrected && let Some(old) = before {
@@ -352,14 +412,22 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         if sample.revision != replica.revision
             || sample.grant != grant
             || self.last.is_some_and(|old| old >= tick)
-            || self.newest.as_ref().is_some_and(|(old, _)| *old >= tick)
+            || self.newest.last().is_some_and(|(old, _)| *old >= tick)
         {
             return Ok(false);
         }
         if !replica.local.contains_key(&sample.id) {
             return Err(malformed());
         }
-        self.newest = Some((tick, sample));
+        if self.newest.len() == SOON {
+            // The oldest stays, as its ground comes first.
+            let mut at = 0;
+            self.newest.retain(|_| {
+                at += 1;
+                at % 2 == 1
+            });
+        }
+        self.newest.push((tick, sample));
         Ok(true)
     }
     /// Run once after draining the inbox, even if several usable checkpoints arrived together.
@@ -370,6 +438,7 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         peer: PeerId,
         replica: &Replica,
         vis: &mut super::present::Presentation,
+        ground: &mut Grounds,
     ) -> Result {
         if let Some(fault) = self.failed.take()
             && let Some(entity) = self.entity()
@@ -378,7 +447,30 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
             self.rest(session, fault);
         }
         let (mut checkpoint, mut begins) = (None, false);
-        if let Some((tick, sample)) = self.newest.take() {
+        let come = ground.received();
+        let last = self.newest.iter().rposition(|(_, sample)| come.wrapping_sub(sample.ground) as i32 >= 0);
+        let motor = last.and_then(|last| self.newest.drain(..=last).next_back());
+        // The ground changes together with the motor that belongs to it, so nobody is in a block that has just come.
+        let until = match &motor {
+            Some((_, sample)) => Some(sample.ground),
+            None => (self.active.is_none() || ground.is_late()).then_some(come),
+        };
+        if let Some(world) = session.state.game.world_mut() {
+            let mut is_other = ground.apply(until, world, &replica.local)?;
+            if let Some((tick, _)) = &motor {
+                is_other |= ground.decided(*tick);
+            }
+            if self.active.is_none() {
+                ground.forget_guesses();
+            }
+            ground.show(world, &replica.local);
+            if is_other {
+                self.prediction.doubt();
+            }
+        } else {
+            ground.leave_out();
+        }
+        if let Some((tick, sample)) = motor {
             let entity = replica.local[&sample.id];
             let game = &session.state.game;
             if game.world().and_then(|w| w.get::<Owner>(entity)) != Some(&Owner(peer)) {
@@ -387,7 +479,8 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
             let marker = plan.kinds[replica.kinds[&sample.id] as usize].marker;
             let rule = plan.rules.iter().find(|r| r.marker == marker).ok_or_else(malformed)?;
             self.last = Some(tick);
-            self.unsupported = sample.bytes.is_empty() || self.rests.is_some_and(|until| tick < until);
+            let rests = self.rests.is_some_and(|until| tick < until);
+            self.unsupported = sample.bytes.is_empty() || rests || ground.is_asked();
             if self.unsupported || !self.enabled {
                 if self.active.is_some() {
                     vis.forget(entity);
@@ -396,23 +489,36 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
                 self.prediction.cut(tick);
                 return Ok(());
             }
-            if self.entity() != Some(entity) {
+            begins = self.entity() != Some(entity);
+            let is_other = ground.is_other();
+            if begins {
                 self.prediction.cut(tick);
-                match (rule.mount)(game, entity) {
+                match (rule.mount)(game, entity, &session.state.base) {
                     Ok(driver) => self.active = Some(Active { entity, driver, cut: rule.cut }),
                     Err(fault) => {
                         self.rest(session, fault);
                         return Ok(());
                     }
                 }
-                begins = true;
+            } else if is_other {
+                // It walks in a copy of the scenery, which has the grounds of that time.
+                #[cfg(feature = "physics")]
+                if let Some(walking) = self.active.as_ref().and_then(|active| active.driver.walking.as_ref())
+                    && let Some(world) = game.world()
+                    && let Err(fault) = super::character::renew(walking, world, entity, &session.state.base)
+                {
+                    vis.forget(entity);
+                    self.rest(session, fault);
+                    return Ok(());
+                }
+                self.prediction.doubt();
             }
             checkpoint = Some((tick, sample.bytes));
         }
         let Some(entity) = self.entity() else { return Ok(()) };
         let world = session.state.game.world_mut().ok_or_else(malformed)?;
         let place = (world.get::<Transform>(entity).copied(), world.get::<Transform2>(entity).copied());
-        let result = self.advance(world, checkpoint, vis);
+        let result = self.advance(world, checkpoint, vis, &Around { base: &session.state.base, ground });
         if result.is_err() {
             // A sample of this tick can have brought it to where the host has it.
             if let Some(place) = place.0 {
@@ -439,10 +545,11 @@ fn stale_checkpoints_cannot_restart_a_paused_motor() -> Result {
     let mut replica = Replica::default();
     replica.local.insert(1, World::new().spawn("pawn"));
     let mut owner = OwnerMotion::<i8>::default();
-    let packet = |tick| encode(OWNER, Tick(tick), &Checkpoint { revision: 0, grant: 2, id: 1, bytes: vec![1] });
+    let packet =
+        |tick| encode(OWNER, Tick(tick), &Checkpoint { revision: 0, ground: 0, grant: 2, id: 1, bytes: vec![1] });
     assert!(owner.receive(&replica, 2, &packet(54)?)?);
     owner.rebase(None, Tick(60));
-    assert!(owner.newest.is_none());
+    assert!(owner.newest.is_empty());
     assert!(!owner.receive(&replica, 2, &packet(57)?)?);
     assert!(!owner.receive(&replica, 3, &packet(60)?)?);
     assert!(owner.receive(&replica, 2, &packet(60)?)?);

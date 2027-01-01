@@ -95,6 +95,39 @@ A `Block` can be kept in the state while somebody digs for a while. An agent rea
 - **All chunks are one ground.** Who walks from one to the next does not leave it: `physics.entered` and `left` say nothing.
 - Blocks in the cells of a [map](Maps.md) come and go with them.
 
+## In a room
+
+Nothing has to be written for the ground. What the host digs, builds and blows up is the same for everybody, in order and
+without loss. Whoever comes later or comes back gets what is not as in the scene, the nearest first, while the others play
+on. The ground needs a name of its own in the scene, or lies on a root that `network` has, as that of a ship does. The log
+of the host tells of ground that guests do not get.
+
+- **The guest who digs sees it at once** if the plan has the rule of the game for its hand:
+  `plan.acts(|game, physics, who, input, _| ..)` after `plan.character(..)`. It digs and builds as `step` of the host does
+  for this input. If the host comes to something else, its blocks count. [`dig`](../../kits/system/dig/src/dig.rs) has that rule.
+- **Nobody stands in a block.** Blocks change in the tick in which the host had its player there. Until the ground around a
+  new guest has come, it sees itself as it sees others, and only then walks ahead of the host.
+- A guest sends only its input. What it may dig, and how far it reaches, is decided in `step` by the host. A guess of more
+  than 4096 blocks in one tick waits for the host.
+- Characters that run into each other are not [predicted](../../docs/Prediction.md), and then they do not dig ahead of the
+  host either. Give players colliders with `layers = "player", hits = "!player"`.
+- Only cells are sent. What a game changes in `kinds`, `sides` or `size` while it runs, guests do not hear of.
+- A room takes 32,768 chunks in all, as 1024 x 1024 x 128 blocks, and 16 kB of names of kinds for each ground.
+
+| 48 x 48 x 24 blocks, three players | Bytes a second to each guest |
+| --- | --- |
+| nobody digs | none more than without blocks |
+| one player digs or builds four blocks a second | 68 more |
+| a blast of 2,040 blocks | 327 once |
+
+256 x 256 x 64 blocks with hills, caves and ores, which 300 blasts and as many walls have changed. The way there and back
+takes 100 ms. Seconds until a late guest walks ahead of the host, and until it has everything:
+
+| | 1 Mbit/s | 10 Mbit/s |
+| --- | --- | --- |
+| it begins with the ground of the scene and gets what has changed, 22 kB | 0.1 and 0.3 | 0.1 and 0.1 |
+| it began with other ground and gets every block, 268 kB | 0.3 and 2.4 | 0.2 and 0.4 |
+
 ## Speed
 
 256 x 256 x 64 blocks with caves, five kinds with five textures, eight walkers, 1920 x 1080 on an Apple M5 Pro. The tick, the
