@@ -50,6 +50,8 @@ pub(crate) struct Piece {
     broken: Vec<String>,
     /// Somebody has taken its place away, so it gets none by itself.
     placeless: bool,
+    /// Its place is the one that it got because no file says any, see [`Builder::give_places`].
+    pub given: bool,
     gone: bool,
 }
 
@@ -88,23 +90,31 @@ impl Piece {
     pub fn transform2(&self) -> Option<&Transform2> {
         self.get(Transform2::NAME)?.get()
     }
+    /// Forget a place that no file has said, so that whoever makes more of this can still decide.
+    fn take_back(&mut self) {
+        if std::mem::take(&mut self.given) {
+            self.components.retain(|c| !crate::look::PLACES.contains(&c.name()));
+        }
+    }
     /// `None` when it has no place yet.
     pub fn is_flat(&self) -> Option<bool> {
+        if self.given {
+            return None;
+        }
         match (self.transform().is_some(), self.transform2().is_some()) {
             (true, _) => Some(false),
             (false, true) => Some(true),
             _ => None,
         }
     }
-    /// Whether a place would change what it is: a sound without one is everywhere, a layer of a parallax moves with the
-    /// camera, and somebody may have taken it away.
-    fn is_nowhere(&self) -> bool {
-        self.placeless || ["sound", "parallax"].iter().any(|name| self.get(name).is_some())
-    }
-    /// Whether it has something that is seen in space.
-    fn looks_deep(&self, types: &Types) -> bool {
-        let is_mesh = |name: &str| types.mesh_types().iter().any(|own| own.name == name);
-        self.components.iter().any(|c| ["mesh", "light", "camera"].contains(&c.name()) || is_mesh(c.name()))
+    /// Whether the world in which something of it is seen is flat. A component of a game can have any name, so only
+    /// those of the engine tell.
+    fn is_seen_flat(&self, types: &Types) -> Option<bool> {
+        const DEEP: [&str; 4] = ["mesh", "light", "camera", "animator"];
+        const FLAT: [&str; 7] = ["sprite", "sprite_animation", "tilemap", "shape2", "text2", "light2", "camera2"];
+        let has = |names: &[&str]| names.iter().any(|name| self.get(name).is_some());
+        let is_mesh = || types.mesh_types().iter().any(|own| self.get(own.name).is_some());
+        if has(&DEEP) || is_mesh() { Some(false) } else { has(&FLAT).then_some(true) }
     }
     /// Whether it has something that only a flat world shows or moves.
     fn looks_flat(&self) -> bool {
@@ -516,6 +526,7 @@ impl<'a> Builder<'a> {
         self.out.pieces.reserve(base.pieces.len());
         for piece in &base.pieces {
             let mut piece = piece.clone();
+            piece.take_back();
             piece.name = if piece.name.is_empty() { name.to_owned() } else { join(name, &piece.name) };
             piece.around = piece.around.map(|at| at + start).or(around);
             self.out.add(piece);
@@ -888,6 +899,7 @@ impl<'a> Builder<'a> {
     pub fn changes(&mut self, node: &Node) -> usize {
         let nowhere = File::parse("", Kind::Prefab, "", None);
         let original = self.out.pieces.len();
+        self.out.pieces.iter_mut().for_each(Piece::take_back);
         self.body(&nowhere, 0, node, Role::Spawned);
         self.place_again(&nowhere, 0, node);
         // New parts are appended, even when reusing a removed name. Finishing
@@ -946,6 +958,8 @@ impl<'a> Builder<'a> {
             } else if path.contains('.') {
                 fields.push((path, place));
             } else if !self.out.pieces[at].remove(&path)
+                // It would get one by itself.
+                && !(crate::look::PLACES.contains(&path.as_str()) && self.types.contains(&path))
                 && !self.out.pieces[at].broken.contains(&path)
                 && !self.scenes.cleared(file, place)
             {
@@ -1252,7 +1266,6 @@ impl<'a> Builder<'a> {
                 piece.around = piece.around.and_then(|around| places[around]);
             }
         }
-        self.give_places();
         let size = crate::add::references;
         if self.scenes.sources.is_some() && !self.out.file.is_empty() {
             let size = size(&self.out.pieces, &self.scenes.later);
@@ -1304,6 +1317,8 @@ impl<'a> Builder<'a> {
                 self.look_at_places(file);
             }
         }
+        // What has been said of places is only of those that somebody has written.
+        self.give_places();
         if self.is_full {
             // Nobody can use it, and those that contain it would copy it again and again.
             self.out.pieces.truncate(1);
@@ -1315,17 +1330,26 @@ impl<'a> Builder<'a> {
     /// that moves it finds what it changes, in place of leaving it out without a word.
     fn give_places(&mut self) {
         let pieces = &mut self.out.pieces;
+        let seen = pieces.iter().map(|piece| piece.is_flat().or_else(|| piece.is_seen_flat(self.types)));
         // Whether each is in a flat world. `None` is for a rule, which is nowhere.
-        let kind = |piece: &Piece| match piece.is_flat() {
-            None if piece.looks_flat() => Some(true),
-            None if piece.looks_deep(self.types) => Some(false),
-            own => own,
-        };
-        let mut flat: Vec<Option<bool>> = pieces.iter().map(kind).collect();
+        let mut flat: Vec<Option<bool>> = seen.collect();
         // The parts of an entity come after it.
         for at in (0..pieces.len()).rev() {
             if let Some(around) = pieces[at].around.filter(|around| *around < at) {
                 flat[around] = flat[around].or(flat[at]);
+            }
+        }
+        // A sound without a place is heard everywhere, and a layer of a parallax goes with the camera. Both take the place
+        // of what they belong to, so all of that stays without one.
+        let mut nowhere: Vec<bool> = pieces.iter().map(|piece| piece.placeless).collect();
+        for start in 0..pieces.len() {
+            let is_open = ["sound", "parallax"].iter().any(|name| pieces[start].get(name).is_some());
+            let mut next = Some(start).filter(|_| is_open);
+            // No `parent` leads in a circle for longer than this, which is a mistake that is told later.
+            for _ in 0..pieces.len() {
+                let Some(at) = next.filter(|at| pieces[*at].is_flat().is_none()) else { break };
+                nowhere[at] = true;
+                next = pieces[at].above();
             }
         }
         for at in 0..pieces.len() {
@@ -1334,18 +1358,14 @@ impl<'a> Builder<'a> {
                 flat[at] = flat[at].or_else(|| flat[pieces[at].around?]);
             }
             let piece = &mut pieces[at];
-            if piece.is_flat().is_some() || piece.is_nowhere() {
-                continue;
-            }
-            match flat[at] {
-                Some(true) if self.types.contains(Transform2::NAME) => {
-                    piece.set(AnyComponent::new(Transform2::default()));
-                }
-                Some(false) if self.types.contains(Transform::NAME) => {
-                    piece.set(AnyComponent::new(Transform::default()));
-                }
-                _ => {}
-            }
+            let place = match flat[at] {
+                _ if piece.is_flat().is_some() || nowhere[at] => continue,
+                Some(true) if self.types.contains(Transform2::NAME) => AnyComponent::new(Transform2::default()),
+                Some(false) if self.types.contains(Transform::NAME) => AnyComponent::new(Transform::default()),
+                _ => continue,
+            };
+            piece.set(place);
+            piece.given = true;
         }
     }
 

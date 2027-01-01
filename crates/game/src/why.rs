@@ -17,8 +17,9 @@ struct Answer {
     lines: Vec<(&'static str, String)>,
     /// Why it stands still, and what to do about it. The first counts most.
     because: Vec<String>,
-    /// How fast the physics moves it, in units per second.
+    /// How fast the physics moves it, in what the world measures by, and whether that is as much as it should be.
     speed: f64,
+    well: bool,
     /// Whether anything of the engine moves it.
     moves: bool,
     /// Whether that is the rig of a camera.
@@ -33,8 +34,9 @@ impl Answer {
     }
 }
 
-/// Slower than this in units of a metre is at rest.
+/// Slower than this in units of a metre is at rest, and a body slower than the other one hardly gets on.
 const STILL: f64 = 0.02;
+const SLOW: f64 = 0.1;
 
 /// A short report of the entity with this name, or with this path in the state.
 pub(crate) fn why(game: &dyn AnyGame, name: &str) -> Result<String> {
@@ -76,7 +78,12 @@ pub(crate) fn why(game: &dyn AnyGame, name: &str) -> Result<String> {
 
 /// By its name, by `#` and its index, as a part by the end of its name (`door/hinge`, `hinge`), or by a path below it.
 fn named(world: &World, path: &str) -> Result<Entity> {
-    let first = path.split('/').next().unwrap_or(path);
+    let (first, below) = path.split_once('/').unwrap_or((path, ""));
+    // `crate/transform/position` is a path in the crate, and `crate/lid` a part that there is not.
+    let is_value = |entity: &Entity| {
+        let part = below.split('/').next().unwrap_or_default();
+        part.is_empty() || ["id", "parent"].contains(&part) || world.component(*entity, part).is_some()
+    };
     let dots = path.replace('/', ".");
     let names = || world.entities().filter_map(|entity| Some((entity, world.name(entity)?)));
     let called = |wanted: &str| names().find(|(_, name)| *name == wanted);
@@ -85,19 +92,21 @@ fn named(world: &World, path: &str) -> Result<Entity> {
         parts.next().filter(|_| parts.next().is_none())
     };
     let index = || first.starts_with('#').then(|| world.find(first)).flatten();
-    let found = called(&dots).or_else(part).or_else(|| called(first)).map(|(entity, _)| entity).or_else(index);
+    let whole = called(&dots).or_else(part).map(|(entity, _)| entity);
+    let found = whole.or_else(|| called(first).map(|(entity, _)| entity).or_else(index).filter(is_value));
     found.ok_or_else(|| {
-        let fix = format!("{}. A part is called `door.hinge`", closest(first, names().map(|(_, name)| name)));
-        Fault::new(format!("there is no entity `{first}`, and no single part of this name")).fix(fix)
+        let fix = closest(&dots, names().map(|(_, name)| name));
+        Fault::new(format!("there is no entity `{dots}`, and no single part of this name")).fix(fix)
     })
 }
 
 fn told(name: &str, answer: Answer) -> String {
-    let goes = answer.speed > STILL;
-    let mut out = if goes {
+    let mut out = if answer.well {
         format!("{name} moves, {:.2} a second", answer.speed)
+    } else if answer.speed > STILL {
+        format!("{name} hardly gets on, {:.2} a second", answer.speed)
     } else if answer.rig {
-        format!("{name} goes where its `rig` wants it")
+        format!("{name} goes where its `rig` wants it, as long as it is the camera that is seen")
     } else if answer.moves {
         format!("{name} stands still")
     } else {
@@ -107,7 +116,7 @@ fn told(name: &str, answer: Answer) -> String {
     for (about, text) in &answer.lines {
         let _ = write!(out, "\n  {about:<11}{text}");
     }
-    for because in answer.because.iter().take(if goes { 0 } else { 3 }) {
+    for because in answer.because.iter().take(if answer.well { 0 } else { 3 }) {
         let _ = write!(out, "\n-> {because}");
     }
     out
@@ -154,8 +163,21 @@ fn walks(world: &World, entity: Entity, answer: &mut Answer) {
     };
     answer.line("goes", format!("{goal}, {:.2} a second at most (`walker/speed`), {state}", walker.speed));
     // Who moves it with a character reads `wanted`, and then only the walker knows that it wants something.
-    answer.speed = answer.speed.max(if walker.moves { walker.wanted.length() } else { 0. });
+    if walker.moves && walker.wanted.length() > STILL {
+        (answer.speed, answer.well) = (walker.wanted.length(), true);
+    }
+    // `navigate` leaves such a walker out, whatever its state says.
+    let above = std::iter::successors(world.parent(entity), |above| world.parent(*above));
+    let space = |above| world.get::<Transform>(above).is_none_or(|place| *place == Transform::default());
+    let flat = |above| world.get::<Transform2>(above).is_none_or(|place| *place == Transform2::default());
+    let carried = above.into_iter().find(|above| !space(*above) || !flat(*above));
     let because = match &walker.state {
+        _ if carried.is_some() => {
+            let above = carried.map(|above| world.label(above)).unwrap_or_default();
+            format!(
+                "it belongs to `{above}`, which is not at the origin, so nobody moves it: detach it, or let that walk"
+            )
+        }
         _ if walker.goal.is_none() => "it has no goal: `walker.go(place)` gives it one".into(),
         _ if walker.speed <= 0. => "its `walker/speed` is 0".into(),
         WalkerState::Arrived => "it is where it wanted to go, within `walker/reach`".into(),
@@ -188,6 +210,7 @@ fn belongs(world: &World, entity: Entity, answer: &mut Answer) {
         (answer.moves, answer.rig) = (true, rig.target.or(world.parent(entity)).is_some());
         match rig.target.or(world.parent(entity)) {
             Some(target) => answer.line("rig", format!("follows `{}`", world.label(target))),
+            None if matches!(rig.kind, crate::RigKind::Free | crate::RigKind::Still) => {}
             None => answer.because.insert(0, "its `rig` moves it, and has no `target` to follow".into()),
         }
     }
@@ -203,10 +226,10 @@ fn belongs(world: &World, entity: Entity, answer: &mut Answer) {
 /// In space and in a flat world the same is asked, with other types.
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 macro_rules! look {
-    ($module:ident, $physics:ident, $body:ident, $collider:ident, $character:ident, $joint:ident, $touch:ident, $filter:ident, $at:ident, $steep:expr, $suffix:literal) => {
+    ($module:ident, $physics:ident, $body:ident, $collider:ident, $character:ident, $joint:ident, $touch:ident, $filter:ident, $hit:ident, $shape:ident, $round:pat, $at:ident, $steep:expr, $suffix:literal) => {
         mod $module {
-            use super::{Answer, STILL};
-            use agentengine_physics::{$body, $character, $collider, $joint, $physics, BodyKind};
+            use super::{Answer, SLOW, STILL};
+            use agentengine_physics::{$body, $character, $collider, $joint, $physics, $shape, BodyKind};
             use agentengine_world::{Entity, World};
 
             /// The physics of the game, if it has one of this kind.
@@ -222,9 +245,14 @@ macro_rules! look {
                 }
                 answer.moves = true;
                 let Some(physics) = physics else {
-                    let text = "there is no physics in the state of the game, so nobody moves its body: keep a field \
-                                `physics` there and call `step.physics(&mut self.world, &mut self.physics)`";
-                    return answer.because.insert(0, text.replace("hysics`", concat!("hysics", $suffix, "`")));
+                    let text = concat!(
+                        "there is no physics in the state of the game, so nobody moves its body: keep a `Physics",
+                        $suffix,
+                        "` there, and call `step.physics",
+                        $suffix,
+                        "(..)` with it in each step"
+                    );
+                    return answer.because.insert(0, text.into());
                 };
                 // How much a metre is. Forces have names only in metres.
                 let unit = f64::from(physics.unit);
@@ -234,13 +262,36 @@ macro_rules! look {
                     answer.because.push(format!("{}: {}", problem.cause, problem.fix));
                 }
                 if let Some(body) = body {
-                    answer.speed = answer.speed.max(body.velocity.length() / unit);
+                    answer.speed = body.velocity.length();
+                    answer.well = answer.speed >= SLOW * unit;
                     of_body(world, entity, body, physics, [m, n], answer);
                 }
                 if let Some(character) = character {
-                    answer.speed = answer.speed.max(character.velocity.length() / unit);
+                    answer.speed = character.velocity.length();
+                    let wants = character.walk.length().max(SLOW * unit);
+                    answer.well = answer.speed >= wants / 2. && (character.wall.is_none() || answer.speed >= wants * 0.9);
                     of_character(world, entity, character, physics, m, answer);
                 }
+                // What is less than that is no movement, however a world measures.
+                if answer.speed < STILL * unit {
+                    answer.speed = 0.;
+                }
+            }
+
+            /// It and its parts, without those that have a body of their own.
+            fn with_parts(world: &World, entity: Entity) -> Vec<Entity> {
+                let mut all = vec![entity];
+                let mut next = 0;
+                while let Some(one) = all.get(next).copied() {
+                    all.extend(world.children(one).iter().filter(|part| !world.has::<$body>(**part)));
+                    next += 1;
+                }
+                all
+            }
+            /// Whose collider this is.
+            fn whole(world: &World, part: Entity) -> Entity {
+                let mut above = std::iter::successors(Some(part), |part| world.parent(*part));
+                above.find(|one| world.has::<$body>(*one) || world.has::<$character>(*one)).unwrap_or(part)
             }
 
             fn of_body(
@@ -251,13 +302,14 @@ macro_rules! look {
                 [m, n]: [&str; 2],
                 answer: &mut Answer,
             ) {
-                let call = concat!("`step.physics", $suffix, "(..)`");
                 match body.kind {
                     BodyKind::Fixed => {
                         answer.line("body", "fixed");
-                        return answer.because.push("its body is `fixed`: `body.kind = \"dynamic\"` lets it fall".into());
+                        let text = concat!("its body is `fixed`: `body", $suffix, ".kind = \"dynamic\"` lets it fall");
+                        return answer.because.push(text.into());
                     }
                     BodyKind::Kinematic => {
+                        answer.well = answer.speed > 0.;
                         answer.line("body", "kinematic: only the game moves it, and nothing pushes it");
                         let text = "its body is `kinematic`: give it a `velocity`, or write its transform in each step. \
                                     `dynamic` can be pushed";
@@ -268,71 +320,134 @@ macro_rules! look {
                 let mass = f64::from(physics.mass(entity));
                 if mass <= 0. {
                     answer.line("body", "dynamic, and the physics has not seen it");
-                    let text = format!("the physics does not know it yet: is {call} called, and has a tick passed?");
-                    return answer.because.push(text);
+                    let text = concat!(
+                        "the physics does not know it yet: is `step.physics",
+                        $suffix,
+                        "(..)` called, and has a tick passed?"
+                    );
+                    return answer.because.push(text.into());
                 }
                 let asleep = if physics.is_asleep(entity) { ". It sleeps until something touches it" } else { "" };
                 answer.line("body", format!("{mass:.1}{}{asleep}", if m.is_empty() { "" } else { " kg" }));
-                if !body.lock.is_empty() {
-                    answer.line("locked", format!("{:?}", body.lock));
+                let all = with_parts(world, entity);
+                let locked: Vec<String> = body.lock.iter().map(|axis| format!("{axis:?}")).collect();
+                let locked: Vec<&str> = locked.iter().filter_map(|axis| axis.strip_prefix("Move")).collect();
+                if !locked.is_empty() {
+                    let axes = locked.join(" and ").to_lowercase();
+                    answer.because.push(format!(
+                        "its `body{}/lock` keeps it from moving along {axes}, however hard something pushes",
+                        $suffix
+                    ));
                 }
-                if let Some(joint) = world.get::<$joint>(entity) {
-                    let to = joint.to.map_or("the world".to_owned(), |to| format!("`{}`", world.label(to)));
-                    answer.line("joint", format!("to {to}"));
-                    answer.because.push(format!("a joint holds it to {to}"));
+                for (at, joint) in world.all::<$joint>() {
+                    let to = match joint.to {
+                        // A joint belongs to the nearest body above it.
+                        Some(to) if all.contains(&to) => world.label(whole(world, at)),
+                        Some(to) if all.contains(&at) => world.label(to),
+                        None if all.contains(&at) => "the world".into(),
+                        _ => continue,
+                    };
+                    answer.because.push(format!("the joint of `{}` ties it to `{to}`", world.label(at)));
                 }
-                let friction = |entity| f64::from(world.get::<$collider>(entity).map_or(0.6, |own| own.friction));
                 let weight = mass * physics.gravity.length() * f64::from(body.gravity_scale.abs());
-                let touching: Vec<_> = physics.touching(entity).into_iter().filter(|touch| !touch.sensor).collect();
-                let up = -physics.gravity.normalized();
+                let touching = all.iter().flat_map(|part| physics.touching(*part));
+                let touching: Vec<_> = touching.filter(|touch| !touch.sensor && !all.contains(&touch.b)).collect();
+                if weight <= 0. {
+                    for touch in &touching {
+                        answer.line("touches", format!("`{}`", world.label(touch.b)));
+                    }
+                    answer.because.push("nothing pulls it down, so it only moves with a `velocity` or a push".into());
+                    return;
+                }
+                let up = -physics.gravity.normalized() * f64::from(body.gravity_scale.signum());
+                let friction = |entity| f64::from(world.get::<$collider>(entity).map_or(0.6, |own| own.friction));
+                let steep = |touch: &agentengine_physics::$touch| touch.normal.dot(up);
                 let height = |touch: &agentengine_physics::$touch| touch.point.dot(up);
                 let low = touching.iter().map(height).fold(f64::INFINITY, f64::min);
-                let mut holds: Option<(f64, String)> = None;
+                // The most that holds it, and on what.
+                let mut ground: Option<(f64, f64, Entity)> = None;
+                let mut carries = Vec::new();
                 for touch in &touching {
-                    let (other, steep) = (world.label(touch.b), touch.normal.dot(up));
+                    let (other, steep) = (world.label(touch.b), steep(touch));
+                    let owner = whole(world, touch.b);
                     if steep > 0.7 {
-                        let both = (friction(entity) * friction(touch.b)).sqrt();
-                        let force = both * weight * steep;
-                        let text = format!("`{other}`, where friction {both:.2} x weight {weight:.0}{n} = {force:.0}{n} hold it");
-                        answer.line("stands on", text);
-                        if holds.as_ref().is_none_or(|(most, _)| force > *most) {
-                            holds = Some((force, other));
+                        let both = (friction(touch.a) * friction(touch.b)).sqrt();
+                        // Uphill a push lifts it too.
+                        let lifts = if steep > 0.995 { 0. } else { (1. - steep * steep).max(0.).sqrt() };
+                        let force = weight * (both * steep + lifts);
+                        let slope = if lifts > 0. { ", a slope" } else { "" };
+                        answer.line(
+                            "stands on",
+                            format!("`{other}`{slope}. Weight {weight:.0}{n}, friction {both:.2}"),
+                        );
+                        if ground.is_none_or(|(most, ..)| force > most) {
+                            ground = Some((force, lifts, touch.b));
                         }
-                    } else if steep > -0.7 {
-                        let above = height(touch) - low;
-                        answer.line("touches", format!("`{other}` at its side, {above:.2}{m} above its lowest point"));
-                        answer.because.push(format!(
-                            "`{other}` is in its way, {above:.2}{m} above its lowest point. A body climbs no edge, however \
-                             low: begin a ramp below the ground, or round the body off"
-                        ));
-                    } else {
+                    } else if steep < -0.7 {
                         answer.line("carries", format!("`{other}`"));
+                        carries.push(other);
+                    } else if world.has::<$character>(owner) {
+                        answer.line("touches", format!("`{other}` at its side"));
+                    } else if world.get::<$body>(owner).is_some_and(|body| body.kind == BodyKind::Dynamic) {
+                        answer.line("touches", format!("`{other}` at its side"));
+                        answer.because.push(format!("`{other}` is beside it, and a push that way has to move both"));
+                    } else {
+                        // How high that goes, a little inside of it.
+                        let (into, above) = (-touch.normal * (0.03 * unit_of(physics)), 2. * unit_of(physics));
+                        let filter = agentengine_physics::$filter::all().without(entity);
+                        let top = physics.ray(touch.point + into + up * above, -up, 2. * above as f32, &filter);
+                        let top = top.filter(|hit| hit.entity == touch.b && hit.distance > 0.);
+                        let edge = top.map(|hit| hit.point.dot(up) - low).filter(|top| *top < 0.3 * unit_of(physics));
+                        answer.line("touches", format!("`{other}` at its side"));
+                        answer.because.push(match edge {
+                            Some(edge) => format!(
+                                "`{other}` is in its way with an edge of {:.2}{m}. A body climbs none, however low: begin \
+                                 a ramp below the ground, or round the body off",
+                                edge.max(0.)
+                            ),
+                            None => format!("`{other}` is in its way"),
+                        });
                     }
                 }
-                if touching.is_empty() && body.gravity_scale == 0. {
-                    answer.because.push("its `gravity_scale` is 0 and it touches nothing: nothing pulls or pushes it".into());
+                let Some((force, lifts, ground)) = ground else { return };
+                let ground = world.label(ground);
+                let is_round = all.iter().filter_map(|part| world.get::<$collider>(*part)).any(|own| match &own.shape {
+                    $round => true,
+                    _ => false,
+                });
+                if !locked.is_empty() {
+                    return;
                 }
-                let Some((force, ground)) = holds else { return };
+                if is_round {
+                    return answer.because.push(format!("it is round and rests on `{ground}`: a push rolls it"));
+                }
+                if !carries.is_empty() {
+                    let all = carries.join("`, `");
+                    return answer.because.push(format!(
+                        "it carries `{all}`, which presses it onto `{ground}`: more than {force:.0}{n} are needed to move it"
+                    ));
+                }
+                let uphill = if lifts > 0. { " uphill" } else { "" };
                 let pushes = world.all::<$character>().map(|(who, own)| (f64::from(own.push), who));
                 let strongest = pushes.max_by(|a, b| a.0.total_cmp(&b.0));
                 if let Some((push, who)) = strongest {
                     let who = world.label(who);
                     answer.line("pushed by", format!("`{who}` with {push:.0}{n} at most (`character{}/push`)", $suffix));
                     if push <= force {
-                        answer.because.insert(
-                            0,
-                            format!(
-                                "no character can push it: {push:.0}{n} is less than the {force:.0}{n} that hold it on \
-                                 `{ground}`. Less `mass`, less `friction` of the two or more `push` changes that"
-                            ),
+                        let text = format!(
+                            "no character can push it{uphill}: {push:.0}{n} is less than the {force:.0}{n} that hold it on \
+                             `{ground}`. Less `mass`, less `friction` of the two or more `push` changes that"
                         );
-                        return;
+                        return answer.because.insert(0, text);
                     }
                 }
                 answer.because.push(format!(
-                    "it rests on `{ground}`: a push has to be more than {force:.0}{n} to move it, and lasts for one step \
-                     with each `physics.push(..)`"
+                    "it rests on `{ground}`: a push{uphill} has to be more than {force:.0}{n} to move it, and lasts for one \
+                     step with each `physics.push(..)`"
                 ));
+            }
+            fn unit_of(physics: &$physics) -> f64 {
+                f64::from(physics.unit)
             }
 
             fn of_character(
@@ -351,16 +466,18 @@ macro_rules! look {
                     _ => "in the air".into(),
                 };
                 answer.line("walks", format!("{wants:.2} a second (`character{}/walk`), {on}", $suffix));
-                if wants / unit < STILL && world.has::<agentengine_nav::Walker>(entity) {
-                    // The walker knows better why it does not ask.
-                    return;
-                }
                 if wants / unit < STILL {
-                    let text = concat!(
-                        "nobody asks it to: `character", $suffix, "/walk` is 0. Look at what sets it in `step`, and \
-                         `trace { hold KEY; step 30 }` tells what comes of a key"
-                    );
-                    return answer.because.push(text.into());
+                    // A walker knows better why it does not ask.
+                    if !world.has::<agentengine_nav::Walker>(entity) {
+                        let text = concat!(
+                            "nobody asks it to: `character",
+                            $suffix,
+                            "/walk` is 0. Look at what sets it in `step`, and `trace { hold KEY; step 30 }` tells what \
+                             comes of a key"
+                        );
+                        answer.because.push(text.into());
+                    }
+                    return;
                 }
                 if $steep(character) {
                     answer.because.push(format!(
@@ -374,30 +491,34 @@ macro_rules! look {
                 // Where its feet are, which only the ground below tells.
                 let short = 0.1 * unit;
                 let feet = physics.ray(at + up * short, -up, 3. * unit as f32, &filter()).map_or(at, |hit| hit.point);
-                let mut edge: Option<(Entity, f64)> = None;
-                // From below upwards, as far as the same thing goes.
-                for i in 1..=100 {
-                    let high = f64::from(i) * 0.03 * unit;
-                    let from = feet + up * high;
-                    let reach = (1.2 * unit) as f32;
-                    match (physics.ray(from, -wall, reach, &filter()), &mut edge) {
-                        (Some(hit), None) => edge = Some((hit.entity, high)),
-                        (Some(hit), Some((thing, top))) if hit.entity == *thing => *top = high,
-                        (_, Some(_)) => break,
-                        (None, None) => {}
-                    }
-                }
                 let step = f64::from(character.step_height);
-                let text = match edge {
-                    Some((thing, top)) if top < 2.9 * unit => format!(
-                        "`{}` stops it, which goes up to {top:.2}{m} above its feet. It climbs a step of {step:.2}{m} at \
-                         most (`step_height`)",
-                        world.label(thing)
-                    ),
-                    Some((thing, _)) => format!("`{}` stops it like a wall", world.label(thing)),
-                    None => "a wall stops it".into(),
+                // What is before it, from its feet upwards.
+                let before: Vec<(f64, agentengine_physics::$hit)> = (1..=100)
+                    .map(|i| f64::from(i) * 0.03 * unit)
+                    .filter_map(|high| Some((high, physics.ray(feet + up * high, -wall, 1.2 * unit as f32, &filter())?)))
+                    .collect();
+                // What it can step onto does not stop it, if there is something else. The nearest does, not what is behind.
+                let stops = |from: f64| {
+                    let all = before.iter().filter(|(high, _)| *high > from && *high < 1.7 * unit);
+                    all.min_by(|a, b| a.1.distance.total_cmp(&b.1.distance)).map(|(_, hit)| hit.entity)
                 };
-                answer.line("stopped by", edge.map_or("a wall".into(), |(thing, _)| format!("`{}`", world.label(thing))));
+                let Some(thing) = stops(step).or_else(|| stops(0.)) else {
+                    return answer.because.insert(0, "a wall stops it".into());
+                };
+                let (name, owner) = (world.label(thing), whole(world, thing));
+                answer.line("stopped by", format!("`{name}`"));
+                let top = before.iter().filter(|(_, hit)| hit.entity == thing).map(|(high, _)| *high).fold(0., f64::max);
+                let text = if world.get::<$body>(owner).is_some_and(|body| body.kind == BodyKind::Dynamic) {
+                    let owner = world.label(owner);
+                    format!("it pushes `{name}`, with {:.0} at most (`push`): see `why {owner}`", character.push)
+                } else if top < 2.9 * unit {
+                    format!(
+                        "`{name}` stops it, which goes up to {top:.2}{m} above its feet. It climbs a step of {step:.2}{m} at \
+                         most (`step_height`)"
+                    )
+                } else {
+                    format!("`{name}` stops it like a wall")
+                };
                 answer.because.insert(0, text);
             }
         }
@@ -422,12 +543,30 @@ look!(
     Joint,
     Touch,
     Filter,
+    Hit,
+    Shape,
+    Shape::Ball { .. } | Shape::Capsule { .. } | Shape::Cylinder { .. } | Shape::Cone { .. },
     in_space,
     |own: &Character| own.steep.is_some(),
     ""
 );
 #[cfg(feature = "physics-flat")]
-look!(flat, Physics2, Body2, Collider2, Character2, Joint2, Touch2, Filter2, on_plane, |_: &Character2| false, "2");
+look!(
+    flat,
+    Physics2,
+    Body2,
+    Collider2,
+    Character2,
+    Joint2,
+    Touch2,
+    Filter2,
+    Hit2,
+    Shape2,
+    Shape2::Ball { .. } | Shape2::Capsule { .. },
+    on_plane,
+    |_: &Character2| false,
+    "2"
+);
 
 #[cfg(all(test, feature = "physics", feature = "physics-flat"))]
 mod tests {
@@ -515,7 +654,7 @@ mod tests {
             &[
                 "block stands still",
                 "60.0 kg",
-                "`floor`, where friction 0.60 x weight 589 N = 353 N hold it",
+                "stands on  `floor`. Weight 589 N, friction 0.60",
                 "`player` with 300 N at most",
                 "-> no character can push it: 300 N is less than the 353 N",
             ],
@@ -540,7 +679,7 @@ mod tests {
             yard.physics.push(sledge, Vec3::new(-150., 0., 0.));
             yard.steps(1);
         }
-        yard.says("sledge", &["`lip` at its side, 0.0", "`lip` is in its way", "A body climbs no edge"]);
+        yard.says("sledge", &["`lip` at its side", "`lip` is in its way with an edge of 0.04 m. A body climbs none"]);
 
         let mut yard = Yard::made();
         yard.block("kerb", Vec3::new(-3., 0.2, 0.), Vec3::new(2., 0.4, 4.), 0.);
@@ -591,8 +730,73 @@ mod tests {
         for name in ["hinge", "door/hinge", "world/door.hinge/transform", &index] {
             yard.says(name, &["part of    `lamp`", "-> it goes with `lamp`"]);
         }
+        // A part that there is not is no reason to speak of the whole.
+        assert!(why(&yard, "lamp/hinges").unwrap_err().to_string().contains("there is no entity `lamp.hinges`"));
+        assert!(why(&yard, "lamp/transform/position").is_ok());
         let fault = why(&yard, "lmap").unwrap_err().to_string();
         assert!(fault.contains("there is no entity `lmap`") && fault.contains("lamp"), "{fault}");
+    }
+
+    #[test]
+    fn a_body_tells_what_else_holds_it() {
+        let mut yard = Yard::made();
+        // What lies on it holds it too.
+        yard.block("crate", Vec3::new(0., 0.5, 0.), Vec3::ONE, 10.);
+        yard.block("load", Vec3::new(0., 1.5, 0.), Vec3::ONE, 100.);
+        let ball = yard.block("ball", Vec3::new(4., 0.5, 0.), Vec3::ONE, 60.);
+        yard.world.insert(ball, Collider::ball(0.5));
+        let locked = yard.block("locked", Vec3::new(8., 0.5, 0.), Vec3::ONE, 20.);
+        yard.world.get_mut::<Body>(locked).unwrap().lock = [Axis::MoveX, Axis::MoveZ].into();
+        // Its collider is that of a part.
+        let chest = yard.block("chest", Vec3::new(12., 0.5, 0.), Vec3::ONE, 20.);
+        yard.world.remove::<Collider>(chest);
+        let hull = yard.block("chest.hull", Vec3::ZERO, Vec3::ONE, 0.);
+        yard.world.attach(hull, Some(chest)).unwrap();
+        // Of two that are joined only one has the component.
+        yard.block("door", Vec3::new(-4., 0.5, 0.), Vec3::ONE, 20.);
+        let post = yard.block("post", Vec3::new(-6., 0.5, 0.), Vec3::ONE, 0.);
+        yard.world.insert(post, Joint { to: yard.world.find("door"), ..Joint::default() });
+        yard.world.insert(post, Body::fixed());
+        let ramp = yard.block("ramp", Vec3::new(0., 0., 12.), Vec3::new(8., 1., 4.), 0.);
+        let turn = agentengine_core::Quat::from_axis_angle(Vec3::new(0., 0., 1.), 0.35);
+        yard.world.get_mut::<Transform>(ramp).unwrap().rotation = turn;
+        let slab = yard.block("slab", Vec3::new(0., 1.15, 12.), Vec3::ONE, 60.);
+        yard.world.get_mut::<Transform>(slab).unwrap().rotation = turn;
+        yard.steps(90);
+        yard.says(
+            "crate",
+            &["carries    `load`", "-> it carries `load`, which presses it onto `floor`: more than 59 N"],
+        );
+        yard.says("ball", &["-> it is round and rests on `floor`: a push rolls it"]);
+        yard.says("locked", &["-> its `body/lock` keeps it from moving along x and z"]);
+        yard.says("chest", &["stands on  `floor`", "-> it rests on `floor`: a push has to be more than 118 N"]);
+        yard.says("door", &["-> the joint of `post` ties it to `post`"]);
+        yard.says("slab", &["`ramp`, a slope", "a push uphill has to be more than 53"]);
+        yard.physics.gravity = Vec3::ZERO;
+        yard.says("crate", &["-> nothing pulls it down"]);
+    }
+
+    #[test]
+    fn who_pushes_hears_what_stands_before_it() {
+        let mut yard = Yard::made();
+        yard.block("plate", Vec3::new(-3., 0.05, 0.), Vec3::new(4., 0.1, 4.), 0.);
+        yard.block("glass", Vec3::new(-2.5, 1.1, 0.), Vec3::new(1., 2., 2.), 500.);
+        yard.block("wall", Vec3::new(3., 2., 0.), Vec3::new(1., 4., 9.), 0.);
+        let sledge = yard.block("sledge", Vec3::new(1.9, 0.5, 2.), Vec3::ONE, 20.);
+        yard.person(Vec3::new(-0.5, 0.9, 0.), Vec3::new(-3., 0., 0.));
+        for _ in 0..90 {
+            yard.physics.push(sledge, Vec3::new(150., 0., 0.));
+            yard.steps(1);
+        }
+        yard.says(
+            "player",
+            &["stopped by `glass`", "-> it pushes `glass`, with 300 at most (`push`): see `why glass`"],
+        );
+        // Somebody who pushes is no edge, and a wall is none either.
+        let text = why(&yard, "glass").unwrap();
+        assert!(text.contains("-> no character can push it") && !text.contains("in its way"), "{text}");
+        let text = why(&yard, "sledge").unwrap();
+        assert!(text.contains("`wall` is in its way") && !text.contains("edge"), "{text}");
     }
 
     #[test]
@@ -605,7 +809,7 @@ mod tests {
         let player = yard.world.spawn("player");
         yard.world.insert(player, Transform2::at(Vec2::new(2., 0.9)));
         yard.world.insert(player, Character2 { walk: Vec2::new(-3., 0.), ..Character2::default() });
-        yard.steps(120).says("block", &["`line`, where friction 0.60 x weight", "(`character2/push`)"]);
+        yard.steps(120).says("block", &["stands on  `line`. Weight", "(`character2/push`)"]);
         yard.says("player", &["(`character2/walk`), on `line`"]);
     }
 }
