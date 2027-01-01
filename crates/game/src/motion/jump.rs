@@ -135,7 +135,8 @@ fn own_key<'a>(jumps: &[Vec<(&'a str, u64)>], pressed: &[(String, u64)]) -> Opti
         let (count, all) = known.entry(input).or_default();
         (*count, *all) = (*count + 1, *all + ticks);
     }
-    let vain = |input: &str, count: usize| pressed.iter().filter(|(own, _)| own == input).count() - count;
+    // One press can come before two jumps, such as a jump and its rebound.
+    let vain = |input: &str, count: usize| pressed.iter().filter(|(own, _)| own == input).count().saturating_sub(count);
     let rank = |(input, (count, ticks)): &(&'a str, (usize, u64))| {
         let (count, ticks) = (*count, *ticks);
         let mean = ticks / count as u64;
@@ -285,4 +286,6 @@ fn the_key_for_jumping_is_not_the_one_before() {
     assert_eq!(key(&[("alt", 10)], &[90]), None);
     // `space` was pressed once in the air too.
     assert_eq!(key(&[("alt", 10), ("space", 35), ("space", 50)], &[37]).unwrap(), "space");
+    // One press before two jumps: the second one is a rebound, or a throw by a drum.
+    assert_eq!(key(&[("space", 35)], &[36, 50]).unwrap(), "space");
 }
