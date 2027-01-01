@@ -36,6 +36,7 @@ pub const NAMES: &[&str] = &[
     "bot",
     "motion",
     "trace",
+    "why",
     "press",
     "hold",
     "release",
@@ -566,6 +567,14 @@ pub fn action(name: &str, words: Vec<Word>, line: usize) -> Result<Action> {
             plain("act", json!({"path": path, "act": act, "value": value}))
         }
         "ui" => plain(name, args.maybe()?.map_or(Value::Null, |word| json!({"path": word.text}))),
+        "why" => {
+            let name = args.need("the name of an entity")?;
+            if name.text.starts_with('{') || name.text.contains([' ', ';']) {
+                let fix = format!("`trace {}` tells what comes of an input", name.text);
+                return Err(args.wrong("`why` tells of one entity, such as `why crate-1`".into()).fix(fix));
+            }
+            plain("why", json!({"name": name.text}))
+        }
         "inspect" => {
             let at = args.text("--at")?.map(|text| side(&text)).transpose()?;
             plain(name, json!({"view": view(args)?, "at": at}))
@@ -1133,6 +1142,9 @@ mod tests {
         assert!(fix("trace --ticks 3..9 --last 5s").contains("do not go together"));
         assert!(fix("trace { repeat 2 { trace { step } } }").contains("in another one"));
         assert!(one("trace { film { press jump; step 9 } }").is_ok());
+        let Action::Call { verb, args } = one("why crate-1").unwrap() else { panic!("no call") };
+        assert_eq!((verb.as_str(), args), ("why", json!({"name": "crate-1"})));
+        assert!(fix("why { press jump }").contains("trace"));
     }
 
     #[test]

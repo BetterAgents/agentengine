@@ -128,6 +128,8 @@ mod versions;
 mod view;
 mod walking;
 mod water;
+#[cfg(not(feature = "packaged"))]
+mod why;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 mod work;
 
