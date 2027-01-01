@@ -65,7 +65,7 @@ impl Soft {
         let Some(own) = function else { return render::Material::new(self) };
         let Self { unshaded, normal_scale, alone, tint, surface, albedo_texture, normal_texture, metal_texture } = self;
         let numbers = own.numbers();
-        render::Material::with_function(
+        let mut material = render::Material::with_function(
             &own.name,
             Drawn {
                 unshaded,
@@ -78,7 +78,9 @@ impl Soft {
                 normal_texture,
                 metal_texture,
             },
-        )
+        );
+        material.reach = own.reach().unwrap_or_default();
+        material
     }
 }
 
@@ -177,6 +179,10 @@ impl Skin {
         }
     }
 
+    /// The function of the game moves its points.
+    fn moves(&self) -> bool {
+        self.function.as_ref().is_some_and(|function| function.reach().is_some())
+    }
     /// The function of the game leaves holes in it.
     fn has_holes(&self) -> bool {
         self.function.as_ref().is_some_and(|function| function.cuts)
@@ -408,6 +414,8 @@ pub struct Stage {
     cell: Option<render::DrawCell>,
     pub items: Vec<Item>,
     meshes: HashMap<Form, render::Mesh>,
+    /// The same with more points, for a surface function that moves them.
+    finer: HashMap<Form, render::Mesh>,
     weather: crate::materials::Weather,
     /// A mesh that a component describes has been drawn. Few games have one.
     is_described: bool,
@@ -483,6 +491,7 @@ impl Default for Stage {
             cell: None,
             items: Vec::new(),
             meshes: HashMap::new(),
+            finer: HashMap::new(),
             weather: crate::materials::Weather::default(),
             is_described: false,
             skins: HashMap::new(),
@@ -1915,6 +1924,7 @@ impl Stage {
                     && let Some(before) = group.material.get::<Drawn>()
                 {
                     let _ = group.material.set(Drawn { numbers: own.numbers(), ..before });
+                    group.material.reach = own.reach().unwrap_or_default();
                 }
                 let old = std::mem::replace(&mut group.key, key.clone());
                 self.keys.remove(&old);
@@ -1928,6 +1938,16 @@ impl Stage {
                 self.faults.push(fault);
                 mesh
             })
+        } else if key.skin.moves() && matches!(key.form, Form::Unit(..) | Form::Exact(..)) {
+            // A box has points only in its corners, and nothing between them could bend.
+            let finer = |form: &Form| shapes::finer(&mesh).map(|mesh| (form.clone(), mesh));
+            if !self.finer.contains_key(&key.form) {
+                match finer(&key.form) {
+                    Ok((form, mesh)) => drop(self.finer.insert(form, mesh)),
+                    Err(fault) => self.faults.push(fault),
+                }
+            }
+            self.finer.get(&key.form).cloned().unwrap_or(mesh)
         } else {
             mesh
         };
@@ -2134,6 +2154,10 @@ impl Group {
         };
         let bias = if self.levels && !single { copies.iter().map(largest).fold(0., f32::max).into() } else { 1. };
         if let Some(node) = self.node {
+            let worn = |scene: &Scene| scene[node].material_override.as_ref().map(|own| own.reach);
+            if worn(scene).is_some_and(|reach| reach != self.material.reach) {
+                scene[node].material_override = Some(self.material.clone());
+            }
             let old = &scene[node];
             if old.transform == place
                 && old.lod_bias == bias
@@ -2342,6 +2366,11 @@ fn lit(part: &Part, mix: Mix, flash: [f32; 4]) -> (Color, [f32; 4]) {
 
 /// A material of a figure in a flash, as a new one or written into one that it had before.
 fn shining(base: &render::Material, known: Option<&render::Material>, flash: [f32; 4]) -> Option<render::Material> {
+    let mut shining = flashed(base, known, flash)?;
+    shining.reach = base.reach;
+    Some(shining)
+}
+fn flashed(base: &render::Material, known: Option<&render::Material>, flash: [f32; 4]) -> Option<render::Material> {
     fn put<P: render::Params>(params: P, known: Option<&render::Material>) -> render::Material {
         match known {
             Some(known) if known.set(params.clone()).is_ok() => known.clone(),

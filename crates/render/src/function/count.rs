@@ -399,7 +399,9 @@ pub(super) fn limits(read: &Read) -> Result<()> {
     let most = read.role.operations();
     if read.operations > most {
         let many = if read.operations == u32::MAX { "far too many".into() } else { read.operations.to_string() };
-        let cause = format!("{many} operations with all calls counted, {} has at most {most}", read.role);
+        let thrice = read.module.functions[read.entry].name.as_deref() != Some(read.role.entry());
+        let thrice = if thrice { " and those of `fn vertex` three times" } else { "" };
+        let cause = format!("{many} operations with all calls counted{thrice}, {} has at most {most}", read.role);
         let there = |span: &Span| read.text.get(span.to_range()?)?.lines().next();
         return Err(match dearest(read).filter(|(cost, _)| *cost > 1) {
             Some((cost, span)) => {

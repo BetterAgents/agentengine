@@ -481,3 +481,47 @@ fn only_a_function_that_sets_the_cut_of_its_look_makes_holes() -> Result<()> {
     refused(&body("look.cut = at.colour.x;"), 4, "colour", "did you mean `color`?");
     Ok(())
 }
+
+#[test]
+fn a_function_that_moves_points_says_how_far() -> Result<()> {
+    const FIX: &str = "`fn vertex(at: Vertex) -> vec3f`";
+    let wave = "fn vertex(at: Vertex) -> vec3f { return vec3f(0.0, sin(at.place.x + at.time) * at.my.reach, 0.0); }";
+    let alone = read(&format!("//! numbers size=1 reach=0.2\n{wave}"))?;
+    assert_eq!((alone.reach(), alone.cuts()), (Some(1), false));
+    let both = read(&format!("//! numbers reach=0.2\n{wave}\n{}", body("look.cut = at.uv.x;")))?;
+    assert_eq!((both.reach(), both.cuts()), (Some(0), true));
+    // For a pixel it counts three times.
+    let plain = read(PLAIN)?.operations();
+    let with = |calls: &str| {
+        read(&format!("//! numbers reach=1\nfn vertex(at: Vertex) -> vec3f {{ return vec3f({calls}, 0.0, 0.0); }}"))
+    };
+    let (one, two) = (with("sin(at.time)")?.operations(), with("sin(at.time) + cos(at.time)")?.operations());
+    assert!(one > plain + 24 && two > one + 24 && two < one + 40, "{plain} {one} {two}");
+    refused(&wave.replace("at.my.reach", "0.1"), 1, "no `reach` says how far", "`reach=0.3`");
+    refused(&format!("//! numbers size=1\n{wave}"), 1, "no `reach`", "`//! numbers ..`");
+    refused("fn vertex(at: Point) -> vec3f { return at.normal; }", 1, "nobody calls", FIX);
+    refused(
+        &format!("{PLAIN}\nfn vertex(at: Vertex) -> vec4f {{ return vec4f(1.0); }}").replacen(
+            "fn",
+            "//! numbers reach=1\nfn",
+            1,
+        ),
+        3,
+        "cannot call",
+        FIX,
+    );
+    refused("//! numbers reach=1\nfn vertex(at: Vertex) -> vec3f { return at.color; }", 2, "color", "Vertex has place");
+    refused(
+        "//! numbers reach=1\nfn vertex(at: Vertex) -> vec3f { return at.plase; }",
+        2,
+        "plase",
+        "did you mean `place`",
+    );
+    let dear = "//! numbers reach=1\nfn vertex(at: Vertex) -> vec3f { return vec3f(hills3(at.place, 64)); }";
+    refused(dear, 2, "`fn vertex` three times", "hills3");
+    // A helper with this name stays one.
+    let own = "struct Vertex { a: f32 }\nfn vertex(at: Vertex) -> vec3f { return vec3f(at.a); }";
+    let helper = body("look.color = vertex(Vertex(0.5));").replace("const HALF = 0.5;", own);
+    assert_eq!(read(&helper)?.reach(), None);
+    Ok(())
+}

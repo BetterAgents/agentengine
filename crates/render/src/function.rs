@@ -31,6 +31,17 @@ const LOOK: &str = "cut";
 const NOISE: &str = "include/noise.wgsl";
 /// No such folder: from there comes the text of the engine alone. The renderer has that of the project.
 const NOWHERE: &str = "/agentengine";
+/// The number of a function that moves the surface, in metres.
+const REACH: &str = "reach";
+const VERTEX: &str =
+    "write `fn vertex(at: Vertex) -> vec3f`, which gives back how many metres a point of the mesh moves";
+/// For a file that has only a `fn vertex`.
+const SURFACE: &str = "fn surface(at: Point) -> Look { return plain(at); }\n";
+/// What a pixel of a surface that moves takes.
+const COUNTED: &str = "fn ae_counted(at: Point, by: Vertex) -> Look {
+    let moved = vertex(by) + vertex(by) + vertex(by);
+    return surface(at);
+}\n";
 /// In place of the one that reads the picture, which needs what only the card has.
 const NEAR: &str = "fn near(at: Pixel, by: vec2f) -> Pixel { var it = at; it.spot += by; return it; }\n";
 
@@ -49,11 +60,7 @@ impl Role {
             return Ok(if find("screen").is_some() { Self::Screen } else { Self::Surface });
         };
         // One of them can be a helper: `screen` is also a way to mix two colors.
-        let takes = |own: &Word, ty: &str| {
-            let after = words.iter().skip_while(|word| *word != own);
-            after.take_while(|word| word.text != "{").any(|word| word.text == ty)
-        };
-        match (takes(surface, Self::Surface.types()[0]), takes(screen, Self::Screen.types()[0])) {
+        match (takes(words, surface, Self::Surface.types()[0]), takes(words, screen, Self::Screen.types()[0])) {
             (true, true) => Err(Fault::new("a `surface` and a `screen` in one file")
                 .at("", screen.line)
                 .fix("give each of them a file of its own")),
@@ -87,8 +94,12 @@ impl Role {
     }
     fn shell(self, folder: &Path, uses: Uses) -> PathBuf {
         folder.join(match self {
-            Self::Surface if uses.cut => "include/function_cut.wgsl",
-            Self::Surface => "include/function.wgsl",
+            Self::Surface => match (uses.moves, uses.cut) {
+                (false, false) => "include/function.wgsl",
+                (false, true) => "include/function_cut.wgsl",
+                (true, false) => "include/function_move.wgsl",
+                (true, true) => "include/function_move_cut.wgsl",
+            },
             Self::Screen => "include/screen.wgsl",
         })
     }
@@ -126,18 +137,31 @@ impl std::fmt::Display for Role {
 struct Uses {
     /// It sets `look.cut`.
     cut: bool,
+    /// It has a `fn vertex`.
+    moves: bool,
 }
 impl Uses {
-    const NONE: Self = Self { cut: false };
+    const NONE: Self = Self { cut: false, moves: false };
     /// What its words allow. A number or a field of its own can have the same name.
     fn hinted(words: &[Word], role: Role) -> Self {
         let named = |name: &str| words.windows(2).any(|pair| pair[0].text == "." && pair[1].text == name);
-        Self { cut: role == Role::Surface && named("cut") }
+        let is_surface = role == Role::Surface;
+        Self { cut: is_surface && named("cut"), moves: is_surface && moves(words) }
     }
     /// What it does with its `Look`.
     fn found(self, module: &naga::Module, info: &naga::valid::ModuleInfo) -> Self {
-        Self { cut: self.cut && touches(module, info, "cut") }
+        Self { cut: self.cut && touches(module, info, "cut"), ..self }
     }
+}
+/// Whether there is a `fn vertex` that takes the `Vertex` of the engine. Any other is a helper.
+fn moves(words: &[Word]) -> bool {
+    let all = declared(words);
+    let own_type = all.iter().any(|(kind, name)| *kind != "fn" && name.text == "Vertex");
+    !own_type && all.iter().any(|(kind, name)| *kind == "fn" && name.text == "vertex" && takes(words, name, "Vertex"))
+}
+/// Whether the head of this function names a type.
+fn takes(words: &[Word], function: &Word, ty: &str) -> bool {
+    words.iter().skip_while(|word| *word != function).take_while(|word| word.text != "{").any(|word| word.text == ty)
 }
 /// Whether a function of the author reaches for this field of a `Look`.
 fn touches(module: &naga::Module, info: &naga::valid::ModuleInfo, field: &str) -> bool {
@@ -181,7 +205,7 @@ pub struct Read<'a> {
     pub text: &'a str,
     pub module: &'a naga::Module,
     pub info: &'a naga::valid::ModuleInfo,
-    /// Its `surface` or `screen`.
+    /// Its `surface` or `screen`, or what calls all that a pixel takes.
     pub entry: Handle<naga::Function>,
     role: Role,
     /// With all calls counted. A step that is dear for the card counts more than once.
@@ -223,15 +247,24 @@ impl Function {
         // With a field that is not for everyone, if its name is there. The plain form comes second: what names something
         // else like it stays what it was.
         let hinted = Uses::hinted(&words, role);
+        idle(&words, hinted).map_err(here)?;
+        if hinted.moves && numbers.iter().all(|(name, _)| name != REACH) {
+            let cause = format!("`fn vertex` moves the surface, and no `{REACH}` says how far");
+            let fix = format!("add `{REACH}=0.3` to a first line `//! numbers ..`: the most metres that a point goes");
+            return Err(Fault::new(cause).at(file, 1).fix(fix));
+        }
         let checked = |uses| understood(file, text, &words, &numbers, role, uses);
         let (module, info, uses) = match checked(hinted) {
             Ok((module, info)) if hinted.found(&module, &info) == hinted => (module, info, hinted),
-            first => match checked(Uses::NONE) {
-                Ok((module, info)) => (module, info, Uses::NONE),
+            first => match checked(Uses { cut: false, ..hinted }) {
+                Ok((module, info)) => (module, info, Uses { cut: false, ..hinted }),
                 Err(_) => first.map(|(module, info)| (module, info, hinted))?,
             },
         };
         let entry = signature(&module, &words, role).map_err(here)?;
+        // One that moves is asked three more times in a pixel, for how that turns the surface.
+        let counted = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("ae_counted"));
+        let entry = counted.map_or(entry, |(counted, _)| counted);
         let each = count::operations(&module, &info, role, entry);
         let operations = each.get(entry.index()).copied().unwrap_or(u32::MAX);
         let read =
@@ -255,7 +288,11 @@ impl Function {
     /// The shader with this function in it, from the includes that this folder has.
     pub(crate) fn whole(&self, folder: &Path) -> Result<agentengine_gpu::Reflected> {
         let time = scan::words(&self.text)?.windows(2).any(|pair| pair[0].text == "." && pair[1].text == "time");
-        let more = if self.uses == Uses::NONE { String::new() } else { look(self.uses) + asked_time(time) };
+        let surface = declared(&scan::words(&self.text)?).iter().any(|(_, name)| name.text == "surface");
+        let more = match self.uses {
+            Uses::NONE => String::new(),
+            uses => look(uses) + asked_time(time) + if surface { "" } else { SURFACE },
+        };
         let text = format!("{}\n{}{more}", self.text, made(&self.numbers, self.role));
         agentengine_gpu::reflect_with(self.role.shell(folder, self.uses), &self.file, &text)
     }
@@ -307,6 +344,11 @@ impl Function {
     pub fn cuts(&self) -> bool {
         self.uses.cut
     }
+    /// Whether it moves the points of a mesh, with `fn vertex`, and which of its numbers is the most metres that one goes.
+    /// Give that to [`Material::reach`](crate::Material::reach).
+    pub fn reach(&self) -> Option<usize> {
+        self.numbers.iter().position(|(name, _)| name == REACH).filter(|_| self.uses.moves)
+    }
     /// Whether a screen function asks how far away things are, where they are or how they are turned.
     pub fn reads_depth(&self) -> bool {
         self.reads_depth
@@ -334,13 +376,21 @@ fn understood(
     role: Role,
     uses: Uses,
 ) -> Result<(naga::Module, naga::valid::ModuleInfo)> {
-    let near = if role == Role::Screen { NEAR.into() } else { look(uses) };
+    let mut near = if role == Role::Screen { NEAR.into() } else { look(uses) };
+    if uses.moves {
+        near += engine("include/vertex.wgsl");
+        near += COUNTED;
+        if declared(words).iter().all(|(_, name)| name.text != "surface") {
+            near += SURFACE;
+        }
+    }
     let joined = format!("{text}\n;{}{}{near}{}", made(numbers, role), engine(role.include()), engine(NOISE));
     let module = naga::front::wgsl::parse_str(&joined).map_err(|e| {
         let at = e.labels().next().map_or(Span::UNDEFINED, |(span, _)| span);
         let cause = e.message().to_owned();
-        let fix = advice(&cause, words, numbers, role);
-        Fault::new(cause).at(file, line(text, at)).fix(fix)
+        let line = line(text, at);
+        let fix = advice(&cause, line, words, numbers, role);
+        Fault::new(cause).at(file, line).fix(fix)
     })?;
     // It may be no function for the engine at all, and that says more than what is wrong inside.
     signature(&module, words, role).map_err(|fault| {
@@ -448,8 +498,12 @@ fn engine(file: &str) -> &'static str {
 
 /// All names that the text around a function declares.
 fn around(role: Role, uses: Uses) -> &'static BTreeSet<String> {
-    static AROUND: [OnceLock<BTreeSet<String>>; 3] = [const { OnceLock::new() }; 3];
-    AROUND[if uses.cut { 2 } else { role as usize }].get_or_init(|| {
+    static AROUND: [OnceLock<BTreeSet<String>>; 5] = [const { OnceLock::new() }; 5];
+    let place = match role {
+        Role::Screen => 4,
+        Role::Surface => usize::from(uses.cut) + 2 * usize::from(uses.moves),
+    };
+    AROUND[place].get_or_init(|| {
         let mut text = agentengine_gpu::unchecked(role.shell(Path::new(NOWHERE), uses)).unwrap_or_default();
         if uses != Uses::NONE {
             text += &look(uses);
@@ -503,14 +557,27 @@ fn is_short(name: &str) -> bool {
 }
 
 fn signature(module: &naga::Module, words: &[Word], role: Role) -> Result<Handle<naga::Function>> {
-    let found = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(role.entry()));
-    let Some((handle, function)) = found else {
-        let (surface, screen) = (Role::Surface.signature(), Role::Screen.signature());
-        return Err(Fault::new("there is no function `surface` and no `screen`")
+    let (surface, screen) = (Role::Surface.signature(), Role::Screen.signature());
+    let entry = called(module, words, role.entry(), role.types(), &role.signature())?.ok_or_else(|| {
+        Fault::new("there is no function `surface` and no `screen`")
             .at("", 1)
-            .fix(format!("{surface} for a material, or {screen} for the whole picture")));
-    };
-    let [point, look] = role.types();
+            .fix(format!("{surface} for a material, or {screen} for the whole picture"))
+    })?;
+    if moves(words) {
+        called(module, words, "vertex", ["Vertex", "vec3f"], VERTEX)?;
+    }
+    Ok(entry)
+}
+/// The function of this name, if the engine can call it.
+fn called(
+    module: &naga::Module,
+    words: &[Word],
+    name: &str,
+    [point, look]: [&str; 2],
+    fix: &str,
+) -> Result<Option<Handle<naga::Function>>> {
+    let found = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(name));
+    let Some((handle, function)) = found else { return Ok(None) };
     let is = |ty: Handle<naga::Type>, name: &str| {
         let ty = &module.types[ty];
         ty.name.as_deref() == Some(name) || name == "vec3f" && is_color(&ty.inner)
@@ -518,21 +585,36 @@ fn signature(module: &naga::Module, words: &[Word], role: Role) -> Result<Handle
     let takes = matches!(function.arguments.as_slice(), [at] if is(at.ty, point) && at.binding.is_none());
     let gives = function.result.as_ref().is_some_and(|out| is(out.ty, look) && out.binding.is_none());
     if takes && gives {
-        return Ok(handle);
+        return Ok(Some(handle));
     }
-    let from = declared(words).iter().find(|(kind, w)| *kind == "fn" && w.text == role.entry()).map(|(_, w)| *w);
+    let from = declared(words).iter().find(|(kind, w)| *kind == "fn" && w.text == name).map(|(_, w)| *w);
     let after = words.iter().skip_while(|w| Some(**w) != from).take_while(|w| w.text != "{");
     let written: Vec<_> = after.map(|w| w.text).collect();
     let cause = format!("the engine cannot call `fn {}`", written.join(" "));
-    Err(Fault::new(cause).at("", from.map_or(1, |w| w.line)).fix(role.signature()))
+    Err(Fault::new(cause).at("", from.map_or(1, |w| w.line)).fix(fix))
+}
+/// A `fn vertex` that nobody calls, not even the engine, was meant for it.
+fn idle(words: &[Word], uses: Uses) -> Result<()> {
+    let all = declared(words);
+    let Some((_, own)) = all.iter().find(|(kind, name)| *kind == "fn" && name.text == "vertex") else { return Ok(()) };
+    let calls = words.windows(2).any(|pair| pair[0].text == "vertex" && pair[0] != *own && pair[1].text == "(");
+    if uses.moves || calls || Role::of(words)? == Role::Screen {
+        return Ok(());
+    }
+    Err(Fault::new("nobody calls this `fn vertex`").at("", own.line).fix(VERTEX))
 }
 fn is_color(ty: &naga::TypeInner) -> bool {
     matches!(ty, naga::TypeInner::Vector { size: naga::VectorSize::Tri, scalar: naga::Scalar::F32 })
 }
 
 /// The name that was probably meant, if the compiler does not know one.
-fn advice(cause: &str, words: &[Word], numbers: &[(String, f32)], role: Role) -> String {
-    let (fields, point) = (role.fields(), role.types()[0]);
+fn advice(cause: &str, line: u32, words: &[Word], numbers: &[(String, f32)], role: Role) -> String {
+    let inside = declared(words).into_iter().rfind(|(kind, name)| *kind == "fn" && name.line <= line);
+    let in_vertex = moves(words) && inside.is_some_and(|(_, name)| name.text == "vertex");
+    let (fields, point) = match in_vertex {
+        true => ("place, own, uv, normal, my, time", "Vertex"),
+        false => (role.fields(), role.types()[0]),
+    };
     let mut parts = cause.split('`');
     let (before, name) = (parts.next().unwrap_or_default(), parts.next());
     let Some(name) = name.filter(|name| !name.is_empty()) else { return "correct the WGSL there".into() };
@@ -540,15 +622,18 @@ fn advice(cause: &str, words: &[Word], numbers: &[(String, f32)], role: Role) ->
         Some(closest(name, known)).filter(|advice| advice.starts_with("did you mean"))
     };
     if before.contains("field accessor") {
-        if role == Role::Surface && LOOK.split(", ").any(|field| field == name) {
+        if role == Role::Surface && !in_vertex && LOOK.split(", ").any(|field| field == name) {
             return format!("`{name}` is a field of `Look`, such as `look.{name}`");
         }
-        let of_look = if role == Role::Surface { LOOK } else { "" };
+        let of_look = if role == Role::Surface && !in_vertex { LOOK } else { "" };
         let all = fields.split(", ").chain(of_look.split(", ")).chain(numbers.iter().map(|(name, _)| name.as_str()));
         return near(&mut all.into_iter()).unwrap_or_else(|| format!("{point} has {fields}"));
     }
     if !before.contains("identifier") {
         return "correct the WGSL there".into();
+    }
+    if name == "Vertex" {
+        return VERTEX.into();
     }
     if ["Point", "Look", "Pixel"].contains(&name) {
         return role.signature();

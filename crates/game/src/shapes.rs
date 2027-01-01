@@ -156,6 +156,48 @@ impl Builder {
     }
 }
 
+/// The same shape with more points, so that it can bend: each triangle becomes four, until no edge is longer than a 64th
+/// of the whole or there are enough of them.
+pub fn finer(mesh: &Mesh) -> Result<Mesh> {
+    const MOST: usize = 16 << 10;
+    let size = mesh.bounds().size;
+    let most = f64::from(size.x.max(size.y).max(size.z)) / 64. * 1.01;
+    let surfaces = mesh.surfaces().iter().map(|from| {
+        let mut to = Surface { lods: Vec::new(), ..from.clone() };
+        loop {
+            let length =
+                |a: u32, b: u32| f64::from((to.positions[a as usize] - to.positions[b as usize]).length() as f32);
+            let is_long =
+                |t: &[u32; 3]| [(0, 1), (1, 2), (2, 0)].iter().any(|(a, b)| length(t[*a], t[*b]) > most * 1.5);
+            let triangles = to.indices.as_chunks::<3>().0.to_vec();
+            if triangles.len() * 4 > MOST || !triangles.iter().any(is_long) {
+                return to;
+            }
+            let mut known = std::collections::HashMap::new();
+            let mut indices = Vec::with_capacity(triangles.len() * 12);
+            for [a, b, c] in triangles {
+                let mut half = |a: u32, b: u32| {
+                    *known.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                        let (i, j) = (a as usize, b as usize);
+                        let normal = (to.normals[i] + to.normals[j]).normalized();
+                        let (one, two) = (to.tangents[i], to.tangents[j]);
+                        let along = Vec3::new(one.x + two.x, one.y + two.y, one.z + two.z).normalized();
+                        to.positions.push((to.positions[i] + to.positions[j]) * 0.5);
+                        to.normals.push(normal);
+                        to.tangents.push(Vec4::new(along.x, along.y, along.z, one.w));
+                        to.uv.push((to.uv[i] + to.uv[j]) * 0.5);
+                        to.positions.len() as u32 - 1
+                    })
+                };
+                let (ab, bc, ca) = (half(a, b), half(b, c), half(c, a));
+                indices.extend([a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]);
+            }
+            to.indices = indices;
+        }
+    });
+    Mesh::new(surfaces.collect())
+}
+
 /// `repeat` is how often a texture repeats on a metre.
 pub fn cuboid(size: Vec3, repeat: f64) -> Result<Mesh> {
     let mut b = Builder::new(repeat);
@@ -311,6 +353,23 @@ pub fn wedge(size: Vec3, repeat: f64) -> Result<Mesh> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finer_shape_has_the_same_faces_and_points_between_the_corners() {
+        let flat = finer(&plane(Vec2::new(2., 2.), 1.).unwrap()).unwrap();
+        assert_eq!(flat.surfaces()[0].indices.len() / 3, 8192);
+        // Each point of a side is there once.
+        assert_eq!(flat.surfaces()[0].positions.len(), 65 * 65);
+        for shape in [cuboid(Vec3::new(1., 2., 3.), 1.), ball(0.5, 1.), wedge(Vec3::ONE, 1.)] {
+            let shape = shape.unwrap();
+            let more = finer(&shape).unwrap();
+            let (from, to) = (&shape.surfaces()[0], &more.surfaces()[0]);
+            assert!(to.indices.len() > from.indices.len() && to.indices.len() / 3 <= 16384);
+            assert_eq!(shape.bounds(), more.bounds());
+            assert!(to.normals.iter().all(|normal| (normal.length() - 1.).abs() < 1e-3));
+            assert!([to.normals.len(), to.tangents.len(), to.uv.len()].iter().all(|n| *n == to.positions.len()));
+        }
+    }
 
     /// Every shape is closed, faces outwards on every level, and has the size that it was asked for.
     #[test]

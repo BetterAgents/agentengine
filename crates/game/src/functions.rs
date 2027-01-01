@@ -39,6 +39,8 @@ pub(crate) struct Called {
     numbers: [u32; render::NUMBERS],
     /// It makes holes, and what lies behind it can be seen.
     pub cuts: bool,
+    /// It moves the points of the mesh by so many metres at most, as bits.
+    reach: Option<u32>,
 }
 impl Called {
     /// Nothing if the plain color has to do, because there is no such function or it cannot go together with the rest.
@@ -51,11 +53,16 @@ impl Called {
         for (number, (name, usual)) in numbers.iter_mut().zip(function.numbers()) {
             *number = look.numbers.get(name).unwrap_or(usual).to_bits();
         }
-        Some(Self { name: name.clone(), numbers, cuts: function.cuts() })
+        let reach = function.reach().map(|i| f32::from_bits(numbers[i]).max(0.).to_bits());
+        Some(Self { name: name.clone(), numbers, cuts: function.cuts(), reach })
     }
     #[cfg(test)]
     pub fn named(name: &str) -> Self {
-        Self { name: name.into(), numbers: [0; render::NUMBERS], cuts: false }
+        Self { name: name.into(), numbers: [0; render::NUMBERS], cuts: false, reach: None }
+    }
+    /// Nothing for a function without a `fn vertex`.
+    pub fn reach(&self) -> Option<f32> {
+        self.reach.map(f32::from_bits)
     }
     pub fn numbers(&self) -> Vec4 {
         let [x, y, z, w] = self.numbers.map(f32::from_bits);
@@ -67,7 +74,10 @@ impl Called {
 fn looks_like_one(text: &str) -> bool {
     let is_whole = text.lines().any(|line| line.trim_start().starts_with("//! pass="));
     let longer = |rest: &str| rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
-    !is_whole && ["fn surface", "fn screen"].iter().any(|entry| text.split(entry).skip(1).any(|rest| !longer(rest)))
+    let has = |entry: &str| text.split(entry).skip(1).any(|rest| !longer(rest));
+    // A file that is only included can have a `fn vertex` of its own kind.
+    let moves = || text.split("fn vertex").skip(1).any(|rest| rest.split('{').next().unwrap().contains("Vertex"));
+    !is_whole && (has("fn surface") || has("fn screen") || moves())
 }
 
 /// All that are in the folder, and those of the mods.
@@ -298,7 +308,7 @@ pub(crate) fn fault(look: &Material, sways: bool, library: &Library) -> Option<F
                     .into()
             }
             _ => format!(
-                "leave out one of them. A surface function can only change the color, metal, light, normal and holes of a solid surface. To undo a `{field}` of `like` use `reset`"
+                "leave out one of them. A surface function can only change the color, metal, light, normal, holes and points of a solid surface. To undo a `{field}` of `like` use `reset`"
             ),
         };
         return Some(Fault::new(format!("`{field}` cannot go together with `shader`")).fix(fix));

@@ -1,5 +1,5 @@
 //! Project the earlier and current positions independently, in picture pixels.
-use agentengine_core::{Color, Result, Vec3};
+use agentengine_core::{Color, Result, Vec3, Vec4};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{
     library::{Glass, Unshaded, cuboid},
@@ -570,6 +570,37 @@ fn displacement() -> f32 {
     s.scene[id].transform.origin.x = 0.25;
     s.present()?;
     check(s.pixel(CENTER)?, [5., -2.5], 0.);
+    Ok(())
+}
+
+#[test]
+fn a_surface_function_that_moves_points_moves_their_pixels() -> Result<()> {
+    params! {
+        struct Own("function") {
+            unshaded: bool = true, normal_scale: f32 = 0., alone: bool = true, tint: Color = Color::WHITE,
+            surface: Vec4 = Vec4::ZERO, numbers: Vec4 = Vec4::new(1., 0., 0., 0.), albedo_texture: Texture = white,
+            normal_texture: Texture = white, metal_texture: Texture = white,
+        }
+    }
+    let text = "//! numbers reach=1
+        fn vertex(at: Vertex) -> vec3f { return vec3f(at.time * 0.5, 0.0, 0.0); }
+        fn surface(at: Point) -> Look { var look = plain(at); look.cut = at.own.y - 0.8; return look; }";
+    for cuts in [false, true] {
+        let text = if cuts { text.into() } else { text.replace("look.cut = at.own.y - 0.8;", "") };
+        let mut stage = Stage::new(4)?;
+        stage.renderer.set_functions(vec![Function::read("slide", "slide.wgsl", &text, &|_| Ok(()))?])?;
+        stage.slab(0., -8., 7.)?;
+        let id = stage.slab(-0.5, -3., 1.5)?;
+        let mut own = Material::with_function("slide", Own::default());
+        own.reach = 1.;
+        stage.scene[id].material_override = Some(own);
+        stage.present()?;
+        check(stage.pixel(CENTER)?, [0.; 2], 1.);
+        stage.view.time = 1.;
+        stage.present()?;
+        check(stage.pixel(CENTER)?, [10., 0.], 0.);
+        check(stage.pixel([120, 50])?, [0.; 2], 0.);
+    }
     Ok(())
 }
 

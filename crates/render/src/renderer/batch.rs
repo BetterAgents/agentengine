@@ -40,6 +40,11 @@ fn range(node: &crate::Node) -> ([f64; 2], [f64; 2]) {
     let r = node.range.unwrap_or_default();
     ([r.begin, if r.end > 0. { r.end } else { f64::INFINITY }], [r.begin_margin, r.end_margin])
 }
+/// How far its materials move a point of the mesh.
+fn reach(node: &crate::Node, mesh: &Mesh) -> f64 {
+    let all = (0..mesh.surfaces().len()).filter_map(|i| node.surface_material(mesh, i));
+    all.fold(0., |most, material| material.reach.max(most)).into()
+}
 /// Whether a node only waits to be shown. Its mesh is made ready, but no list needs it.
 pub fn asleep(node: &crate::Node) -> bool {
     node.range.is_some_and(|r| r.begin >= crate::Visibility::NEVER.begin)
@@ -304,7 +309,7 @@ impl Batch {
                         cast_shadow: node.shadow,
                         plain_normals: node.plain_normals(),
                         sorting_offset: node.sorting_offset,
-                        extra_cull_margin: node.extra_cull_margin,
+                        extra_cull_margin: node.extra_cull_margin + reach(node, mesh),
                         lod_bias: node.lod_bias,
                         priority: node.priority,
                         margins,
@@ -530,7 +535,7 @@ impl Batch {
                     || src.plain_normals != node.plain_normals()
                     || src.lod_bias != node.lod_bias
                     || src.sorting_offset != node.sorting_offset
-                    || src.extra_cull_margin != node.extra_cull_margin
+                    || src.extra_cull_margin != node.extra_cull_margin + reach(node, mesh)
                 {
                     valid = false;
                     return;

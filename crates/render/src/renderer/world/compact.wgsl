@@ -77,7 +77,8 @@ fn classify(@builtin(workgroup_id) group:vec3u, @builtin(num_workgroups) grid:ve
         let center=vec3f(dot(r[0],pos),dot(r[1],pos),dot(r[2],pos));
         let m=transpose(mat3x3f(r[0].xyz,r[1].xyz,r[2].xyz));
         let scale=max(length(m[0]),max(length(m[1]),length(m[2])));
-        let radius=(b.radius+mesh.margin)*b.scale;
+        // The margin is in metres of the world, however small the copy is.
+        let radius=b.radius*b.scale+mesh.margin*max(b.scale,1./max(scale,1e-9));
         var inside=true;
         var near=1e9;
         if views[group.y].parallel==2u {

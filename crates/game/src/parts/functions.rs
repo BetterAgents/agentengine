@@ -332,6 +332,61 @@ fn a_function_that_cuts_shows_what_is_behind_a_thing_and_a_figure() {
 }
 
 #[test]
+fn what_a_function_moves_into_the_picture_is_seen_there() {
+    let slide = "//! numbers reach=0
+fn vertex(at: Vertex) -> vec3f { return vec3f(at.my.reach, 0.0, 0.0); }
+fn surface(at: Point) -> Look { var look = plain(at); look.color = vec3f(0.0, 0.9, 0.0); return look; }";
+    let (folder, mut host) = boxed(&[("slide", slide)], "{ color = '#c02020', shader = 'slide' }");
+    assert_eq!(told(&mut host), []);
+    let green = |host: &mut Host<Parts>| {
+        view(host).rgba.as_chunks().0.iter().filter(|[r, g, _, _]| g.saturating_sub(*r) > 60).count()
+    };
+    for is_figure in [false, true] {
+        if is_figure {
+            to_figure(&mut host);
+        }
+        let mut go = |x: f32, reach: f32| {
+            let world = &mut host.session.state.game.world;
+            let one = world.find("box").unwrap();
+            world.get_mut::<Transform>(one).unwrap().position.x = x;
+            set(&mut host, |own| _ = own.numbers.insert("reach".into(), reach));
+            green(&mut host)
+        };
+        let there = go(0., 0.);
+        assert!(there > 100);
+        // Alone its mesh is far outside of the picture.
+        assert_eq!(go(-9., 0.), 0, "{is_figure}");
+        assert!(go(-9., 9.).abs_diff(there) < there / 20, "{is_figure}");
+        assert_eq!(go(-9., 0.), 0, "{is_figure}");
+        if is_figure {
+            go(-9., 9.);
+            let world = &mut host.session.state.game.world;
+            let one = world.find("box").unwrap();
+            world.insert(one, crate::Flash::new(Color::rgb(0., 1., 0.), 8));
+            assert!(green(&mut host).abs_diff(there) < there / 5, "also in a flash");
+            host.session.state.game.world.remove::<crate::Flash>(one);
+            set(&mut host, |own| _ = own.numbers.insert("reach".into(), 0.));
+        }
+    }
+    // Also in a file that no material names, and without a surface.
+    shader(folder.path(), "idle", "fn vertex(at: Vertex) -> vec3f { return at.normal; }");
+    let faults = told(&mut host);
+    assert!(faults.iter().any(|f| f.file == "shaders/idle.wgsl" && f.fix.contains("reach")), "{faults:?}");
+    std::fs::remove_file(folder.path().join("shaders/idle.wgsl")).unwrap();
+    shader(
+        folder.path(),
+        "slide",
+        &slide.replace("//! numbers reach=0", "//! numbers far=0").replace("my.reach", "my.far"),
+    );
+    let faults = told(&mut host);
+    assert!(
+        faults.iter().any(|f| f.file == "shaders/slide.wgsl" && f.line == 1 && f.fix.contains("reach")),
+        "{faults:?}"
+    );
+    assert!(green(&mut host) == 0 && shaders(&host) == ["surface/slide"], "the last good one stays");
+}
+
+#[test]
 fn a_figure_and_a_flash_go_through_the_function_and_a_fading_thing_is_plain() {
     let shiny = "fn surface(at: Point) -> Look {
         var look = plain(at);

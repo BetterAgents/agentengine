@@ -388,7 +388,7 @@ pub struct Material {
     #[reflect(added)]
     pub polish: bool,
     /// A surface function of the game: `lava` is `fn surface(at: Point) -> Look` in `shaders/lava.wgsl`. It changes the
-    /// color, metal, light and normal of a solid surface, and can cut holes in it. See `recipes own-surface`.
+    /// color, metal, light and normal of a solid surface, cuts holes in it or moves the points of the mesh. See `recipes own-surface`.
     #[reflect(added)]
     pub shader: Option<String>,
     /// Its numbers by name, for example `{ heat = 2 }`. The others are as in the first line of the file.

@@ -1,7 +1,9 @@
 //! pass=opaque blend=none cull=back depth=write shadow=shared
 // What stands around the surface function of a game: `soft.wgsl` with one call in it. The render crate puts the text of
-// the game behind this one, and with it `Numbers` and `ae_numbers()`. One that cuts gets `function_cut.wgsl`.
+// the game behind this one, and with it `Numbers` and `ae_numbers()`. One that cuts or
+// moves gets `function_cut.wgsl`, `function_move.wgsl` or `function_move_cut.wgsl`.
 #include "function_frame.wgsl"
+#include "function_still.wgsl"
 #include "look.wgsl"
 
 @fragment
