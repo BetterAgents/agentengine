@@ -180,8 +180,9 @@ pub struct Player {
     pub thirst: u32,
     /// Ticks until the next burst.
     pub waits: u32,
-    /// So many ticks the camera still turns to where he looks.
+    /// So many ticks the camera still turns to where he looked when it began.
     pub turns: u32,
+    pub ahead: Vec3,
 }
 
 /// Everybody of a folder of files, in their order.
@@ -259,8 +260,15 @@ pub fn lock(world: &mut World, physics: &Physics, hero: Entity) {
     let Some(own) = world.get::<ThirdPerson>(hero) else { return };
     let is_free = own.foe.is_none();
     let foe = if is_free { nearest(world, physics, hero, RULES.lock, 60.) } else { None };
-    if let Some(own) = world.get_mut::<Player>(hero).filter(|_| is_free && foe.is_none()) {
-        own.turns = 24;
+    // He walks as the camera looks and would turn with it: to where he looks now, or both go around in circles.
+    let ahead = moves::figure(world, hero).map(|figure| world.global(figure).basis * Vec3::FORWARD);
+    if let Some((own, ahead)) = world.get_mut::<Player>(hero).zip(ahead).filter(|_| is_free && foe.is_none()) {
+        (own.turns, own.ahead) = (24, ahead);
+    }
+    if foe.is_some()
+        && let Some(own) = world.get_mut::<Player>(hero)
+    {
+        own.turns = 0;
     }
     if let Some(own) = world.get_mut::<ThirdPerson>(hero) {
         own.foe = foe;
@@ -298,10 +306,9 @@ pub fn is_up(world: &World, who: Entity) -> bool {
 /// `system/fight` tells the camera about him, and it turns by itself.
 pub fn follow<C>(world: &mut World, step: &Step<C>, physics: &Physics, hero: Entity) {
     let Some(foe) = world.get::<ThirdPerson>(hero).and_then(|own| own.foe) else {
-        let ahead = moves::figure(world, hero).map(|figure| world.global(figure).basis * Vec3::FORWARD);
-        let own = world.get_mut::<Player>(hero).filter(|own| own.turns > 0);
-        let ahead = ahead.filter(|_| own.map(|own| own.turns -= 1).is_some());
-        if let Some(ahead) = ahead {
+        if let Some(own) = world.get_mut::<Player>(hero).filter(|own| own.turns > 0) {
+            own.turns -= 1;
+            let ahead = own.ahead;
             world.each::<&mut Rig>(|_, rig| turn(rig, ahead));
         }
         return;

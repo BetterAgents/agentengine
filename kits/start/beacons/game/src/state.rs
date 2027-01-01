@@ -31,10 +31,13 @@ impl State {
     pub fn pilot(&self, peer: PeerId) -> Option<Entity> {
         self.world.all::<Owner>().find_map(|(e, owner)| (owner.0 == peer).then_some(e))
     }
-    fn light(&mut self) {
+    fn spot(&self) -> Vec3 {
         let at = self.target();
+        Vec3::new(at.x, 0., -at.y)
+    }
+    fn light(&mut self) {
         if let Some(e) = self.world.find("beacon") {
-            self.world.insert(e, Transform::at(Vec3::new(at.x, 0., -at.y)));
+            self.world.insert(e, Transform::at(self.spot()));
         }
     }
 }
@@ -105,6 +108,14 @@ impl Game for State {
             self.score = self.score.saturating_add(1);
             step.sound("coin", ());
             self.light();
+        }
+    }
+    fn playtest(&self, bot: &mut Bot) {
+        bot.won(self.score as usize >= LIGHTS.len());
+        bot.score(self.score);
+        if let Some(me) = self.pilot(HOST) {
+            bot.player(me, &self.world);
+            bot.go(self.spot());
         }
     }
     fn draw(&self, frame: &mut Frame) {

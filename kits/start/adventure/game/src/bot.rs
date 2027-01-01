@@ -159,6 +159,7 @@ pub fn plan(state: &State) -> Plan {
 fn shuts(state: &State) -> Option<Plan> {
     let bag = state.player().and_then(|who| state.world.get::<Bag>(who));
     let key = match state.menus.page {
+        Page::Game if state.dialogue.reads => "talk_history",
         Page::Game if state.quests.open => "journal",
         Page::Game if bag.is_some_and(|own| own.open != Open::Shut) => "bag",
         Page::Game | Page::Title | Page::End => return None,

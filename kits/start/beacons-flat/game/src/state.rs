@@ -46,7 +46,11 @@ impl Game for State {
         types.add::<Pilot>().add::<Owner>();
     }
     fn new(start: &mut Start) -> Result<Self> {
-        Ok(Self { world: start.world(), score: 0, local: HOST })
+        let mut world = start.world();
+        // In the world and not in `step`, which a guest does not take.
+        let music = world.spawn("music");
+        world.insert(music, Music { name: "race".into(), heat: 0.3, ..Music::default() });
+        Ok(Self { world, score: 0, local: HOST })
     }
     fn world(&self) -> Option<&World> {
         Some(&self.world)
@@ -96,6 +100,14 @@ impl Game for State {
         if self.world.all::<Glide>().any(|(_, motor)| (motor.at - target).length() <= 0.8) {
             self.score = self.score.saturating_add(1);
             step.sound("coin", ());
+        }
+    }
+    fn playtest(&self, bot: &mut Bot) {
+        bot.won(self.score as usize >= LIGHTS.len());
+        bot.score(self.score);
+        if let Some(me) = self.pilot(HOST) {
+            bot.player(me, &self.world);
+            bot.go(self.target());
         }
     }
     fn draw(&self, frame: &mut Frame) {

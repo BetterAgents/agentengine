@@ -1,0 +1,15 @@
+about = "Golden sparks that rise out of the ring to reach now."
+warm_up = 2
+
+[emitters.sparks]
+rate = 15
+shape = { disc = { radius = 0.72 } }
+direction = [0, 1, 0]
+spread = 9
+lifetime = [0.9, 1.8]
+speed = [0.7, 1.5]
+size = { value = [0.06, 0.13], over_life = [[0, 0.4], [0.3, 1], [1, 0]] }
+color = ["#ffd76a", "#fff2b8"]
+texture = "spark"
+blend = "add"
+brightness = 1.8

@@ -360,12 +360,12 @@ impl State {
                 _ => ground_words(spot.ground),
             };
             if !text.is_empty() {
-                ui.anchor(Anchor::TopRight).id("about").width(wide).padding_xy(16, 10).panel(|ui| ui.paragraph(text));
+                ui.anchor(Anchor::TopRight).id("about").width(wide).padding_xy(18, 14).panel(|ui| ui.paragraph(text));
             }
             return;
         };
         let kind = show::kind(&self.world, &piece.kind);
-        ui.anchor(Anchor::TopRight).id("about").width(wide).padding_xy(16, 12).gap(6).panel(|ui| {
+        ui.anchor(Anchor::TopRight).id("about").width(wide).padding_xy(18, 14).gap(6).panel(|ui| {
             ui.align(Align::Center).gap(8).row(|ui| {
                 ui.heading(&kind.name);
                 ui.spacer();

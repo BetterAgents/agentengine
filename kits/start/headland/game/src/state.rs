@@ -173,7 +173,7 @@ impl Game for State {
         if self.menu {
             let mut open = true;
             ui.id("pause").width(435.).modal("Signal station", &mut open, |ui| {
-                ui.label(if self.lit {
+                ui.paragraph(if self.lit {
                     "The light guides ships past the rocks."
                 } else {
                     "Reach the lighthouse door and press E."
@@ -184,18 +184,21 @@ impl Game for State {
                 ui.caption("1   Day       2   Evening       3   Dusk       E   Signal");
                 ui.render_height("3D resolution");
                 match self.preferences().render_height {
-                    Some(h) if h > 0 => ui.caption(format!("Game uses up to {h}p. Native uses the full window.")),
+                    Some(h) if h > 0 => ui.paragraph(format!("Game uses up to {h}p. Native uses the full window.")),
                     _ => ui.caption("Game uses the full window."),
                 }
+                ui.preferences(&[Preference::Volume]);
                 if ui.id("play").primary().autofocus().button("Continue").clicked() {
                     ui.close();
                 }
-                if ui.id("again").button("Return to the path").clicked() {
-                    send.push(Command::Again);
-                }
-                if ui.id("quit").button("Quit").clicked() {
-                    send.push(Command::Quit);
-                }
+                ui.row(|ui| {
+                    if ui.id("again").grow(1).button("Return to the path").clicked() {
+                        send.push(Command::Again);
+                    }
+                    if ui.id("quit").grow(1).button("Quit").clicked() {
+                        send.push(Command::Quit);
+                    }
+                });
             });
             if !open {
                 send.push(Command::Menu);
@@ -349,7 +352,8 @@ impl State {
             self.change = Some(Change { from: sky.clone(), to: self.at_hour(step), tick: 0 });
         }
         if let Some(change) = &mut self.change {
-            change.tick += 1;
+            // When another hour is wanted already, this one hurries. Two pictures of the sky can fade, and not three.
+            change.tick = (change.tick + if self.hour == self.wanted { 1 } else { 4 }).min(84);
             let t = change.tick as f32 / 84.;
             self.world.insert(id, Sky::between(&change.from, &change.to, t * t * (3. - 2. * t)));
             if change.tick >= 84 {
@@ -372,5 +376,32 @@ impl State {
         };
         sky.use_quality_of(profile);
         sky
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_hour_comes_soon_and_without_a_jump() -> Result<()> {
+        let mut play = Play::<State>::new(1)?;
+        play.step(2);
+        play.send(Command::Hour(3)).step(42);
+        let fade = |play: &Play<State>| play.game().world.first::<Sky>().map_or(0., |(_, sky)| sky.blend);
+        let mut before = fade(&play);
+        assert!(before > 0.2 && before < 0.9, "it is in the middle: {before}");
+        play.send(Command::Hour(1));
+        for _ in 0..20 {
+            play.step(1);
+            let now = fade(&play);
+            // At its end the next picture is the only one.
+            assert!((now - before).abs() < 0.1 || now == 0. && before > 0.9, "from {before} to {now}");
+            before = now;
+        }
+        assert_eq!(play.game().hour, 1);
+        play.step(90);
+        assert!(play.game().change.is_none());
+        Ok(())
     }
 }

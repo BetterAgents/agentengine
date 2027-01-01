@@ -31,6 +31,8 @@ pub(crate) struct Solver {
     items: Vec<Item>,
     /// Widths of columns and heights of rows of all grids.
     pub tracks: Vec<f32>,
+    /// Of all nodes, before they were rounded to whole pixels.
+    sizes: Vec<[f32; 2]>,
 }
 
 fn pads(node: &Node, axis: usize) -> f32 {
@@ -151,6 +153,8 @@ impl Solver {
                 }
             }
         }
+        self.sizes.clear();
+        self.sizes.extend(nodes.iter().map(|node| node.size));
         self.place(nodes, area);
     }
 
@@ -386,6 +390,8 @@ impl Solver {
 
     /// Positions and clips. It can be called again after `offset` of a node has changed.
     pub fn place(&self, nodes: &mut [Node], area: Area) {
+        // Rounded twice, a word would lose a pixel too many and end in an ellipsis.
+        nodes.iter_mut().zip(&self.sizes).for_each(|(node, size)| node.size = *size);
         let window = Rect2 { position: Vec2::ZERO, size: area.size.into() };
         nodes[0].position = [0.; 2];
         nodes[0].clip = window;
@@ -682,6 +688,24 @@ mod tests {
         assert_eq!(at[1], [0., 5., 50., 10.]);
         assert_eq!(at[2], [60., 0., 140., 20.]);
         assert_eq!(at[4], [60., 25., 140., 10.]);
+    }
+
+    #[test]
+    fn placed_again_everything_is_as_wide_as_before() {
+        let list: Vec<_> = [(0, Layout { gap: [5., 0.], ..row() }, [0.; 2])]
+            .into_iter()
+            .chain([52., 51., 33.].map(|wide| (1, Layout::default(), [wide, 20.])))
+            .collect();
+        let mut nodes = tree(&list);
+        let area = Area { size: [400., 20.], inset: [0.; 4], scale: 1.5 };
+        let mut solver = Solver::default();
+        solver.solve(&mut nodes, area, |_, _, _| None);
+        let wide = |nodes: &[Node]| nodes.iter().map(|node| node.rect()).collect::<Vec<_>>();
+        let first = wide(&nodes);
+        for _ in 0..3 {
+            solver.place(&mut nodes, area);
+            assert_eq!(wide(&nodes), first);
+        }
     }
 
     #[test]

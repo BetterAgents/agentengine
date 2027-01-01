@@ -31,7 +31,7 @@ pub struct Lobby {
     pub other_routes: bool,
     /// An internet connection with direct paths can disclose the local address to the other peer.
     pub shares_address: bool,
-    /// The player specifically asked to navigate the room controls while the game continues.
+    /// The player asked for the room controls. A room goes on meanwhile, and a game alone waits.
     pub controls: bool,
     pub local: Option<PeerId>,
     pub players: Vec<PeerId>,
