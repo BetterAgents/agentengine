@@ -796,7 +796,7 @@ mod tests {
         let text = why(&yard, "glass").unwrap();
         assert!(text.contains("-> no character can push it") && !text.contains("in its way"), "{text}");
         let text = why(&yard, "sledge").unwrap();
-        assert!(text.contains("`wall` is in its way") && !text.contains("edge"), "{text}");
+        assert!(text.contains("`wall` is in its way") && !text.contains("an edge of"), "{text}");
     }
 
     #[test]

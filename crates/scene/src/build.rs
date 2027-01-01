@@ -1344,7 +1344,7 @@ impl<'a> Builder<'a> {
         let mut nowhere: Vec<bool> = pieces.iter().map(|piece| piece.placeless).collect();
         for start in 0..pieces.len() {
             let is_open = ["sound", "parallax"].iter().any(|name| pieces[start].get(name).is_some());
-            let mut next = Some(start).filter(|_| is_open);
+            let mut next = is_open.then_some(start);
             // No `parent` leads in a circle for longer than this, which is a mistake that is told later.
             for _ in 0..pieces.len() {
                 let Some(at) = next.filter(|at| pieces[*at].is_flat().is_none()) else { break };
