@@ -210,7 +210,7 @@ impl Controls {
             None => {}
         }
         if let Some(view) = self.views.iter().find(|view| view.player == number) {
-            one.pointer = view.from_window(self.pointer, self.size);
+            one.pointer = view.inside(self.pointer, self.size);
             (one.size, one.eye, one.flat) = (view.size, view.eye, view.flat);
             one.views.clear();
         }

@@ -350,14 +350,14 @@ impl Window {
         views.iter().zip(areas).enumerate().map(one).collect()
     }
     /// From the canvas of the window, which is so large, to that of the view.
-    pub fn from_window(&self, at: Vec2, whole: Vec2) -> Vec2 {
+    pub fn inside(&self, at: Vec2, whole: Vec2) -> Vec2 {
         (at / whole - self.corner) / self.share * self.size
     }
-    pub fn to_window(&self, at: Vec2, whole: Vec2) -> Vec2 {
+    pub fn outside(&self, at: Vec2, whole: Vec2) -> Vec2 {
         (at / self.size * self.share + self.corner) * whole
     }
     pub fn has(&self, at: Vec2, whole: Vec2) -> bool {
-        let at = self.from_window(at, whole);
+        let at = self.inside(at, whole);
         (0. ..self.size.x).contains(&at.x) && (0. ..self.size.y).contains(&at.y)
     }
     /// Where a place of the world is on the canvas of the view.

@@ -697,7 +697,7 @@ impl Controls {
     /// also lie beside the picture.
     pub(crate) fn on_canvas(&self, place: Vec3) -> Option<Vec2> {
         if !self.views.is_empty() {
-            return self.views.iter().find_map(|view| Some(view.to_window(view.shows(place)?, self.size)));
+            return self.views.iter().find_map(|view| Some(view.outside(view.shows(place)?, self.size)));
         }
         match (&self.flat, &self.eye) {
             (Some(flat), _) => Some(flat.to_canvas(Vec2::new(place.x, place.y))),
@@ -709,7 +709,7 @@ impl Controls {
     fn looks(&self) -> Option<(&crate::view::Eye, Vec2, Vec2)> {
         let pointer = self.pointer();
         match self.under(pointer) {
-            Some(view) => Some((view.eye.as_ref()?, view.from_window(pointer, self.size), view.size)),
+            Some(view) => Some((view.eye.as_ref()?, view.inside(pointer, self.size), view.size)),
             None => Some((self.eye.as_ref()?, pointer, self.size)),
         }
     }
@@ -728,7 +728,7 @@ impl Controls {
     pub fn pointer2(&self) -> Vec2 {
         let pointer = self.pointer();
         match self.under(pointer) {
-            Some(view) => view.flat.map(|flat| flat.to_world(view.from_window(pointer, self.size))),
+            Some(view) => view.flat.map(|flat| flat.to_world(view.inside(pointer, self.size))),
             None => self.flat.map(|flat| flat.to_world(pointer)),
         }
         .unwrap_or(Vec2::ZERO)

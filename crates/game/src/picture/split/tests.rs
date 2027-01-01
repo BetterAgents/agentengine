@@ -464,7 +464,7 @@ fn a_fifth_player_is_told_and_not_drawn() -> Result<()> {
     let mut host = yard(4);
     let world = &mut host.session.state.game.world;
     let (eye, fifth) = (world.find("camera1").unwrap(), world.spawn("camera5"));
-    let camera = world.get::<Camera>(eye).unwrap().clone();
+    let camera = *world.get::<Camera>(eye).unwrap();
     world.with(fifth, Transform::default()).with(fifth, Camera { player: 5, ..camera });
     let picture = host.compose(&Shot::new(SIZE))?;
     assert_eq!(picture.panes.len(), 4);
