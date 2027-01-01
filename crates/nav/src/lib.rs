@@ -2,6 +2,7 @@
 mod avoid;
 mod grid;
 mod ground;
+mod group;
 mod mesh;
 mod navigate;
 mod overlay;
@@ -9,12 +10,13 @@ mod walker;
 
 pub use grid::{Distances, FlowField, Grid, MAX_COST, Neighbours};
 pub use ground::{Costs, Ground, NoPath, Path, Stop, flat, ground};
+pub use group::{Group, GroupMemory, GroupState};
 pub use mesh::{Link, NavMap, NavMesh, NavSettings, Piece, PreparedTiles, RayHit, TileResolver};
-pub use navigate::{Event, Happened, Options, Passing, explain, navigate, navigate_with};
+pub use navigate::{Edge, Event, Happened, Options, Passing, explain, explain_with, navigate, navigate_with};
 pub use overlay::{Label, Line, Overlay};
 pub use walker::{Goal, Memory, Obstacle, Stuck, Walker, WalkerState};
 
 /// Make the components of this crate known by name.
 pub fn types(types: &mut agentengine_world::Types) {
-    types.add::<Walker>().add::<Obstacle>();
+    types.add::<Walker>().add::<Obstacle>().add::<Group>();
 }

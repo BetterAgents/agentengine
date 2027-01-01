@@ -70,36 +70,33 @@ const STEEP: f64 = 74.;
 
 /// Give the physics of a game to `work`, wherever in the state it is: a field of it, or of one of its parts.
 pub fn with_physics<R>(game: &dyn Reflect, work: impl FnOnce(Option<&Physics>) -> R) -> R {
-    #[cfg(feature = "physics")]
-    {
-        let (mut work, mut done) = (Some(work), None);
-        let mut look = |item: &dyn Reflect| {
-            if work.is_some()
-                && let Some(physics) = item.as_any().and_then(|any| any.downcast_ref::<Physics>())
-                && let Some(work) = work.take()
-            {
-                done = Some(work(Some(physics)));
-            }
-            done.is_some()
-        };
-        let mut found = false;
-        game.each_part(&mut |part| found = found || look(part.item));
-        if !found {
-            // Whoever says what it is, such as a world, has no physics within.
-            let within = |item: &dyn Reflect| item.part_kind() == Kind::Object && item.as_any().is_none();
-            game.each_part(&mut |part| {
-                if !found && within(part.item) {
-                    part.item.each_part(&mut |part| found = found || look(part.item));
-                }
-            });
+    with_part(game, work)
+}
+
+/// The same for any part that says what it is.
+pub fn with_part<T: 'static, R>(game: &dyn Reflect, work: impl FnOnce(Option<&T>) -> R) -> R {
+    let (mut work, mut done) = (Some(work), None);
+    let mut look = |item: &dyn Reflect| {
+        if work.is_some()
+            && let Some(part) = item.as_any().and_then(|any| any.downcast_ref::<T>())
+            && let Some(work) = work.take()
+        {
+            done = Some(work(Some(part)));
         }
-        done.or_else(|| Some(work.take()?(None))).expect("it is called once")
+        done.is_some()
+    };
+    let mut found = false;
+    game.each_part(&mut |part| found = found || look(part.item));
+    if !found {
+        // Whoever says what it is, such as a world, has no physics within.
+        let within = |item: &dyn Reflect| item.part_kind() == Kind::Object && item.as_any().is_none();
+        game.each_part(&mut |part| {
+            if !found && within(part.item) {
+                part.item.each_part(&mut |part| found = found || look(part.item));
+            }
+        });
     }
-    #[cfg(not(feature = "physics"))]
-    {
-        let _ = (game, Kind::Leaf);
-        work(None)
-    }
+    done.or_else(|| Some(work.take()?(None))).expect("it is called once")
 }
 
 /// Move the camera that is seen. After everything else in a tick, also in one in which the game stands still.

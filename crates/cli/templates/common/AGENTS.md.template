@@ -29,16 +29,17 @@ MCP tools use `.mcp.json`, `.cursor/mcp.json` or `.codex/config.toml`.
 
 | | |
 | --- | --- |
-| Is there a finished one? | `agentengine kits sword fight`, then `add NAME`: figures, menus, light, sounds. It is yours then |
+| Is there a finished one? | `agentengine kits sword fight`, then `add NAME`: figures, menus, light, sounds |
 | Try a piece first | `add NAME --preview` lists edits. `--patch trial` saves a reversible Git patch |
-| How is it done? | `agentengine recipes door key`: lines with their places, also by words of Unity or Godot |
+| How is it done? | `agentengine recipes door key`: lines with their places, also by words of Unity |
 | What can I write here? | `agentengine describe character`, `describe Step sound`; `describe scenes`, `keys`, `assets` |
 | What does this game have? | `agentengine describe`: its commands, state and components. `agentengine state` |
 | Why does my key do nothing? | `agentengine trace "press space; step 30"`, or `trace --last 5s` |
+| Why does it not move? | `agentengine why crate-1` |
 | Why does it look wrong? | `agentengine passes`: light, normals, what is wrong |
 | Compare views | `critic --route NAME --release` uses routes/NAME.toml. Repeat with `--against DIR` |
 | How does it move? | `agentengine film "press space; step 40"`: one strip. `film "bot 10s"`: a real fight |
-| How does a level play? | `agentengine watch --scene NAME`: a bot plays it and tells how. `--games 8`: how often it is won |
+| How does a level play? | `agentengine watch --scene NAME`: a bot plays it. `--games 8`: how often it is won |
 | What has just happened? | `agentengine film --last 10s`, also of a person. `--clip` makes a video, `back 5s` goes back |
 | What happened, and why? | `agentengine log`, `step 60 --watch PATH`, `agentengine doctor` if nothing works |
 | How is a command called? | `agentengine help`, `help shot` |
@@ -77,7 +78,7 @@ Use `agentengine describe Step sound` for the full call.
 
     agentengine critic                                           # plays it: placeholders, small texts, silent keys. Correct what is BAD
     agentengine motion "hold d; step 60; press space; step 90"   # trembling, sliding feet, late answers
-    agentengine playtest                                         # bots play half a minute: crashes, dead ends, how hard it is
+    agentengine playtest                                         # bots play half a minute: crashes, dead ends
     agentengine tune                                             # sliders for a person: whether it feels right
 
 Then look at the pictures yourself: no tool sees what is ugly. `playtest` in `src/state.rs` says what counts as won.

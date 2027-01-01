@@ -343,7 +343,8 @@ pub struct Material {
     #[reflect(min = 0, added)]
     pub normal_strength: f32,
     /// A picture with occlusion in its red, roughness in its green and metal in its blue. Then a `roughness` of 0.6
-    /// takes it as it is, 0.3 halves it, and `metallic` is the least metal.
+    /// takes it as it is, 0.3 halves it, and `metallic` is the least metal. A `shader` gets its three channels as
+    /// `at.orm`.
     #[reflect(added)]
     pub orm: Option<String>,
     /// Where it shines: multiplied with `emission`, or with white if that is black.
@@ -903,10 +904,14 @@ pub struct Sky {
     #[reflect(added)]
     pub tint_bright: Option<Color>,
     /// How much less of the light from everywhere gets into corners and under things: 1 is usual, more is darker. The sun
-    /// and the lamps keep their light. With 0 there is a simpler dark around things instead, over all light. Both darken
-    /// open ground at the edge of the picture, but not with a `tone`.
+    /// and the lamps keep their light. With 0 there is a simpler dark around things instead, over all light, see
+    /// `contact`. Both darken open ground at the edge of the picture, but not with a `tone`.
     #[reflect(added, min = 0, max = 4)]
     pub occlusion: f32,
+    /// How strong the simpler dark around things is, where `occlusion` is 0. `null` is that of the mood, and 0 is none,
+    /// for flat colors, a drawing or a print.
+    #[reflect(added, min = 0, max = 4)]
+    pub contact: Option<f32>,
     /// From how far away a thing takes that light, in metres. `null` fits it to the size of the scene.
     #[reflect(added, min = 0.01)]
     pub occlusion_radius: Option<f32>,
@@ -1145,6 +1150,7 @@ impl Default for Sky {
             tint_dark: None,
             tint_bright: None,
             occlusion: 0.,
+            contact: None,
             occlusion_radius: None,
             occlusion_quality: Detail::Medium,
             air: None,

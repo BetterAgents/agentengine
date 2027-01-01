@@ -14,6 +14,9 @@ struct Point {
     metallic: f32,
     roughness: f32,
     light: vec3f,
+    // The three channels of the picture `orm`, as they are in the file, and ones without it. For a function they mean
+    // what it wants.
+    orm: vec3f,
     // Metres that a pixel covers here. What is finer than that has to fade to its mean.
     pixel: f32,
     my: Numbers,

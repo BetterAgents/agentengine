@@ -153,6 +153,7 @@ fn a_diff_speaks_of_entities_and_not_of_lines() {
         r##"- sight
 + solid = {}
 - gun
+- transform
 "##
     );
     assert!(old.outline(&types(), "levl").unwrap_err().fix.contains("`level`"));

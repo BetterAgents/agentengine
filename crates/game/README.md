@@ -55,8 +55,8 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
   finds a place for it. `rig = { kind = "behind", target = "player" }` follows and stays out of walls, `rig.frame =
   "full"` finds how far away: `describe rig`. `solid = {}` follows the mesh. `body`, `character`, `joint` need `step.physics`.
 - A `walker` with a goal needs `step.navigate` before that, or `step.navigate2` in a flat world seen from above. It goes
-  around whatever is solid, and around bodies that move. `link = { to = [0, 3, -1] }` is a ladder, a jump or a door, and
-  `area = { size = [6, 2, 3], cost = 5 }` is mud, or a road below 1, or closed with `inf`. Flat worlds take no `link`.
+  around what is solid or moves, and to the edge of an entity. `Group::to(place).send(..)` sends many in rows. `link = {
+  to = [0, 3, -1] }` is a ladder or a door (not in flat worlds), `area = { size = [6, 2, 3], cost = 5 }` mud or a road.
 - `animator = { model = "mannequin", graph = "person" }` moves as the `character` of its entity does, see `describe
   graphs`. [`turns`, `feet`, `build` and `look`](../animation/Moving.md) say where it looks and how it stands, its build
   and colors. A part with `attached.bone = "hand.r"` is held, and `trail = {}` shows its strikes. An `emitter` burns.
@@ -72,7 +72,7 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 
 All verbs of `agentengine-remote`, `ui` and `act`, `inspect` (what is seen and heard, where; `at = [x, y]` for a point),
 `press`, `hold`, `release`, `axis`, `point`, `controls`, `particles`, `player`, `restart`, `marks`, `motion`, `trace`
-(why no key works), `film` (or the `last` ticks), `back`, `critic` (`look`: limits of `lookdev.toml`), `drawn`
+(why no key works), `why` (an entity does not move), `film` (or the `last` ticks), `back`, `critic` (`look`: limits of `lookdev.toml`), `drawn`
 (triangles, draw calls), `pace`, `work`, `hot` and `variants` ([times, including window frames](../../docs/Faster.md)),
 `passes` (what a picture is made of; `Play::measure` is for tests). Views of `shot` and `sheet`: `game`, `game+30`, `all`, `top`, `front`, `orbit`, …, `eye` and `target` or
 `frame`, and `effect:fire`, `prefab:coin` alone. Overlays: `names bounds axes physics nav bones lights probes grid`, flat

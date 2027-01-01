@@ -1,4 +1,5 @@
 //! Somebody who walks to a goal, as a component.
+use crate::navigate::Side;
 use crate::{Costs, NoPath, Stop, ground};
 use agentengine_core::{Fault, Vec2, Vec3};
 use agentengine_reflect::{Component, Reflect};
@@ -10,7 +11,7 @@ use std::fmt;
 pub enum Goal {
     /// A place. In a flat game its Z is not used.
     Point(Vec3),
-    /// Up to another entity, wherever it goes.
+    /// Up to another entity, wherever it goes: to its edge if it is a house or a rock, or as near to that as it can. If that is a [`Group`](crate::Group), it walks with the others in it.
     Entity(Entity),
 }
 
@@ -124,6 +125,10 @@ pub struct Walker {
     /// stops where it is. On a map it always goes towards cells that have not arrived yet.
     #[reflect(added)]
     pub approach: bool,
+    /// Where it stands in a [`Group`](crate::Group): lower numbers in front of higher ones, such as archers with 1 behind
+    /// swords with 0.
+    #[reflect(added)]
+    pub rank: i32,
     /// What areas and links cost for this one, if that is not what they cost for all. `inf` forbids one.
     pub costs: Costs,
     #[reflect(live)]
@@ -176,6 +181,17 @@ pub struct Memory {
     /// The way leads only near the goal, because there is none to it.
     #[reflect(added)]
     pub(crate) near: Option<NoPath>,
+    /// Its number in the rows of its group, from 1, and its place at the end of the way.
+    #[reflect(added)]
+    pub(crate) number: u32,
+    /// The round of the group from which both are.
+    #[reflect(added)]
+    pub(crate) round: u32,
+    #[reflect(added)]
+    pub(crate) place: Option<Vec3>,
+    /// Where the edge of its goal is, if that is an entity with one.
+    #[reflect(added)]
+    pub(crate) side: Option<Side>,
 }
 
 impl Default for Walker {
@@ -192,6 +208,7 @@ impl Default for Walker {
             lift: 0.,
             patience: 4.,
             approach: false,
+            rank: 0,
             costs: Costs::new(),
             state: WalkerState::Idle,
             wanted: Vec3::ZERO,

@@ -33,6 +33,10 @@ impl Block {
         let bounds = self.shape.compute_aabb(&self.pose);
         Rect2::new(outward(bounds.mins), outward(bounds.maxs - bounds.mins))
     }
+    /// The place on it that is nearest to a point, or the point itself if it is inside.
+    pub fn nearest(&self, point: Vec2) -> Vec2 {
+        outward(self.shape.project_point(&self.pose, inward(point), true).point)
+    }
     /// Whether some of it is in a rectangle.
     pub fn covers(&self, area: Rect2) -> bool {
         let half = inward(area.size) / 2.;

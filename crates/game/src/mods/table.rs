@@ -192,6 +192,8 @@ const ROWS: &[Row] = &[
     counted("character").links(),
     counted("character2").links(),
     counted("walker").links(),
+    // Whoever has it as their goal goes where it says, wherever it is itself.
+    named("group", "It can send others where they walk together").links(),
     named("obstacle", WAYS).stands::<agentengine_nav::Obstacle>(),
     named("terrain", GROUND).counts().carried::<agentengine_land::Terrain>(),
     named("terrain_look", GROUND),

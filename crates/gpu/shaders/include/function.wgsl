@@ -77,10 +77,9 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     ROUGHNESS = in.custom.y;
     var light = vec3f(in.custom.zw, in.mesh_color.a);
     if m.alone != 0u {
-        let worn = textureSample(metal_texture, linear_mipmap_anisotropic_repeat, in.mesh_uv);
         ALBEDO *= m.tint.rgb;
-        METALLIC = m.surface.x * worn.b;
-        ROUGHNESS = m.surface.y * worn.g;
+        METALLIC = m.surface.x;
+        ROUGHNESS = m.surface.y;
         light = vec3f(m.surface.zw, m.tint.a);
     }
     if m.unshaded == 0u && m.normal_scale > 0.0 {
@@ -99,6 +98,7 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     at.metallic = METALLIC;
     at.roughness = ROUGHNESS;
     at.light = light;
+    at.orm = textureSample(metal_texture, linear_mipmap_anisotropic_repeat, in.mesh_uv).rgb;
     at.pixel = pixel;
     at.my = ae_numbers(m.numbers);
     at.time = frame.time;

@@ -724,6 +724,9 @@ impl<G: Game> Host<G> {
             "film" => self.film_verb(args),
             #[cfg(not(feature = "packaged"))]
             "trace" => self.trace_verb(args),
+            #[cfg(not(feature = "packaged"))]
+            "why" => named(args, "why", &["name"])
+                .and_then(|name| crate::why::why(&self.session.state.game, name).map(Value::from)),
             "back" => self.back_verb(args),
             #[cfg(not(feature = "packaged"))]
             "effect" => self.effect_verb(args),

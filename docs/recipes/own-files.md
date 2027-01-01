@@ -25,7 +25,7 @@ assets/fonts/title.ttf        text2 = { text = "Hello", font = "fonts/title.ttf"
 - Whoever has made a file says what others may do with it. Write that down in `CREDITS.md` beside `Cargo.toml`.
 
 **Your own letters for menus, HUD and dialogue**: the theme names them, and every `ui`, `frame.write` and piece of `kits`
-follows. Without a name it is Inter, and Space Grotesk for titles. A letter that a font lacks comes from the next one.
+follows. Without a name it is Inter, and Space Grotesk for titles. `inter` and `space-grotesk` name these two. A letter that a font lacks comes from the next one.
 Each language can have others: `agentengine recipes localised-texts`.
 
 ```text

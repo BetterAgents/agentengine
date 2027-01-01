@@ -1,5 +1,4 @@
 //! What the physics has to do with walkers: who moves them, and what else moves around.
-#[cfg(feature = "physics-flat")]
 use agentengine_core::Vec3;
 use agentengine_nav::{Obstacle, Passing, Walker};
 use agentengine_world::{Entity, World};
@@ -21,6 +20,45 @@ fn top(world: &World, mut entity: Entity) -> Entity {
 /// Up to which speed something is in the way. Nobody can step aside for a bullet.
 fn fastest(world: &World) -> Option<f32> {
     world.all::<Walker>().map(|(_, walker)| walker.speed * 4.).reduce(f32::max)
+}
+
+/// The place nearest to a point on an entity and all that belongs to it, such as the walls of a house. `None` if it has no
+/// colliders.
+fn edge(world: &World, entity: Entity, from: Vec3, closest: &dyn Fn(Entity) -> Option<Vec3>) -> Option<Vec3> {
+    let mut best = closest(entity);
+    for part in world.children(entity) {
+        // Somebody who stands in a house is no part of it.
+        if !goes(world, *part) {
+            let far = |place: &Vec3| place.distance_squared_to(from);
+            let all = best.into_iter().chain(edge(world, *part, from, closest));
+            best = all.min_by(|a, b| far(a).total_cmp(&far(b)));
+        }
+    }
+    best
+}
+
+/// Where the edge of a house, a rock or a body is for a walker that goes there.
+#[cfg(feature = "physics")]
+pub(crate) fn edge_in_space(
+    world: &World,
+    physics: &crate::physics::Physics,
+    entity: Entity,
+    from: Vec3,
+) -> Option<Vec3> {
+    edge(world, entity, from, &|part| physics.closest_on(part, from))
+}
+
+/// The same in a flat world.
+#[cfg(feature = "physics-flat")]
+pub(crate) fn edge_on_map(world: &World, entity: Entity, from: Vec3) -> Option<Vec3> {
+    use crate::physics::{Collider2, block2};
+    let at = agentengine_core::Vec2::new(from.x, from.y);
+    let closest = |part| {
+        world.get::<Collider2>(part).filter(|collider| !collider.sensor)?;
+        let near = block2(world, part)?.nearest(at);
+        near.is_finite().then(|| Vec3::new(near.x, near.y, 0.))
+    };
+    edge(world, entity, from, &closest)
 }
 
 /// The bodies and characters that walkers have to go around.

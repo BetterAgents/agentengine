@@ -46,6 +46,7 @@ Steps, alone as commands or in a SCRIPT:
   film --last 10s [--clip]           of pictures of what moves, or of what just happened, whoever played; a video
   motion { STEPS } [--plot] [--check]     measure what no picture shows: trembling, sliding feet, late answers
   trace { STEPS } | --ticks 90..150  why does this key do nothing: what came of each, step by step
+  why ENTITY                         why does this not move: what holds it, what could push it, how much of each
   press KEY [--for N], hold KEY, release KEY, axis NAME VALUE, click X Y, type TEXT, input ..     as a player does
   ui [WIDGET], act WIDGET ACTION [VALUE]     the widgets as text; use one
   inspect [--view NAME] [--at X,Y]   what is visible in the picture, as data; what is at one of its pixels
@@ -555,8 +556,8 @@ motion --why ENTITY [--at TICK] { STEPS }
 trace { STEPS }                alone: agentengine trace \"press jump; step 30\"
 trace --ticks 120..180         the same for ticks that have passed already, also when a person has played them
 trace --last 5s
-  For an input that does nothing, or something else than it should. For each key, stick, click and command it tells
-  its way in a few lines, up to where that ends:
+  For an input that does nothing, or something else than it should; for a thing that does not move: `why ENTITY`.
+  For each key, stick, click and command it tells its way in a few lines, up to where that ends:
     space, tick 31: free -> jump -> asked for -> command jump
       refused: cooldown, 12 ticks left
   Taken by which widget, or free. The actions that have the key. Whether the game has asked for it in that tick.
@@ -578,6 +579,19 @@ trace --last 5s
   An action pressed by its name goes past the interface, and it says so when a page would take the key of a player.
   Only the last 24 inputs are looked at. --json has everything. In a test of cargo: `play.trace(|play| ..)?`, see
   `describe Trace`."),
+    ("why", "\
+why ENTITY                     by its name, or its path in the state: why crate-1, why world/player
+  For a thing that does not move, or not when it is pushed. It tells what it is now, with the values that decide:
+    place        whether it has a `transform` at all. Code that asks for it leaves out what has none
+    body         its mass, whether it sleeps, is locked or held by a joint
+    stands on    friction x weight, which a push has to be more than, and the strongest `push` of a character
+    touches      what is at its side, and how high above its lowest point: the lip of a ramp, a seam
+    walks        what a character or a walker wants, on what it stands and why it is stuck
+    stopped by   the wall before a character, how high that is and what it can climb
+  Each line with -> is a reason and what to change, the likeliest first. Ask in the moment in which it should move:
+    do \"hold right; step 30; why crate-1\"
+  It knows the physics and the walkers of the engine. What the code of the game does not do is in no value: look with
+  `step 60 --watch PATH` and in `trace`."),
     ("net", "\
 net test [--players 2] [--seed N] [--scene NAME] [--rtt-ms N] [--jitter-ms N] [--loss P] [--duplicate P] SCRIPT
 net replay FILE.net

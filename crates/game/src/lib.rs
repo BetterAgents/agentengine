@@ -128,6 +128,8 @@ mod versions;
 mod view;
 mod walking;
 mod water;
+#[cfg(not(feature = "packaged"))]
+mod why;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 mod work;
 
@@ -249,7 +251,7 @@ pub mod prelude {
     pub use agentengine_animation::{Animator, Attached, Blow, Doll, Face, Parameter};
     pub use agentengine_core::{Color, Fault, Quat, Rect2, Result, Tick, Vec2, Vec3, math, vec2, vec3};
     pub use agentengine_land::{Bank, Decal, Footprint, LandSample, MeshTint, OnGround, Waterline};
-    pub use agentengine_nav::{Goal, Walker};
+    pub use agentengine_nav::{Goal, Group, Walker};
     pub use agentengine_particles::Emitter;
     pub use agentengine_reflect::{Component, Reflect, Value, json};
     pub use agentengine_sprite::{

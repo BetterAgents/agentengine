@@ -135,8 +135,19 @@ fn a_place_is_that_of_its_own_component() {
     let without: Vec<_> = (ROWS.iter().filter(|row| matches!(row.hold, Hold::Named(_)) && row.place.is_none()))
         .map(|row| row.name)
         .collect();
-    let known =
-        ["spans", "build", "terrain_look", "ambient2", "hearing", "music", "sky", "post_process", "hidden", "movable"];
+    let known = [
+        "spans",
+        "build",
+        "group",
+        "terrain_look",
+        "ambient2",
+        "hearing",
+        "music",
+        "sky",
+        "post_process",
+        "hidden",
+        "movable",
+    ];
     assert_eq!(without, known);
 }
 

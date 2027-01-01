@@ -61,8 +61,8 @@ assert!(ui.problems().is_empty());
 - **Above the page:** `tip`, `tooltip`, `context_menu`, `toast`.
 - **Several players:** `for_player(2, |ui| ..)` is for player 2 alone, with a focus of their own. See `players`, `act_by`.
 - `lend(value)` before `frame` gives widgets of your own what is not in the state. They call `take_lent::<T>()`.
-- `Theme` is data. A TOML file names only what differs: `[colors]`, `accent = "#40c0ff"`. `[fonts]` has files for `text`,
-  `title` and `fallback`, for whoever makes the `Fonts`. With `[pictures]` parts of one image replace the surfaces:
+- `Theme` is data. A TOML file names only what differs: `[colors]`, `accent = "#40c0ff"`. `[fonts]` has files, or
+  the names `inter` and `space-grotesk`, for `text`, `title` and `fallback`, for whoever makes the `Fonts`. With `[pictures]` parts of one image replace the surfaces:
   `image = "sprites/skin.webp"`, `button = { at = [0, 0, 64, 62], edge = [20, 20, 20, 26], over = [68, 0] }`.
 
 ## For agents

@@ -600,8 +600,9 @@ fn visit_components_sees_the_finished_parts_without_their_outside_parent() -> Re
         })?;
         Ok::<_, Fault>(xs)
     };
-    assert_eq!(positions("prefabs/pair.toml")?, [1., 2.]);
-    assert_eq!(positions("scenes/one.toml")?, [3.]);
+    // The pair itself stands at 0, because its parts are somewhere.
+    assert_eq!(positions("prefabs/pair.toml")?, [0., 1., 2.]);
+    assert_eq!(positions("scenes/one.toml")?, [0., 3.]);
     assert!(positions("maps/one.toml").is_err());
     assert!(positions("scenes/none.toml").unwrap_err().fix.contains("one"));
     Ok(())
