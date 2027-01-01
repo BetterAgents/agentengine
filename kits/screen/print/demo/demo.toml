@@ -1,0 +1,46 @@
+# The same kind of place as a cheap print. Only the last entity makes it one.
+[entities.sky]
+sky = { mood = "day", sun = [38, 130], sun_color = "#ffe9c4", fog = 90, glow = 0, smoothing = "best" }
+[entities.eye]
+at = [1.2, 2.3, 8.2]
+transform.rotation = [-8, 0, 0]
+camera.fov = 42
+[entities.meadow]
+at = [-9, 0, 3]
+[entities.meadow.island]
+rows = """
+.22211..
+22211100
+22110000
+21000000
+00000000
+.000000.
+"""
+things = """
+.T.c.t..
+t......T
+..b....c
+c.......
+.f....f.
+..c...b.
+"""
+[entities.meadow.island.legend]
+T = "nature/beech"
+t = "nature/poplar-small"
+f = "nature/bush-flat"
+b = "nature/bush-berries"
+c = "platforms/coin"
+
+[entities.knight]
+prefab = "knight"
+at = [0, 0, 1.6]
+transform.rotation = [0, 250, 0]
+animator.state = "strike"
+[entities.skeleton]
+prefab = "skeleton-warrior"
+at = [2.5, 0, 1.3]
+transform.rotation = [0, 75, 0]
+animator.state = "block"
+
+[entities.look]
+post_process.shader = "print"

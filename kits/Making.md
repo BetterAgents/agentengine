@@ -11,6 +11,7 @@ kits/<group>/<name>/
   picture.jpg       what it looks like, 1280 x 720 or smaller, below 150 KB. Made by a command, see below
   cost.toml         what that picture costs to draw. The same command measures it
   assets/..         goes to assets/.. of the game, under the same path
+  shaders/..        goes to shaders/.. of the game, for a function of `material.shader` or `post_process.shader`
   src/<name>.rs     goes to src/kit/<name>.rs, with `-` written as `_`
   game/..           goes to the folder of the game itself. Only for starting points
   demo/*.toml       scenes that show it. `demo.toml` is the first. Never copied

@@ -1,0 +1,19 @@
+about = "The whole picture as a drawing in ink: dark lines around every thing and along its folds, and light in flat bands. For toon and comic looks."
+tags = ["post process", "outline", "toon", "cel shading", "comic", "cartoon", "ink", "shader", "screen", "look", "style"]
+world = "space"
+made = "The picture from `demo/demo.toml`."
+use = """
+# In a scene, on an entity of its own or on the sky. Every scene that shall look like this needs it:
+[entities.look]
+post_process.shader = "ink"
+
+# With other numbers, which can change in play too. They stand in the first line of `shaders/ink.wgsl`:
+post_process = { shader = "ink", numbers = { width = 5, bands = 2 } }
+
+# `width` is the line in points, of which a picture is 1080 high. `bands` is how many steps of light there are, `soft` how
+# much of each is its edge, `wobble` how far the line trembles in points, 0 for none, and `paper` how pale all of it is.
+# The colors of ink and paper are at the top of the file. Plain colors without pictures look best with it.
+"""
+
+[picture]
+script = "step 30"
