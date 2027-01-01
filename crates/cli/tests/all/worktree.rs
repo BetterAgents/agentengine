@@ -1114,6 +1114,28 @@ fn a_cleanup_that_was_stopped_goes_on_and_one_inside_another_never_reaches_out()
     assert!(two.join("target/debug/.cargo-lock").is_file());
     shut(0o755);
     says(&tool(&two, &["worktree", "--clean", "."]), &["removed"]);
+    // The tests of a crate leave a link to the registry of cargo in the folder that cargo gives them.
+    let (tests, registry) = (two.join("target/tmp/kits/home"), root.with_file_name("registry"));
+    write(&two, "target/debug/.cargo-lock", "");
+    write(&registry, "crate", "safe");
+    fs::create_dir_all(&tests).unwrap();
+    std::os::unix::fs::symlink(&registry, tests.join("registry")).unwrap();
+    good(&tests, "git", &["init", "-q", "made"]);
+    write(&tests, "made/idea", "work");
+    let clean = &["worktree", "--clean", "."];
+    says(&refused(&two, clean), &["tmp/kits/home/made has work that is not committed"]);
+    says(&refused(root, &["worktree", "--remove", "two"]), &["tmp/kits/home/made has work"]);
+    commit(&tests.join("made"));
+    says(&refused(&two, clean), &["tmp/kits/home/made has 1 commit that is on no remote"]);
+    fs::remove_file(tests.join("made/.git/HEAD")).unwrap();
+    says(&refused(&two, clean), &["tmp/kits/home/made is a repository that git cannot read"]);
+    fs::remove_dir_all(tests.join("made")).unwrap();
+    // Cargo never makes this folder alone, so what is this?
+    fs::rename(two.join("target/debug"), root.with_file_name("debug")).unwrap();
+    says(&refused(&two, clean), &["no Cargo build lock or cache tag"]);
+    fs::rename(root.with_file_name("debug"), two.join("target/debug")).unwrap();
+    says(&tool(&two, clean), &["removed"]);
+    assert_eq!(fs::read_to_string(registry.join("crate")).unwrap(), "safe");
     // Whoever has built nothing can still have trials.
     write(&two, "target/scratch/log", "a log");
     says(&tool(&two, &["worktree", "--clean", "."]), &["removed"]);

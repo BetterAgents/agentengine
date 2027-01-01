@@ -24,9 +24,9 @@ const LOCKS: [&str; 2] = [".cargo-build-lock", ".cargo-lock"];
 /// Keep Cargo out of the profiles we inspected until the whole build is gone.
 struct Build {
     bytes: u64,
-    /// How much of it is in `scratch`, where links and repositories are nothing unusual.
+    /// How much of it is in `scratch`.
     scratch: u64,
-    folder: PathBuf,
+    trials: [PathBuf; 2],
     /// Whether it has to rest for a day. Who cleans the worktree one stands in knows that its work has ended.
     rests: bool,
     locks: Vec<File>,
@@ -314,7 +314,7 @@ fn special(path: &Path) -> Problem {
 #[cfg(unix)]
 fn flags(_path_only: bool) -> rustix::fs::OFlags {
     use rustix::fs::OFlags;
-    // A link in the scratch folder has to be opened itself to compare it. What was opened is checked afterwards.
+    // A link in the trials has to be opened itself to compare it. What was opened is checked afterwards.
     #[cfg(target_os = "macos")]
     let flags = OFlags::CLOEXEC | OFlags::SYMLINK;
     #[cfg(not(target_os = "macos"))]
@@ -377,12 +377,12 @@ fn old(path: &Path, data: &Metadata, now: SystemTime) -> Result<()> {
 }
 
 impl Build {
-    fn is_scratch(&self, path: &Path) -> bool {
-        path != self.folder && path.starts_with(&self.folder)
+    fn is_trial(&self, path: &Path) -> bool {
+        self.trials.iter().any(|folder| path != folder && path.starts_with(folder))
     }
 
     fn entry(&self, path: &Path, now: SystemTime) -> Result<Metadata> {
-        let data = if self.is_scratch(path) { found(path)? } else { checked(path)? };
+        let data = if self.is_trial(path) { found(path)? } else { checked(path)? };
         if self.rests {
             old(path, &data, now)?;
         }
@@ -404,7 +404,7 @@ fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) 
     let mut build = Build {
         bytes: 0,
         scratch: 0,
-        folder: scratch::folder(target),
+        trials: scratch::trials(target),
         rests,
         locks: Vec::new(),
         #[cfg(target_os = "linux")]
@@ -414,15 +414,15 @@ fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) 
         },
     };
     let mut open = vec![target.to_owned()];
-    // A lock in a trial says nothing about the rest. The folder can also hold nothing but trials.
+    // A lock in a trial says nothing about the rest. The folder can also hold nothing but `scratch`.
     let mut is_known = false;
     let mut is_other = false;
     while let Some(path) = open.pop() {
         let fail = |e| Problem::file(&path, &e);
         let data = build.entry(&path, now)?;
-        let is_scratch = build.is_scratch(&path);
-        is_other |= !is_scratch && path != target && path != build.folder;
-        if !is_scratch && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
+        let is_trial = build.is_trial(&path);
+        is_other |= !is_trial && path != target && path != build.trials[0];
+        if !is_trial && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
             return Err(Problem::no(format!("{} belongs to a repository", path.display())).fix("choose another build"));
         }
         if data.is_dir() && !linked(&data) {
@@ -443,7 +443,7 @@ fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) 
             }
         } else {
             build.bytes = build.bytes.saturating_add(data.len());
-            if is_scratch {
+            if path.starts_with(&build.trials[0]) {
                 build.scratch = build.scratch.saturating_add(data.len());
             }
             if cargo_lock(&path) && !linked(&data) {
@@ -452,7 +452,7 @@ fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) 
                     Problem::no(format!("a build holds {}", path.display())).fix("let Cargo finish first")
                 })?;
                 build.locks.push(lock);
-                is_known |= !is_scratch;
+                is_known |= !is_trial;
             } else if path == target.join("CACHEDIR.TAG") && data.len() < 4096 {
                 let file = open_entry(&path, &data, false)?;
                 is_known |= std::io::read_to_string(file).map_err(fail)?.lines().next() == kept::TAG.lines().next();
@@ -730,7 +730,7 @@ fn a_different_mount_is_refused_even_if_the_path_check_misses_it() {
         let later = path.metadata().unwrap().modified().unwrap() + DAY;
         assert!(same_disk(root.path(), path));
         let mut build =
-            Build { bytes: 0, scratch: 0, folder: root.path().join("none"), rests: true, locks: Vec::new(), mount };
+            Build { bytes: 0, scratch: 0, trials: scratch::trials(root.path()), rests: true, locks: Vec::new(), mount };
         build.entry(path, later).unwrap();
         // Model a bind on the same device, where only the mount number differs.
         build.mount ^= 1;

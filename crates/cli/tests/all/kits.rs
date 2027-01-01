@@ -548,4 +548,11 @@ fn a_piece_compiles_however_a_game_has_the_engine() {
         submodule("kits/builds");
         fetched("kits/builds");
     }
+    // The next run makes these anew, and only the builds save it time. Left here, their commits that are on no remote
+    // would keep `worktree --clean` from this build.
+    for made in
+        [engine, home.join("git"), place.join("by-folder"), place.join("by-submodule"), place.join("by-address")]
+    {
+        fs::remove_dir_all(made).unwrap();
+    }
 }

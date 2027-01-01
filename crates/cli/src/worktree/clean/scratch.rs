@@ -1,5 +1,6 @@
 //! `target/scratch`: clones, trial games, logs and pictures of whoever works in this worktree. By the rules of the
 //! repository nothing in it has to be kept. Work in a repository is an exception, as somebody can have forgotten it.
+//! `target/tmp`, which cargo gives to tests, holds the same kinds of things and is treated the same.
 use super::super::are;
 use super::{GIT, Problem, Result, real};
 use std::fs;
@@ -7,6 +8,11 @@ use std::path::{Path, PathBuf};
 
 pub fn folder(target: &Path) -> PathBuf {
     target.join("scratch")
+}
+
+/// Where links and repositories are nothing unusual.
+pub fn trials(target: &Path) -> [PathBuf; 2] {
+    [folder(target), target.join("tmp")]
 }
 
 /// The folders with files of a repository, and those in which git keeps one. The second can be there without the first,
@@ -35,18 +41,21 @@ fn repositories(scratch: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     Ok((checkouts, stores))
 }
 
-/// Refuse while there is work in the scratch folder of this build that is nowhere else.
+/// Refuse while there is work in the trials of this build that is nowhere else.
 pub fn kept(target: &Path) -> Result<()> {
-    let scratch = folder(target);
-    match fs::symlink_metadata(&scratch) {
+    trials(target).iter().try_for_each(|folder| kept_in(folder))
+}
+
+fn kept_in(scratch: &Path) -> Result<()> {
+    match fs::symlink_metadata(scratch) {
         Ok(data) if data.is_dir() => {}
         Ok(_) => return Err(Problem::no(format!("{} is no folder", scratch.display())).fix("look at it first")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Problem::file(&scratch, &e)),
+        Err(e) => return Err(Problem::file(scratch, &e)),
     }
-    let whole = real(&scratch).ok_or_else(|| Problem::no(format!("cannot locate {}", scratch.display())))?;
+    let whole = real(scratch).ok_or_else(|| Problem::no(format!("cannot locate {}", scratch.display())))?;
     let is_inside = |path: &str| real(Path::new(path)).is_some_and(|path| path.starts_with(&whole));
-    let (checkouts, stores) = repositories(&scratch)?;
+    let (checkouts, stores) = repositories(scratch)?;
     let refuse = |place: &Path, what: &str, fix: &str| {
         let delete = format!("if it is only a trial of your own, delete {}", place.display());
         Problem::no(format!("{} {what}", place.display())).fix(format!("{fix}, or {delete}"))
@@ -58,6 +67,10 @@ pub fn kept(target: &Path) -> Result<()> {
         let git = |words: &[&str]| GIT.text(place, &[&quiet, words].concat()).map_err(|_| unknown(place));
         let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
         if !is_inside(&common) {
+            // Git passes over a broken one, such as what a cleanup that was stopped has left, and finds the one around.
+            if place.join(".git").is_dir() {
+                return Err(unknown(place));
+            }
             // Git would go on listing it, and its branch would stay taken.
             let what = format!("belongs to the repository {common}");
             return Err(refuse(place, &what, "take it away with `git worktree remove`"));
