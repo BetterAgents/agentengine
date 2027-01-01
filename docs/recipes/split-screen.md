@@ -91,6 +91,10 @@ for (hero, player) in self.world.all::<Player>() {
   is gone. With three players one whose priority is not higher, for example a map from above, is seen in the last
   quarter.
 - **What is heard.** Each sound comes once, as the nearest of the players hears it.
+- **A large world.** On a [map](../../crates/game/Maps.md) each player with `anchor = {}` has the cells around them, and
+  fog and shadows of a view reach as far as its own.
+- **The critic.** It judges the view of each player, and only lamps and flickering in that of the first. Let the others come in first, as in the line at the end:
+  `agentengine critic "step 30; press 'player 2 jump'; step 120"`.
 - **What it costs.** All pixels together are as many as before, but shapes, shadows and choosing what is drawn come once
   for each view. In a finished racing game at 1080p on an Apple M5 Pro one view takes the card 4 ms and the processor
   1.2 ms, two take 7 and 3.6 ms, and four take 11 and 6 ms. `agentengine stats` tells it for yours. If it is too much,

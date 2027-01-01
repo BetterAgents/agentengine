@@ -500,12 +500,12 @@ impl Events {
         }
         self.new.extend(new.iter().map(|(at, _)| (tick, *at)));
         let here = player.filter(|one| world.contains(*one)).map(|one| place(world, one));
-        let eye = crate::rig::placed(world, 0);
+        let eyes: Vec<_> = crate::rig::views(world).iter().filter_map(|who| crate::rig::placed(world, *who)).collect();
         // Whom nobody can see may be taken away at once. Outside of the picture there is still a shadow or a sound.
         let is_far = |at: Vec3| {
             let size = Vec2::new(1600., 900.);
             let inside = |at: Vec2| (-300. ..1900.).contains(&at.x) && (-300. ..1200.).contains(&at.y);
-            eye.as_ref().is_some_and(|eye| !eye.project(at, size).is_some_and(inside))
+            !eyes.is_empty() && eyes.iter().all(|eye| !eye.project(at, size).is_some_and(inside))
         };
         for (entity, thing) in gone {
             let past = self.figures.remove(&entity);

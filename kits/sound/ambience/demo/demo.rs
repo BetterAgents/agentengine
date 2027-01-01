@@ -164,6 +164,7 @@ impl Demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentengine_game::Hearing;
 
     fn heard(demo: &Demo, place: &str) -> f32 {
         let bed = demo.world.find(place).and_then(|place| demo.world.get::<Bed>(place));
@@ -185,6 +186,28 @@ mod tests {
         }
         play.step(20);
         assert_eq!(heard(play.game(), "sea"), 1.);
+        play.check()
+    }
+
+    /// Two players in different places hear both of them.
+    #[test]
+    fn each_player_of_a_split_screen_hears_their_place() -> Result<()> {
+        let mut play = Play::<Demo>::new(1)?;
+        let world = &mut play.game_mut().world;
+        // Else whoever walks there is the only one who hears.
+        let hearing = world.first::<Hearing>().expect("its settings").0;
+        world.get_mut::<Hearing>(hearing).expect("its settings").ear = None;
+        let [_, second] = [("cave", 1), ("sea", 2)].map(|(name, player)| {
+            let at = world.find(name).map(|place| world.global(place).origin).expect("a place");
+            let camera = world.spawn("camera-of-one");
+            world.with(camera, Camera::default().player(player)).with(camera, Transform::at(at));
+            camera
+        });
+        play.step(120);
+        assert_eq!((heard(play.game(), "cave"), heard(play.game(), "sea")), (1., 1.));
+        play.game_mut().world.despawn(second);
+        play.step(120);
+        assert_eq!((heard(play.game(), "cave"), heard(play.game(), "sea")), (1., 0.));
         play.check()
     }
 

@@ -434,7 +434,7 @@ impl Rig {
         if self.is_turned() { self.mouse / self.now.zoom.max(0.05) } else { 0. }
     }
     /// Whom it follows. An entity that is gone is nobody.
-    fn whom(&self, world: &World, camera: Entity) -> Option<Entity> {
+    pub(crate) fn whom(&self, world: &World, camera: Entity) -> Option<Entity> {
         match self.target {
             Some(target) => Some(target).filter(|target| world.contains(*target)),
             None if self.kind == RigKind::Still => None,

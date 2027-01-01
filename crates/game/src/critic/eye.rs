@@ -11,6 +11,9 @@ use agentengine_sprite::{Blend, Camera2, Shape2, Sight, Sprite};
 use agentengine_world::{Entity, World};
 use std::collections::BTreeMap;
 
+/// Whose view it is, as in [`rig::views`]: 0 in a picture that is not divided.
+pub type Who = u8;
+
 /// So many ticks are too long to lose somebody out of sight.
 const LONG: u64 = 60;
 /// Of whom less can be seen than this is hidden.
@@ -32,6 +35,24 @@ pub fn belongs(world: &World, entity: Entity, whole: Entity) -> bool {
     false
 }
 
+/// Whom the camera of a view follows, also without a name: in a divided picture it can be a part of them.
+fn followed(world: &World, view: Who) -> Option<Entity> {
+    let rig = rig::seen(world, view).and_then(|(camera, _)| Some((camera, world.get::<Rig>(camera)?)));
+    match rig {
+        Some((_, rig)) if view == 0 => rig.target,
+        Some((camera, rig)) => rig.whom(world, camera),
+        None => None,
+    }
+}
+
+/// Whom the player of this view moves. In a divided picture only the camera tells who that is.
+pub fn player_of(world: &World, view: Who) -> Option<Entity> {
+    if view == 0 {
+        return player(world);
+    }
+    followed(world, view).or_else(|| world.get::<Camera2>(agentengine_sprite::seen(world, view)?)?.follow)
+}
+
 /// Plants that were strewn over the ground. Their trunks are solid by themselves, and to walk or to look through leaves
 /// is what everybody expects.
 pub fn is_strewn(world: &World, entity: Entity) -> bool {
@@ -41,7 +62,7 @@ pub fn is_strewn(world: &World, entity: Entity) -> bool {
 /// Whom the player moves, as far as somebody can tell who does not know the game: whom the camera follows, or else what
 /// is called like that.
 pub fn player(world: &World) -> Option<Entity> {
-    let rig = rig::front(world).and_then(|(camera, _)| world.get::<Rig>(camera)).and_then(|rig| rig.target);
+    let rig = followed(world, 0);
     let flat = || world.get::<Camera2>(agentengine_sprite::seen(world, 0)?)?.follow;
     let named = || ["player", "hero"].iter().find_map(|name| world.find(name));
     let marked = || {
@@ -97,7 +118,7 @@ pub struct Sees {
 }
 
 /// How much of the player can be seen, from what is known of all items.
-pub fn sees(world: &World, stage: &Stage, seen: &[Seen], player: Entity) -> Option<Sees> {
+pub fn sees(world: &World, stage: &Stage, seen: &[Seen], view: Who, player: Entity) -> Option<Sees> {
     let (mut covered, mut visible, mut rect) = (0, 0, None::<[f32; 4]>);
     let mut before: BTreeMap<u32, u32> = BTreeMap::new();
     let mut any = false;
@@ -120,10 +141,7 @@ pub fn sees(world: &World, stage: &Stage, seen: &[Seen], player: Entity) -> Opti
         return None;
     }
     let hides = before.into_iter().max_by_key(|(_, cells)| *cells).map(|(who, _)| who);
-    let followed = rig::front(world)
-        .and_then(|(camera, _)| world.get::<Rig>(camera))
-        .and_then(|rig| rig.target)
-        .is_some_and(|target| belongs(world, target, player));
+    let followed = followed(world, view).is_some_and(|target| belongs(world, target, player));
     Some(Sees {
         part: (covered > 0).then(|| f64::from(visible) / f64::from(covered)),
         by: hides.map(|who| world.label(stage.items[who as usize].entity)),
@@ -258,12 +276,12 @@ impl Eyes {
         &mut self,
         (stage, solids): (&Stage, &Solids),
         world: &World,
-        eye: &Eye,
+        (view, eye, of): (Who, &Eye, &str),
         tick: u64,
         every: u64,
         flaws: &mut Flaws,
     ) {
-        let camera = rig::front(world).map(|(camera, _)| camera);
+        let camera = rig::seen(world, view).map(|(camera, _)| camera);
         let own = |entity: Entity| {
             let mut whole = camera;
             while let Some(one) = whole {
@@ -288,7 +306,7 @@ impl Eyes {
         let flaw = Flaw::new(Topic::Camera, "camera inside", 0.8, if ticks > every { 0.95 } else { 0.8 })
             .of(name.clone())
             .at(since, None)
-            .what(format!("the camera is inside of the {what} `{name}`"))
+            .what(format!("the camera{of} is inside of the {what} `{name}`"))
             .fix("a `rig` stays out of all that is `solid`; for a camera of your own ask `physics.cast` how far it can go");
         flaws.add(flaw);
     }

@@ -7,13 +7,15 @@ use crate::menu::Menu;
 use crate::rig::{self, NOBODY};
 use crate::session::{Live, Session};
 use crate::sky::Weather;
+use crate::stage::Stage;
 use crate::veil::Line;
 use crate::view::Eye;
 use crate::{figures, frame, probes};
 use agentengine_canvas::Canvas;
-use agentengine_core::{Fault, Rect2, Result, Transform2D, Transform3D, Vec2, Vec3};
+use agentengine_core::{Aabb, Fault, Rect2, Result, Transform2D, Transform3D, Vec2, Vec3};
 use agentengine_gpu::wgpu;
 use agentengine_render::{MotionFrame, Texture, View};
+use agentengine_scene::Map;
 use agentengine_world::{Entity, World};
 use std::collections::HashMap;
 
@@ -129,6 +131,20 @@ impl Turn {
             && self.alone == other.alone
             && self.sky == other.sky
     }
+}
+
+/// The box around what the scene is for this view. On a map each player brings their own cells. Those around another one who
+/// is far away are no part of it, and neither is that player.
+pub(super) fn bounds(stage: &Stage, map: Option<&Map>, who: u8, eye: &Eye) -> Option<Aabb> {
+    let views = map.map_or_else(Vec::new, |map| rig::views(&map.world));
+    let Some(map) = map.filter(|_| views.len() > 1 && who != NOBODY) else { return stage.bounds() };
+    let who = if who == 0 { views[0] } else { who };
+    let others = views.iter().filter(|other| **other != who && **other != NOBODY);
+    let others: Vec<Vec3> =
+        others.filter_map(|one| rig::placed(&map.world, *one)).map(|eye| eye.place.origin).collect();
+    let reach = map.radii()[1] + map.cell_size();
+    let is_near = |one: &Aabb, at: Vec3| (at.clamp(one.position, one.end()) - at).length() <= reach;
+    stage.bounds_of(|one| is_near(one, eye.place.origin) || !others.iter().any(|at| is_near(one, *at)))
 }
 
 /// What holds the light of this view. Those with the same sky share it, because the card keeps the light of a picture of
