@@ -345,10 +345,12 @@ impl Plan {
             ("cli", cli.to_owned(), String::new()),
             ("kits", packages(HEAVY[1..].iter().copied().filter(heavy)), String::new()),
         ];
-        let kits = jobs.len() - 1;
-        if jobs[kits].1.is_empty() && !self.pieces.is_empty() {
+        if !self.pieces.is_empty() {
             let pieces: String = self.pieces.iter().map(|piece| format!(" pieces::{piece}")).collect();
-            jobs[kits] = ("kits", "-p kits".into(), format!("tests::{pieces}"));
+            let all = jobs.pop().map(|(_, packages, _)| packages).unwrap_or_default();
+            jobs.push(("kits", "-p kits".into(), format!("tests::{pieces}")));
+            // A piece often comes with a recipe. Those names choose tests of the kits, so the recipes are a job of their own.
+            jobs.push(("recipes", all, String::new()));
         }
         jobs.retain(|(_, packages, _)| !packages.is_empty());
         jobs
@@ -357,7 +359,12 @@ impl Plan {
 
 /// The parts with the same packages go on from one build.
 fn build(part: &str) -> &str {
-    if part.starts_with("game") || part == "uses" || part == "docs" { "game" } else { part }
+    match part {
+        "uses" | "docs" => "game",
+        "recipes" => "kits",
+        part if part.starts_with("game") => "game",
+        part => part,
+    }
 }
 
 /// `kits/move/car/src/car.rs` belongs to the piece that the tests call `move_car`.
@@ -513,6 +520,10 @@ mod tests {
         assert!(video.contains(r#""packages":"-p agentengine-video""#) && video.contains("threads=false"), "{video}");
         let car = jobs("kits/move/car/src/car.rs", When::Branch);
         assert!(car.contains("tests:: pieces::move_car"), "{car}");
+        // With a recipe, neither takes the place of the other.
+        let both = planned(&["kits/move/car/src/car.rs", "docs/recipes/proof/src/lib.rs"], false).jobs(When::Branch);
+        assert_eq!(parts(&both), "cli kits recipes", "{both}");
+        assert!(both.contains("tests:: pieces::move_car") && both.contains(r#""packages":"-p recipes""#), "{both}");
         let physics = jobs("crates/physics/src/lib.rs", When::Queue);
         assert!(physics.starts_with("code=true\nthreads=true\nfeatures=false\n"), "{physics}");
         assert!(physics.contains(r#""-p agentengine-physics""#), "{physics}");
