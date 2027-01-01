@@ -61,6 +61,7 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | That light while walls and doors move | Enlighten Realtime GI | `SDFGI`, `VoxelGI` | `blocks_light = {}` on the door, or `sky.rays = { probes = true }` for every mesh | `light-through-doors`, `ray-probes` |
 | Shiny and wet floors | `ScreenSpaceReflection` | `ssr_enabled` | `sky.reflections = { screen = true }`, and `polish = true` in the material | `wet-floor` |
 | A surface of your own | Shader Graph, ShaderLab | `ShaderMaterial` | `material = { shader = "lava", numbers = { heat = 2 } }`, and `shaders/lava.wgsl` | `own-surface` |
+| An effect over the whole picture, outlines, toon | Full Screen Pass Renderer Feature | `CompositorEffect`, `hint_screen_texture` | `post_process = { shader = "ink" }`, and `fn screen` in `shaders/ink.wgsl` | `own-screen` |
 | Reflections of a room | `ReflectionProbe` | `ReflectionProbe` | `mirror_room = { size = [8, 4, 8] }` in the middle of it | `room-mirrors` |
 | Clouds and their shadows | `VolumetricClouds`, a light cookie | A sky shader | `sky.cover = { amount, size, height, shade, draw = true }` | `cloud-shadows` |
 | Draw fewer pixels and enlarge them | Render Scale, Upscaling Filter | `scaling_3d_scale` | `sky.render_height = 1080` | `slow-frame` |

@@ -21,6 +21,19 @@ pub use vectors::{MotionSample, MotionVectors};
 mod temporal;
 pub use temporal::{Method, Temporal};
 
+/// A [`Function`](crate::Function) for the whole picture, with its numbers in the order of its first line. All lengths are
+/// in points, of which a picture has 1080 from top to bottom.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screen {
+    /// The name of the function.
+    pub shader: String,
+    pub numbers: [f32; crate::SCREEN_NUMBERS],
+    /// Of the whole picture.
+    pub size: [f32; 2],
+    /// Where this view begins in it, and how much of it this is.
+    pub corner: [f32; 2],
+    pub extent: [f32; 2],
+}
 /// The shadows of the sun, in two maps or in one.
 #[derive(Clone, Copy, Debug)]
 pub struct Shadows {
@@ -336,6 +349,8 @@ pub struct Environment {
     /// its shader must not look at the time.
     pub reflection_size: u32,
     pub lens: Option<Material>,
+    /// A function of the game over what the lens has made. `None` costs nothing.
+    pub screen: Option<Screen>,
     pub fog: Option<Fog>,
     pub sun: Option<Directional>,
     pub shadows: Option<Shadows>,
@@ -418,6 +433,7 @@ impl Default for Environment {
             reflection: false,
             reflection_size: 32,
             lens: None,
+            screen: None,
             fog: None,
             sun: None,
             shadows: None,

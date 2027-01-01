@@ -103,6 +103,7 @@ mod run;
 mod saves;
 mod scenery;
 mod scenes;
+mod screen;
 mod session;
 mod shapes;
 mod skies;
@@ -175,6 +176,7 @@ pub use rig::{Gaze, Limits, Rig, RigHold, RigKind};
 pub use rumble::{Rumble, RumbleCurve};
 pub use run::{run, run_from, run_in};
 pub use saves::Saved;
+pub use screen::PostProcess;
 #[cfg(not(feature = "packaged"))]
 pub use session::Moment;
 pub use session::State;
@@ -234,8 +236,8 @@ pub mod prelude {
     pub use crate::{
         Bindings, Block, Blocks, Bot, Camera, Controls, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden, Light,
         Look, Map, MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Opening, Page, Pages,
-        PieceDetail, Play, Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Settings, Sky, Sound, SoundSource,
-        Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
+        PieceDetail, Play, PostProcess, Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Settings, Sky, Sound,
+        SoundSource, Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
     };
     #[cfg(feature = "multiplayer")]
     pub use crate::{Hears, Multiplayer, net};

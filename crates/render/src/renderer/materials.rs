@@ -265,7 +265,10 @@ impl Kind {
             (shader.source.clone().into(), shader.state.clone(), shader.module.clone(), shader.info.clone())
         } else {
             let loaded = match Function::named(name) {
-                Some(own) => functions.iter().find(|f| f.name() == own).ok_or_else(|| unloaded(name))?.whole(folder)?,
+                Some(own) => {
+                    let own = functions.iter().find(|f| f.name() == own && !f.is_screen());
+                    own.ok_or_else(|| unloaded(name))?.whole(folder)?
+                }
                 None => agentengine_gpu::reflect(&path)?,
             };
             let state = ShaderState::parse(&loaded.source).map_err(|e| {
@@ -1867,8 +1870,8 @@ pub(super) struct Programs {
     pub sealed: bool,
     pub cell_fade: bool,
     sources: HashMap<String, Kind>,
-    /// The surface functions of the game. Each one is anticipated.
-    functions: Arc<[Function]>,
+    /// All of the game. Each surface is anticipated.
+    pub functions: Arc<[Function]>,
     /// General pipelines for things that can appear after a view has loaded.
     anticipated: Vec<String>,
     pub(super) loaded: HashMap<TargetKey, Materials>,
@@ -1879,6 +1882,8 @@ pub(super) struct Programs {
     pub cloud_shadow: Option<RenderPipeline>,
     pub smooth: Option<Arc<super::smooth::Tools>>,
     pub enlarge: Option<Arc<super::enlarge::Tools>>,
+    /// Of all screen functions, for every number of samples.
+    pub screens: Option<Arc<super::screen::Screens>>,
     pub bloom: Option<Arc<super::bloom::Tools>>,
     pub mirrors: Option<Box<super::mirrors::Tools>>,
     pub focus: super::focus::Made,
@@ -1925,6 +1930,7 @@ impl Programs {
             cloud_shadow: self.cloud_shadow.clone(),
             smooth: self.smooth.clone(),
             enlarge: self.enlarge.clone(),
+            screens: self.screens.clone(),
             bloom: self.bloom.clone(),
             mirrors: self.mirrors.clone(),
             focus: self.focus.for_samples(samples),
@@ -1970,6 +1976,7 @@ impl Programs {
         self.cloud_shadow = self.cloud_shadow.take().or(compiled.cloud_shadow);
         self.smooth = self.smooth.take().or(compiled.smooth);
         self.enlarge = self.enlarge.take().or(compiled.enlarge);
+        self.screens = self.screens.take().or(compiled.screens);
         self.bloom = self.bloom.take().or(compiled.bloom);
         self.mirrors = self.mirrors.take().or(compiled.mirrors);
         self.focus.install(compiled.focus);
@@ -1985,6 +1992,7 @@ impl Programs {
             + one(self.cloud_shadow.is_some())
             + 4 * one(self.smooth.is_some())
             + one(self.enlarge.is_some())
+            + self.screens.as_ref().map_or(0, |screens| screens.count())
             + 3 * one(self.bloom.is_some())
             + self.mirrors.as_ref().map_or(0, |tools| tools.count())
             + self.focus.count();
@@ -2028,7 +2036,8 @@ impl Programs {
     /// Those that came since the last target was made. Nobody has to know which ones a scene uses.
     fn anticipate_functions(&mut self, gpu: &Gpu, shaders: &Path) -> Result<()> {
         if !self.sealed {
-            for function in self.functions.clone().iter() {
+            self.screens(gpu, shaders)?;
+            for function in self.functions.clone().iter().filter(|function| !function.is_screen()) {
                 self.anticipate(gpu, shaders, &Function::shader(function.name()))?;
             }
         }
@@ -2141,8 +2150,9 @@ impl Programs {
         let mut out = Self { cell_fade: self.cell_fade, functions: self.functions.clone(), ..Self::default() };
         out.prepare_clouds(gpu, shaders, self.cloud_shadow.is_some())?;
         // A function can be gone since.
-        let is_there =
-            |name: &str| Function::named(name).is_none_or(|own| self.functions.iter().any(|f| f.name() == own));
+        let is_there = |name: &str| {
+            Function::named(name).is_none_or(|own| self.functions.iter().any(|f| f.name() == own && !f.is_screen()))
+        };
         for name in self.anticipated.iter().filter(|name| is_there(name)) {
             out.anticipate(gpu, shaders, name)?;
         }
@@ -2152,6 +2162,7 @@ impl Programs {
         if self.enlarge.is_some() {
             out.enlargement(gpu, shaders)?;
         }
+        out.screens(gpu, shaders)?;
         if self.bloom.is_some() {
             out.bloom(gpu, shaders, &layouts.blur)?;
         }

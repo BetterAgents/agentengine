@@ -88,6 +88,19 @@ why there is no ray scene. Load such a view before `finish_loading`. Without tha
 changes what `lit()` returns also keeps the screen alone. The passes are `ray mirror surface` and `ray mirror`. The
 textures take 8 bytes a pixel for each sample and 8 more, so 83 MB at 1920x1080 with four samples.
 
+### A function over the whole picture
+
+`Function::read` tells a `fn screen(at: Pixel) -> vec3f` from a `fn surface` by its name. Give all of them to
+`set_functions` while loading, and name one in `Environment::screen` with its numbers and the part of the picture that is
+drawn, in points: 1080 of them are the height of the whole. Without a name nothing is drawn, kept or allocated for it.
+
+- It runs inside the view, after the lens and before the smoothing, which takes the steps out of its lines. Enlargement comes
+  later. A picture without a scene calls `Screens::draw` with its own textures.
+- `Pixel::normal` comes from nine depths, on the side where the face goes on. There is no second drawing of the scene. The
+  depth is kept only for a function that reads `depth`, `normal`, `place` or `metres`.
+- At 1920 x 1080 an empty one takes 0.02 ms on an M5 Pro, `outline` 0.36 ms, and 2000 operations of noise 0.55 ms. So
+  `SCREEN_OPERATIONS` is one to two and a half milliseconds there. `near` costs 0.01 ms, and 0.045 ms with depth.
+
 ## Changing a live view
 
 Use `scene[id]` or `get_mut` to change a node. Motion uploads the rows

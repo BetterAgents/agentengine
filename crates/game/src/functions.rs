@@ -1,4 +1,5 @@
-//! The surface functions of a game: `shaders/lava.wgsl` is what `material.shader = "lava"` stands for. The state holds
+//! The functions of a game: `shaders/lava.wgsl` is what `material.shader = "lava"` stands for, and with a `fn screen` in
+//! it what `post_process.shader` does. The state holds
 //! the name and the numbers, and only the picture asks here. All that there are get compiled while a game loads.
 use crate::library::Library;
 use crate::look::{Mapping, Material, Vary, Weathering};
@@ -43,7 +44,7 @@ impl Called {
     pub fn of(look: &Material, library: &Library) -> Option<Self> {
         let name = look.shader.as_ref().filter(|_| conflict(look).is_none())?;
         let all = library.functions();
-        let usual = all.get(name)?.numbers();
+        let usual = all.get(name).filter(|function| !function.is_screen())?.numbers();
         let mut numbers = [0; render::NUMBERS];
         for (number, (name, usual)) in numbers.iter_mut().zip(usual) {
             *number = look.numbers.get(name).unwrap_or(usual).to_bits();
@@ -64,7 +65,7 @@ impl Called {
 fn looks_like_one(text: &str) -> bool {
     let is_whole = text.lines().any(|line| line.trim_start().starts_with("//! pass="));
     let longer = |rest: &str| rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
-    !is_whole && text.split("fn surface").skip(1).any(|rest| !longer(rest))
+    !is_whole && ["fn surface", "fn screen"].iter().any(|entry| text.split(entry).skip(1).any(|rest| !longer(rest)))
 }
 
 /// All that are in the folder, and those of the mods.
@@ -169,6 +170,12 @@ impl Functions {
             return Err(Fault::new(format!("the game has another kind of shader in {FOLDER}/{name}.wgsl"))
                 .fix("give the file another name, and change what names it"));
         }
+        if before.is_some_and(|(_, before)| before.is_screen() != new.is_screen()) {
+            return Err(Fault::new(format!(
+                "`{name}` is for the whole picture in one of two files, and for a material in the other"
+            ))
+            .fix("give the file another name, and change what names it"));
+        }
         let has = |number: &str| new.numbers().iter().any(|(own, _)| own == number);
         // Whatever names the one before can set them.
         if let Some((owner, before)) = before
@@ -196,21 +203,35 @@ impl Functions {
     pub fn mistakes(&self) -> impl Iterator<Item = &Fault> {
         self.faults.values().filter(|(_, is_function)| *is_function).map(|(fault, _)| fault)
     }
-    fn lacks(&self, name: &str) -> Option<Fault> {
+    fn lacks(&self, name: &str, screen: bool) -> Option<Fault> {
         if let Some((fault, _)) = self.faults.get(name) {
             return Some(fault.clone());
         }
-        if self.get(name).is_some() {
-            return None;
+        if let Some(known) = self.get(name) {
+            let (is, fix) = match known.is_screen() {
+                true => (
+                    "the whole picture",
+                    format!("name it in `post_process = {{ shader = \"{name}\" }}` of one entity"),
+                ),
+                false => ("a material", format!("name it in `material.shader`, or write a file with {}", entry(true))),
+            };
+            return (known.is_screen() != screen)
+                .then(|| Fault::new(format!("`{name}` is a shader for {is}")).fix(fix));
         }
-        let fix = match closest(name, self.all.iter().map(Function::name)) {
+        let of_its_kind = self.all.iter().filter(|function| function.is_screen() == screen);
+        let fix = match closest(name, of_its_kind.map(Function::name)) {
             none if none.is_empty() => {
-                format!("write {FOLDER}/{name}.wgsl with `fn surface(at: Point) -> Look`, see `recipes own-surface`")
+                let recipe = if screen { "own-screen" } else { "own-surface" };
+                format!("write {FOLDER}/{name}.wgsl with {}, see `recipes {recipe}`", entry(screen))
             }
             advice => advice,
         };
         Some(Fault::new(format!("there is no shader `{name}`")).fix(fix))
     }
+}
+
+fn entry(screen: bool) -> &'static str {
+    if screen { "`fn screen(at: Pixel) -> vec3f`" } else { "`fn surface(at: Point) -> Look`" }
 }
 
 /// For the player too, who cannot change the mod. `taken` says how many places each mod has.
@@ -278,12 +299,25 @@ pub(crate) fn fault(look: &Material, sways: bool, library: &Library) -> Option<F
         return Some(Fault::new(format!("`{field}` cannot go together with `shader`")).fix(fix));
     }
     let all = library.functions();
-    let lacks = all.lacks(name);
+    let lacks = all.lacks(name, false);
     if lacks.is_some() {
         return lacks;
     }
-    let known = all.get(name)?.numbers();
-    let other = look.numbers.keys().find(|number| known.iter().all(|(name, _)| name != *number))?;
+    unknown(all.get(name)?, &look.numbers)
+}
+/// Why a picture does not have the function that it names.
+pub(crate) fn screen_fault(own: &crate::PostProcess, library: &Library) -> Option<Fault> {
+    let Some(name) = &own.shader else {
+        let fix = "name the function with `shader`, or leave out `numbers`";
+        return (!own.numbers.is_empty()).then(|| Fault::new("`numbers` without a `shader`").fix(fix));
+    };
+    let all = library.functions();
+    all.lacks(name, true).or_else(|| unknown(all.get(name)?, &own.numbers))
+}
+/// A number that the function does not have.
+fn unknown(function: &Function, numbers: &BTreeMap<String, f32>) -> Option<Fault> {
+    let (name, known) = (function.name(), function.numbers());
+    let other = numbers.keys().find(|number| known.iter().all(|(name, _)| name != *number))?;
     let names: Vec<_> = known.iter().map(|(name, _)| name.as_str()).collect();
     let fix = match closest(other, names.iter().copied()) {
         none if none.is_empty() => {
