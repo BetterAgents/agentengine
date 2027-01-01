@@ -82,7 +82,7 @@ impl NavMesh {
         islands.sort_by(|a, b| b.total_cmp(a));
         View {
             settings: self.settings_now(),
-            pieces: self.pieces.iter().map(|(name, p)| (name.clone(), piece(p))).collect(),
+            pieces: self.pieces().iter().map(|(name, p)| (name.clone(), piece(p))).collect(),
             links: self.links().clone(),
             version: self.version,
             tiles: self.tiles.len(),
@@ -142,12 +142,12 @@ impl Reflect for NavMesh {
         };
         let mut parts: Vec<(&str, Value)> = vec![
             ("settings", self.settings.to_save()),
-            ("pieces", self.pieces.to_save()),
+            ("pieces", self.pieces().to_save()),
             ("links", links),
             ("version", self.version.into()),
         ];
         let grounds =
-            self.pieces.iter().filter_map(|(name, piece)| Some((name.clone(), piece.grid.as_ref()?.to_save())));
+            self.pieces().iter().filter_map(|(name, piece)| Some((name.clone(), piece.grid.as_ref()?.to_save())));
         let grounds: Map<_, _> = grounds.collect();
         if !grounds.is_empty() {
             parts.push(("grounds", grounds.into()));
@@ -174,7 +174,7 @@ impl Reflect for NavMesh {
     }
     /// Each polygon and each piece is looked at to show it.
     fn more_bytes(&self, _: Cost) -> usize {
-        8 * self.polygon_count() + 64 * self.pieces.len()
+        8 * self.polygon_count() + 64 * self.pieces().len()
     }
     fn is_cheap(&self, key: &str) -> bool {
         ["settings", "links", "version"].contains(&key)

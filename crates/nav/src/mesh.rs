@@ -4,6 +4,7 @@ mod graph;
 mod heights;
 mod outline;
 mod piece;
+mod pieces;
 mod query;
 mod reflect;
 mod regions;
@@ -24,6 +25,7 @@ use agentengine_core::math::real;
 use agentengine_core::{Fault, Result, Vec3, jobs};
 use agentengine_reflect::{Reflect, StateHash};
 use piece::{BLOCKED, GROUND};
+use pieces::{Bounds, Pieces};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tile::{Part, Plan, Tile};
@@ -133,7 +135,7 @@ struct Joint {
 #[derive(Clone, Debug)]
 pub struct NavMesh {
     settings: NavSettings,
-    pieces: Arc<BTreeMap<String, Piece>>,
+    pieces: Arc<Pieces>,
     links: Arc<BTreeMap<String, Link>>,
     stream: Option<Arc<Stream>>,
     version: u64,
@@ -267,7 +269,7 @@ impl NavMesh {
         mesh.put_all(pieces.into_iter().map(|(name, piece)| (name, Some(piece))))?;
         mesh.version = 0;
         mesh.finish();
-        if mesh.polygon_count() == 0 && !mesh.pieces.is_empty() {
+        if mesh.polygon_count() == 0 && !mesh.pieces().is_empty() {
             return Err(mesh.nothing());
         }
         Ok(mesh)
@@ -276,7 +278,7 @@ impl NavMesh {
     /// Why no polygon has come out.
     fn nothing(&self) -> Fault {
         let (mut up, mut down, mut steep) = (0, 0, 0);
-        for [a, b, c] in self.pieces.values().filter(|piece| !piece.zone).flat_map(Piece::each_triangle) {
+        for [a, b, c] in self.pieces().values().filter(|piece| !piece.zone).flat_map(Piece::each_triangle) {
             let normal = (b - a).cross(c - a).normalized();
             match normal.y {
                 y if y >= self.plan.body.upright => up += 1,
@@ -298,7 +300,7 @@ impl NavMesh {
         &self.settings
     }
     pub fn pieces(&self) -> &BTreeMap<String, Piece> {
-        &self.pieces
+        self.pieces.all()
     }
     pub fn links(&self) -> &BTreeMap<String, Link> {
         &self.links
@@ -321,7 +323,7 @@ impl NavMesh {
     }
     /// Take a piece away. `false` if there is none of this name.
     pub fn remove(&mut self, name: &str) -> bool {
-        self.pieces.contains_key(name) && self.put_all([(name, None)]).is_ok()
+        self.pieces().contains_key(name) && self.put_all([(name, None)]).is_ok()
     }
 
     /// Change many pieces at once, which builds each tile only once. `None` takes one away.
@@ -334,23 +336,27 @@ impl NavMesh {
         for (name, piece) in &changes {
             piece.as_ref().map_or(Ok(()), |piece| piece.check(name))?;
         }
-        let mut pieces = self.pieces().clone();
+        // Only copied if somebody else has the same pieces, such as a copy of the whole state.
+        let pieces = Arc::make_mut(&mut self.pieces);
         // Where something has changed, before and after.
         let mut touched = Vec::new();
+        let mut before = Vec::with_capacity(changes.len());
         for (name, piece) in changes {
-            let old = match piece {
-                Some(piece) => {
-                    touched.extend(piece.bounds());
-                    pieces.insert(name, piece)
-                }
-                None => pieces.remove(&name),
-            };
-            touched.extend(old.and_then(|old| old.bounds()));
+            touched.extend(pieces.bounds(&name));
+            let old = pieces.set(&name, piece);
+            touched.extend(pieces.bounds(&name));
+            before.push((name, old));
         }
-        let (low, count) = self.extent(&pieces)?;
-        let areas = self.names(&pieces)?;
-
-        self.pieces = Arc::new(pieces);
+        let space = self.extent().and_then(|space| Ok((space, self.names(self.pieces())?)));
+        let ((low, count), areas) = match space {
+            Ok(space) => space,
+            Err(fault) => {
+                // Nothing has happened.
+                let pieces = Arc::make_mut(&mut self.pieces);
+                before.into_iter().rev().for_each(|(name, old)| drop(pieces.set(&name, old)));
+                return Err(fault);
+            }
+        };
         self.version = self.version.wrapping_add(1);
         let areas_before = std::mem::replace(&mut self.areas, areas);
         if areas_before != self.areas {
@@ -404,7 +410,7 @@ impl NavMesh {
     }
 
     fn rebuild(&mut self, again: &[usize]) {
-        let parts = self.parts(again, self.pieces.values());
+        let parts = self.parts(again, self.pieces.with_bounds().map(|(_, piece, bounds)| (piece, bounds)));
         self.rebuild_parts(again, &parts);
     }
 
@@ -425,11 +431,11 @@ impl NavMesh {
     }
 
     /// The tiles that cover all pieces.
-    fn extent(&self, pieces: &BTreeMap<String, Piece>) -> Result<((i32, i32), (i32, i32))> {
+    fn extent(&self) -> Result<((i32, i32), (i32, i32))> {
         let mut all: Option<(Vec3, Vec3)> = None;
         let mut widest = ("", 0f32);
-        for (name, piece) in pieces.iter().filter(|(_, piece)| !piece.zone) {
-            let Some((low, high)) = piece.bounds() else { continue };
+        for (name, _, bounds) in self.pieces.with_bounds().filter(|(_, piece, _)| !piece.zone) {
+            let Some((low, high)) = bounds else { continue };
             let far = [low, high].map(|v| v.x.abs().max(v.z.abs()));
             if far[0].max(far[1]) >= widest.1 {
                 widest = (name, far[0].max(far[1]));
@@ -475,7 +481,7 @@ impl NavMesh {
     }
 
     /// What lies in each of these tiles.
-    fn parts<'a>(&self, tiles: &[usize], pieces: impl Iterator<Item = &'a Piece>) -> Vec<Vec<Part>> {
+    fn parts<'a>(&self, tiles: &[usize], pieces: impl Iterator<Item = (&'a Piece, Bounds)>) -> Vec<Vec<Part>> {
         let mut parts: Vec<Vec<Part>> = tiles.iter().map(|_| Vec::new()).collect();
         let mut wanted = vec![usize::MAX; self.tiles.len()];
         tiles.iter().enumerate().for_each(|(i, tile)| wanted[*tile] = i);
@@ -490,8 +496,8 @@ impl NavMesh {
             let count = self.count.0;
             (z0..=z1).flat_map(move |z| (x0..=x1).map(move |x| (z * count + x) as usize))
         };
-        for piece in pieces {
-            let Some((low, high)) = piece.bounds() else { continue };
+        for (piece, bounds) in pieces {
+            let Some((low, high)) = bounds else { continue };
             let area = self.area(&piece.area);
             let mut near = within(low, high).map(|tile| wanted[tile]).filter(|i| *i != usize::MAX).peekable();
             if near.peek().is_none() {
@@ -604,7 +610,6 @@ impl NavMesh {
         let mut hash = StateHash::new();
         self.settings.hash_state(&mut hash);
         self.pieces.hash_state(&mut hash);
-        self.pieces.values().filter_map(|piece| piece.grid.as_ref()).for_each(|grid| grid.hash_state(&mut hash));
         self.links.hash_state(&mut hash);
         if let Some(stream) = &self.stream {
             stream.hash(&mut hash);

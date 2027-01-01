@@ -20,7 +20,7 @@ fn ground_without_a_map_keeps_its_hash_and_height_bits() {
     for _ in 0..20 {
         navigate(&mut world, &mesh, 1. / 60.);
     }
-    assert_eq!(state_hash(&mesh), 0xf0d8_bf24_e271_4b9b);
+    assert_eq!(state_hash(&mesh), 0x3615_29aa_eb4f_fd7f);
     assert_eq!(state_hash(&world), 0x376a_42a6_9a5e_4b32);
     assert_eq!(state_hash(&mesh.path(a, b).unwrap()), 0xbd18_5871_d7be_911f);
     let mut hash = agentengine_reflect::StateHash::new();

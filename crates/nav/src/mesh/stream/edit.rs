@@ -3,9 +3,11 @@
 mod tests;
 
 use super::{Batch, Cell, Link, NavMesh, Piece, PreparedTiles, Stream, Tile, Tiles, check_link};
-use agentengine_core::{Fault, Result, jobs};
+use agentengine_core::{Fault, Result, Vec3, jobs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+use crate::mesh::pieces::{Bounds, Pieces};
 
 #[derive(Debug)]
 pub(super) struct Edited {
@@ -50,12 +52,8 @@ impl Stream {
     }
 
     /// A change of prefix, here or next door, costs no rasterisation.
-    pub(super) fn refresh_edits(
-        &mut self,
-        pieces: &BTreeMap<String, Piece>,
-        refresh: impl Fn(Cell, &Batch) -> Refresh,
-    ) -> Result<()> {
-        if pieces.is_empty() && self.removed.is_empty() {
+    pub(super) fn refresh_edits(&mut self, pieces: &Pieces, refresh: impl Fn(Cell, &Batch) -> Refresh) -> Result<()> {
+        if pieces.all().is_empty() && self.removed.is_empty() {
             self.edited.clear();
             return Ok(());
         }
@@ -90,7 +88,7 @@ impl Stream {
         &self,
         cell: Cell,
         base: &Batch,
-        pieces: &BTreeMap<String, Piece>,
+        pieces: &Pieces,
         previous: Option<(&Edited, BTreeSet<usize>)>,
     ) -> Result<Option<Edited>> {
         let ([x, z], [right, back]) = self.layout.span(cell)?;
@@ -104,19 +102,21 @@ impl Stream {
         };
         // All tiles that still differ from the prepared ground, even outside this change.
         let mut dirty = BTreeSet::new();
-        let mut touch = |piece: &Piece| work.tile_bounds(piece).is_some_and(|bounds| base.touch(bounds, &mut dirty));
+        let mut touch = |bounds: Bounds| bounds.is_some_and(|bounds| base.touch(work.tile_range(bounds), &mut dirty));
         // Both ends of a move matter, even when the piece now lies outside its old cell.
-        for name in self.removed.iter().chain(pieces.keys()) {
-            if let Some(before) = base.pieces.get(name) {
-                touch(before);
-            }
+        for name in self.removed.iter().chain(pieces.all().keys()) {
+            touch(base.pieces.bounds(name));
         }
-        let mut used: BTreeMap<_, _> = pieces.iter().filter(|(_, piece)| touch(piece)).collect();
+        let mut used: BTreeMap<_, _> = pieces
+            .with_bounds()
+            .filter(|(.., bounds)| touch(*bounds))
+            .map(|(name, piece, bounds)| (name, (piece, bounds)))
+            .collect();
         if dirty.is_empty() {
             return Ok(None);
         }
         // Leave the worker's area numbers intact on every unchanged tile.
-        let names = work.areas.iter().chain(used.values().map(|piece| &piece.area));
+        let names = work.areas.iter().chain(used.values().map(|(piece, _)| &piece.area));
         for name in NavMesh::area_names(names)? {
             if !work.areas.contains(&name) {
                 work.areas.push(name);
@@ -126,13 +126,13 @@ impl Stream {
             // A new name can shift the numbers of other live areas. Numbers break ties
             // on coincident surfaces, so revisit their inputs even where covered.
             if old.areas != work.areas {
-                for piece in used.values() {
+                for (piece, bounds) in used.values() {
                     let area = work.area(&piece.area) as usize;
                     if area >= base.areas.len()
                         && old.areas.get(area) != Some(&piece.area)
-                        && let Some(bounds) = work.tile_bounds(piece)
+                        && let Some(bounds) = bounds
                     {
-                        base.touch(bounds, &mut changed);
+                        base.touch(work.tile_range(*bounds), &mut changed);
                     }
                 }
             }
@@ -149,7 +149,10 @@ impl Stream {
         };
         if !again.is_empty() {
             used.extend(
-                base.pieces.iter().filter(|(name, _)| !pieces.contains_key(*name) && !self.removed.contains(*name)),
+                base.pieces
+                    .with_bounds()
+                    .filter(|(name, ..)| !pieces.all().contains_key(*name) && !self.removed.contains(*name))
+                    .map(|(name, piece, bounds)| (name, (piece, bounds))),
             );
             let parts = work.parts(&again, used.into_values());
             work.rebuild_parts(&again, &parts);
@@ -180,6 +183,7 @@ impl Stream {
             }
         }
         self.check_edits(&pieces)?;
+        let pieces = Pieces::from(pieces);
         self.refresh_edits(&pieces, |_, _| Refresh::Rebuild)?;
         let mut mesh = NavMesh {
             plan: self.layout.plan,
@@ -209,9 +213,8 @@ impl Stream {
 }
 
 impl NavMesh {
-    fn tile_bounds(&self, piece: &Piece) -> Option<TileBounds> {
-        let (low, high) = piece.bounds()?;
-        Some((self.tile_at(low, 1), self.tile_at(high, -1)))
+    fn tile_range(&self, (low, high): (Vec3, Vec3)) -> TileBounds {
+        (self.tile_at(low, 1), self.tile_at(high, -1))
     }
 
     /// Apply live edits to a named [`stream`](Self::stream) together. A piece replaces
@@ -238,14 +241,10 @@ impl NavMesh {
         stream.costs = costs;
         let mut pieces = self.pieces.clone();
         for (name, piece) in changes {
-            if let Some(piece) = piece {
-                piece.check(&name)?;
-                Arc::make_mut(&mut pieces).insert(name, piece);
-            } else {
-                Arc::make_mut(&mut pieces).remove(&name);
-            }
+            piece.as_ref().map_or(Ok(()), |piece| piece.check(&name))?;
+            Arc::make_mut(&mut pieces).set(&name, piece);
         }
-        stream.check_edits(&pieces)?;
+        stream.check_edits(pieces.all())?;
         let mut links = self.links.clone();
         for (name, link) in edits {
             if let Some(link) = link {
@@ -260,15 +259,15 @@ impl NavMesh {
             // becomes hidden or visible, wherever a batch has kept it in its margin.
             let bounds: Vec<_> = changed
                 .iter()
-                .flat_map(|name| [self.pieces.get(name), pieces.get(name)])
+                .flat_map(|name| [self.pieces.bounds(name), pieces.bounds(name)])
                 .flatten()
-                .filter_map(|piece| self.tile_bounds(piece))
+                .map(|bounds| self.tile_range(bounds))
                 .collect();
             let prepared: Vec<_> = changed
                 .iter()
                 .filter(|name| {
-                    let was_hidden = old.removed.contains(*name) || self.pieces.contains_key(*name);
-                    let hidden = stream.removed.contains(*name) || pieces.contains_key(*name);
+                    let was_hidden = old.removed.contains(*name) || self.pieces().contains_key(*name);
+                    let hidden = stream.removed.contains(*name) || pieces.all().contains_key(*name);
                     was_hidden != hidden
                 })
                 .collect();
@@ -278,7 +277,7 @@ impl NavMesh {
                     batch.touch(range, &mut tiles);
                 }
                 for name in &prepared {
-                    if let Some(range) = batch.pieces.get(*name).and_then(|piece| self.tile_bounds(piece)) {
+                    if let Some(range) = batch.pieces.bounds(name).map(|bounds| self.tile_range(bounds)) {
                         batch.touch(range, &mut tiles);
                     }
                 }

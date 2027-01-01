@@ -90,7 +90,7 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 |---|---|
 | a path on a grid of 512x512 cells, one fifth blocked | 0.5 ms, in rooms with costs 3.1 ms |
 | a flow field for that grid; where one gets in 20 moves | 8 ms; 0.1 ms |
-| a mesh of 200x200 m from 100,000 triangles; one crate more | 25 ms; 5 ms |
+| a mesh of 200x200 m from 100,000 triangles; one crate more | 21 ms; 1.9 ms |
 | 1,000 paths of 105 m across it | 21 ms |
 | a tick with 1,000 walkers on one thread. In a window several can [share](../core/src/jobs/team.rs) it | 2.7 ms |
 
