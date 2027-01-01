@@ -24,6 +24,7 @@ mod skill;
 mod tests;
 mod values;
 pub(crate) mod watch;
+mod why;
 
 use crate::base::Base;
 use crate::brief;
@@ -625,6 +626,9 @@ fn runs<G: Game>(
             }
         }
     })?;
+    if let Some(fault) = shared.wrong.lock().ok().and_then(|mut wrong| wrong.take()) {
+        return Err(fault);
+    }
     let mut all: Vec<Run> = all.into_iter().flatten().collect();
     all.sort_by_key(|run| (run.skill, run.seed));
     Ok(all)

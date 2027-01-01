@@ -33,6 +33,8 @@ pub use now::{Asked, Cue, Now, place_of};
 pub(crate) use now::{Sounding, duration};
 pub use parts::{Change, Echo, EchoMode, Hearing, Music, Room, SoundSource, Sounds, Surface};
 pub use score::{FOLDER as MUSIC, Piece, has_music, has_stinger, mistakes, read};
+#[cfg(not(feature = "packaged"))]
+pub(crate) use space::each as each_in;
 pub use space::{Around, hit_in, wall_in};
 pub use speaker::Speaker;
 #[cfg(feature = "mods")]

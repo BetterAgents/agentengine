@@ -574,6 +574,7 @@ fn bot<G: Game>(host: &mut Host<G>, mut ask: Value, ms: Option<u64>) -> Value {
 }
 
 mod cells;
+mod tricks;
 
 #[test]
 fn a_bot_plays_on_in_a_game_that_runs() {

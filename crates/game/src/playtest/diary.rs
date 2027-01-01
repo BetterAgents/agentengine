@@ -8,6 +8,7 @@ use super::player::Who;
 use super::report::{clock, number};
 use super::rules::Rules;
 use super::sense::{Code, Eyes, Facts, Id, Paths, get};
+use super::why::{self, Stands};
 use super::{HashMap, HashSet};
 use crate::any::AnyGame;
 use crate::bot::{Said, position};
@@ -117,7 +118,9 @@ impl Line {
             _ if long >= 1. => format!(", {} times in {long:.0} s", self.times),
             times => format!(", {times} times"),
         };
+        let why = if self.text.is_empty() { String::new() } else { format!(": {}", self.text) };
         match self.kind {
+            Kind::Hurt if !self.text.is_empty() => format!("hurt by {by}{times}, {}", self.text),
             Kind::Hurt => format!("hurt by {by}{times}"),
             // It heals a little in each tick.
             Kind::Healed if long >= 1. => format!("healed by {by} in {long:.0} s"),
@@ -126,9 +129,9 @@ impl Line {
             Kind::Value | Kind::Score | Kind::Progress => {
                 format!("{name} {} -> {}", number(self.from), number(self.to))
             }
-            Kind::Stuck => format!("no further for {long:.0} s"),
-            Kind::Idle if name.is_empty() => format!("does nothing for {long:.0} s"),
-            Kind::Idle => format!("only holds {name} for {long:.0} s"),
+            Kind::Stuck => format!("no further for {long:.0} s{why}"),
+            Kind::Idle if name.is_empty() => format!("does nothing for {long:.0} s{why}"),
+            Kind::Idle => format!("only holds {name} for {long:.0} s{why}"),
             _ => format!("{}{times}", self.text),
         }
     }
@@ -228,6 +231,10 @@ pub struct Diary {
     flows: HashSet<String>,
     /// What the hands do from a tick on, until they do something else: the keys that they hold. `None` is more than that.
     hands: Vec<(u32, Option<String>)>,
+    /// Where somebody stood for long, and why.
+    stands: Stands,
+    /// What was there at each tick at which the player was hurt.
+    hurt: HashMap<u32, String>,
     lines: Vec<Line>,
 }
 
@@ -269,6 +276,8 @@ impl Diary {
             health: HashMap::default(),
             flows: HashSet::default(),
             hands: Vec::new(),
+            stands: Stands::default(),
+            hurt: HashMap::default(),
             lines: Vec::new(),
         }
     }
@@ -279,6 +288,15 @@ impl Diary {
         let what = (!is_more).then(|| one.held.join(", "));
         if self.hands.last().is_none_or(|(_, last)| *last != what) {
             self.hands.push((self.looks.len() as u32, what));
+        }
+        if let Some(name) = &one.trick {
+            let tick = self.looks.len() as u32;
+            self.lines.push(Line::new(
+                tick,
+                self.looks.last().and_then(|look| look.at),
+                Kind::Event,
+                format!("does `{name}`"),
+            ));
         }
     }
 
@@ -303,11 +321,25 @@ impl Diary {
             });
             numbers[i] = value;
         }
-        self.looks.push(Look { at, numbers });
+        let last = self.looks.last().map(|look| &look.numbers);
 
+        let me = said.player.or_else(|| self.who.as_ref()?.entity(game.world()?));
+        let from = self.at(tick.saturating_sub(31));
+        let own = &self.eyes.own;
+        let by = |at: Vec3| why::killer(game, own, me, from, at);
         if said.deaths > self.said.deaths && self.said.deaths.is_some() {
-            self.lines.push(Line::new(tick, before.or(at), Kind::Death, "dies"));
+            let by = before.or(at).and_then(by).map_or(String::new(), |by| format!(", {by}"));
+            self.lines.push(Line::new(tick, before.or(at), Kind::Death, format!("dies{by}")));
         }
+        let less = |(i, now): (usize, &f64)| {
+            is_health(&self.names[i]) && last.is_some_and(|last| last.get(i).is_some_and(|old| now < old))
+        };
+        let is_hurt = numbers.iter().enumerate().any(less);
+        if let Some(by) = at.filter(|_| is_hurt).and_then(by) {
+            self.hurt.insert(tick, by.kind());
+        }
+        self.looks.push(Look { at, numbers });
+        self.stands.look(tick, at, || why::goal(game, at?), || why::stands(game, me, at?));
         for text in said.tells.iter().filter(|text| !self.said.tells.contains(text)) {
             self.lines.push(Line::new(tick, at, Kind::Told, text.clone()));
         }
@@ -317,7 +349,6 @@ impl Diary {
             }
         }
         if let Some(world) = game.world() {
-            let me = said.player.or_else(|| self.who.as_ref()?.entity(world));
             self.things(world, tick);
             // The game tells the health of its player itself, in most games.
             let is_told = said.values.keys().any(|name| is_health(name));
@@ -509,7 +540,8 @@ impl Diary {
                     "progress" => Kind::Progress,
                     _ => Kind::Value,
                 };
-                self.lines.push(Line::new(tick, self.at(tick), kind, "").about(&name, from, to));
+                let by = self.hurt.get(&tick).filter(|_| kind == Kind::Hurt).cloned().unwrap_or_default();
+                self.lines.push(Line::new(tick, self.at(tick), kind, by).about(&name, from, to));
             }
         }
         all
@@ -651,8 +683,9 @@ impl Diary {
                 }
                 next += 1;
             }
-            let (tick, until) = (from(i), from(last + 1) - 1);
-            if let Some(what) = what.as_ref().filter(|_| until - tick >= STILL) {
+            // The last keys can go down after the end, and nobody has looked at that.
+            let (tick, until) = (from(i), from(last + 1).saturating_sub(1));
+            if let Some(what) = what.as_ref().filter(|_| until.saturating_sub(tick) >= STILL) {
                 let at = self.at(tick);
                 let stays = |look: &Look| at.zip(look.at).is_none_or(|(a, b)| a.distance_to(b) <= near.max(0.05));
                 if self.looks[tick as usize..=until as usize].iter().all(stays) {
@@ -696,6 +729,22 @@ impl Diary {
         self.lines.extend(found);
     }
 
+    /// Why it stood, at the lines that tell it. Where it wanted to go on and could not, a line of its own comes sooner.
+    fn reasons(&mut self) {
+        for stood in std::mem::take(&mut self.stands.all) {
+            let both = |line: &&mut Line| {
+                matches!(line.kind, Kind::Stuck | Kind::Idle) && line.tick < stood.until && stood.tick < line.until
+            };
+            let known: Vec<&mut Line> = self.lines.iter_mut().filter(both).collect();
+            if known.is_empty() && stood.is_fault() {
+                let line = Line::new(stood.tick, Some(stood.at), Kind::Stuck, stood.why.text);
+                self.lines.push(Line { until: stood.until, ..line });
+            } else {
+                known.into_iter().for_each(|line| line.text.clone_from(&stood.why.text));
+            }
+        }
+    }
+
     /// The whole diary. `end` is how it ended.
     pub fn finish(mut self, end: String, most: usize) -> Told {
         let last = self.looks.len().saturating_sub(1) as u32;
@@ -704,6 +753,7 @@ impl Diary {
         self.comings();
         self.idle();
         self.stuck();
+        self.reasons();
         let mut lines = std::mem::take(&mut self.lines);
         lines.sort_by_key(|line| (line.tick, line.kind));
         // The end says it already.
@@ -713,6 +763,16 @@ impl Diary {
         let others: HashSet<u32> = lines.iter().filter(|line| !line.kind.is_number()).map(|line| line.tick).collect();
         lines.retain(|line| !line.kind.is_number() || !others.contains(&line.tick));
         let mut lines = together(lines);
+        // The same reason again is soon told.
+        let mut reasons: HashMap<String, u32> = HashMap::default();
+        for line in
+            lines.iter_mut().filter(|line| matches!(line.kind, Kind::Stuck | Kind::Idle) && !line.text.is_empty())
+        {
+            let first = *reasons.entry(line.text.clone()).or_insert(line.tick);
+            if first < line.tick {
+                line.text = format!("as at tick {}", self.begins + u64::from(first));
+            }
+        }
         let mut left: Vec<(Kind, usize)> = Vec::new();
         // What the game writes again and again, such as that it has saved, is no news.
         let (mut told, before) = (HashMap::<String, usize>::default(), lines.len());
@@ -862,7 +922,8 @@ impl Told {
 
     /// Whether the player never came away from the start, and nothing else happened either.
     pub fn is_empty(&self) -> bool {
-        self.lines.iter().all(|line| matches!(line.kind, Kind::End | Kind::Stuck | Kind::Idle))
+        let is_silent = |line: &Line| matches!(line.kind, Kind::Stuck | Kind::Idle) && line.text.is_empty();
+        self.lines.iter().all(|line| line.kind == Kind::End || is_silent(line))
     }
     /// Whether there is nothing at all to tell.
     pub fn is_quiet(&self) -> bool {

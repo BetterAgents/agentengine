@@ -188,7 +188,9 @@ fn private_components_and_requests_use_the_same_live_protocol() -> Result {
     super::live::wait(|| {
         host.step()?;
         guest.step()?;
-        Ok((!guest.game().flashes.is_empty()).then_some(()))
+        // The refusal can come in a later packet than what the other request has done.
+        let answered = [yes, no].iter().all(|id| guest.connection.receipt(*id) != Some(Receipt::Pending));
+        Ok((answered && !guest.game().flashes.is_empty()).then_some(()))
     })?;
     assert_eq!(guest.connection.receipt(yes), Some(Receipt::Admitted));
     assert_eq!(guest.connection.receipt(no), Some(Receipt::Refused));
