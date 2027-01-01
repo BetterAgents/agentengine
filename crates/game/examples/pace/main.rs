@@ -44,6 +44,11 @@ const WITH: &[(&str, fn(&mut World))] = &[
         let sky = sky(world);
         (sky.tone, sky.bloom, sky.halation) = (Some(Tone::Agx), 0.3, 0.5);
     }),
+    // Somebody digs and builds in every tick, see `dig`.
+    ("dig", |world| {
+        let ground = add(world, "hills", Vec3::new(-32., 0., -74.), hills());
+        world.with(ground, Solid {});
+    }),
     // All that the last step can do.
     ("film", |world| {
         let sky = sky(world);
@@ -94,6 +99,48 @@ fn lamp(world: &mut World, i: u32) {
     let at = around(f64::from(i) * 137.5, 6.) + Vec3::UP * 2.2;
     let lamp = add(world, &format!("lamp {i}"), at, Light::lamp(Color::rgb(1., 0.7, 0.4), 2., 8.));
     world.with(lamp, Mesh::ball(0.12)).with(lamp, Material::glowing(Color::rgb(1., 0.8, 0.5), 3.));
+}
+
+/// Blocks with caves below, in four kinds with a look of their own.
+fn hills() -> Blocks {
+    let mut blocks = Blocks::default();
+    for (i, kind) in ["stone", "earth", "ore"].into_iter().enumerate() {
+        let shade = 0.35 + 0.15 * i as f64;
+        let look = Material::color(Color::rgb(shade, 0.4, 0.3)).texture("grid", 1. + i as f32);
+        blocks.kinds.insert(kind.into(), look);
+    }
+    blocks.kinds.insert("grass".into(), Material::color(Color::rgb(0.35, 0.6, 0.3)));
+    let wave = |at: i32, length: f64| real::sin(f64::from(at) / length);
+    for (x, z) in (0..64).flat_map(|x| (0..40).map(move |z| (x, z))) {
+        let top = (14. + 5. * wave(x, 7.) + 4. * wave(z, 5.)) as i32;
+        for y in (0..=top).filter(|y| *y < 2 || wave(x + y, 3.) + wave(z - y, 4.) + wave(*y, 2.) < 1.7) {
+            let inside = if (x * 7 + y * 5 + z * 3) % 19 == 0 { "ore" } else { "stone" };
+            let kind = if y == top {
+                "grass"
+            } else if y > top - 3 {
+                "earth"
+            } else {
+                inside
+            };
+            blocks.set([x, y, z], kind);
+        }
+    }
+    blocks
+}
+/// Dig the top block of a column in one tick and lay it again in the next, then go on to a column far away. So the hills
+/// stay as they are, however long it runs.
+fn dig(world: &mut World, physics: &Physics, tick: u64) {
+    let Some((ground, _)) = world.first::<Blocks>() else { return };
+    let corner = world.global(ground).origin;
+    // All 64 x 40 columns, each once, before the first comes again.
+    let column = tick / 2 * 1031 % 2560;
+    let at = corner + Vec3::new((column % 64) as f32 + 0.5, 40., (column / 64) as f32 + 0.5);
+    let hit = physics.ray(at, Vec3::DOWN, 60., &Filter::all().still());
+    match hit.and_then(|hit| Block::hit(world, &hit)) {
+        Some(block) if tick.is_multiple_of(2) => _ = block.dig(world),
+        Some(block) => _ = block.build(world, "grass"),
+        None => {}
+    }
 }
 
 impl Game for Camp {
@@ -154,6 +201,7 @@ impl Game for Camp {
             let up = 0.4 + 0.2 * real::sin(step.time * 3. + i as f64);
             self.world.get_mut::<Transform>(*one).into_iter().for_each(|place| place.position.y = up as f32);
         }
+        dig(&mut self.world, &self.physics, step.tick.0);
         step.physics(&mut self.world, &mut self.physics);
         // It moves, so that nothing can be kept from the picture before.
         let from = Vec3::new(real::sin(step.time * 0.5) as f32 * 2., 4.2, 9.);

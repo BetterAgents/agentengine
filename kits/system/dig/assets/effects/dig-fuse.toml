@@ -1,0 +1,38 @@
+about = "The fuse of a charge: a small flare that spits sparks and leaves smoke."
+loop = true
+
+[emitters.flare]
+rate = 26
+speed = 0
+lifetime = 0.07
+size = { value = [0.1, 0.2], over_life = [[0, 1], [1, 0.4]] }
+color = "#ffd890"
+angle = [0, 360]
+texture = "flare"
+blend = "add"
+soft = 0
+
+[emitters.sparks]
+rate = 60
+shape = { cone = { angle = 50 } }
+direction = [0, 1, 0]
+lifetime = [0.15, 0.35]
+speed = [0.8, 2.4]
+gravity = 6
+size = [0.01, 0.025]
+color = "#ffc060"
+blend = "add"
+texture = "spark"
+soft = 0
+
+[emitters.smoke]
+rate = 14
+direction = [0, 1, 0]
+lifetime = [0.5, 1]
+speed = [0.3, 0.7]
+size = { value = [0.06, 0.1], over_life = [0.6, 2] }
+color = "#b0aca6"
+alpha = { value = 0.35, over_life = [[0, 1], [1, 0]] }
+angle = [0, 360]
+texture = "smoke"
+lit = true

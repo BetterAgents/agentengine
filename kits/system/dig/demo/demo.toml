@@ -1,0 +1,43 @@
+# The entrance of a mine in a hill of blocks. The ground itself comes from demo.rs.
+[entities.sky]
+prefab = "light-day"
+sky.sun = [38, 200]
+sky.fog = 90
+sky.shadow_quality = "medium"                              # Else the sun glints on rock below the ground.
+[entities.camera]
+prefab = "camera-eyes"
+rig.target = "hero"
+parts.hands = { prefab = "hands/rogue", at = [0.16, -1.44, -0.42], hands = {} }
+parts.lamp = { at = [0, 0.1, 0], light = { color = "#ffd9a0", energy = 1.6, range = 9 } }
+
+[entities.hero]
+prefab = "rogue"
+at = [0.5, 0, 9.5]
+remove = ["parts.dagger", "parts.second"]
+parts.tool = { prefab = "tools/pickaxe", transform.scale = [0.8, 0.8, 0.8] }
+first_person = { player = true }
+digger = { player = true, tools = { pick = 1 }, bag = { stone = 24, planks = 40, torch-stone = 6 }, chosen = "planks" }
+
+[entities.ground]
+solid = {}
+surface = "stone"
+blocks.cells = [{ at = [-16, -4, -16], size = [32, 4, 32], kind = "stone" }]
+[entities.ground.blocks.kinds]
+grass = { like = "lawn" }
+earth = { like = "dirt" }
+stone = { like = "rock", color = "#c8ccd4", normal_strength = 0.4, roughness = 0.95 }
+coal = { like = "rock", color = "#4a4a52", normal_strength = 0.4 }
+gold = { like = "rock", color = "#ffcf5a", normal_strength = 0.4, metallic = 0.7, roughness = 0.35 }
+bedrock = { like = "rock", color = "#2c2a30", normal_strength = 0.4 }
+planks = { like = "planks" }
+torch-stone = { color = "#ffb45a", emission = "#ff9a3c", energy = 1.6 }
+[entities.ground.blocks.sides]
+grass = { like = "dirt" }
+[entities.ground.hardness.kinds]
+grass = { seconds = 0.35, crumbs = "#8a6244", picture = "textures/dirt/color.webp" }
+earth = { seconds = 0.35, crumbs = "#8a6244", picture = "textures/dirt/color.webp", gives = "earth" }
+stone = { seconds = 0.9, tool = "pick", bare = 0.15, sound = "mine", crumbs = "#9a9ca4", picture = "textures/rock/color.webp" }
+coal = { seconds = 1.1, tool = "pick", sound = "mine", crumbs = "#33333a", picture = "textures/rock/color.webp" }
+gold = { seconds = 1.6, tool = "pick", sound = "mine", crumbs = "#ffcf5a", picture = "textures/rock/color.webp" }
+bedrock = { never = true }
+planks = { seconds = 0.4, sound = "chop", crumbs = "#a97c4e", picture = "textures/planks/color.webp" }

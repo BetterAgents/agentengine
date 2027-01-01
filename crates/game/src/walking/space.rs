@@ -155,8 +155,9 @@ impl Navigation {
     }
 }
 
-/// How many tiles a tick takes at least. Most of the work is the same for one and for some.
-const AT_ONCE: usize = 4;
+/// How many tiles a tick takes at least. A block at the side of a chunk changes two. With more, the work on a world that is
+/// dug everywhere falls into a few long ticks after each look, and in a window those miss a refresh.
+const AT_ONCE: usize = 2;
 
 /// What follows the name of an entity for its area: it can have a collider too.
 const AREA: &str = " (area)";

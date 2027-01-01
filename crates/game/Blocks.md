@@ -102,10 +102,13 @@ processor and the graphics card added up, in milliseconds:
 
 | | middle of 300 pictures | longest |
 | --- | --- | --- |
-| nobody digs | 3.4 | 3.8 |
-| one block in every tick | 6.2 | 12.2 |
-| a blast of radius 3 in every tenth tick | 3.5 | 8.2 |
-| a blast of radius 3 in every tick | 7.2 | 14.2 |
+| nobody digs | 3.4 | 3.7 |
+| one block in every tick | 8.4 | 11.1 |
+| a blast of radius 3 in every tenth tick | 3.5 | 10.2 |
+| a blast of radius 3 in every tick | 9.8 | 13.6 |
+
+In a window at 60 Hz the same computer runs at half to three quarters of its speed, because it has so little to do. There one
+block in every tick missed 4 of 565 refreshes, a blast in every tenth tick 3 of 566, and rest none.
 
 A copy of this game takes 0.1 ms, its hash 0.2 ms, and a save has 2.5 MB. A player's save is written on another thread.
 

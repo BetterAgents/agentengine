@@ -1,0 +1,83 @@
+about = "Dig in ground of blocks and build with it: kinds that take their time or a tool, cracks that grow, crumbs, a bag with a bar for it, and dynamite. For a mine, a building game, or walls that break."
+tags = ["dig", "mine", "mining", "build", "block", "blocks", "voxel", "minecraft", "pickaxe", "hardness", "hotbar", "dynamite", "explosion", "cave", "ore", "sandbox", "tunnel", "destructible"]
+world = "space"
+needs = ["system/moves", "sound/world", "sound/shots"]
+use = """
+# In a scene. The ground has `blocks`, and `hardness` says how long each kind takes:
+[entities.ground]                                               # In place of the old one.
+solid = {}
+blocks.kinds.earth = { color = "#8a6244" }
+blocks.kinds.stone = { color = "#8d939c" }
+blocks.kinds.gold = { color = "#e8b93c", metallic = 1, roughness = 0.35 }
+blocks.kinds.bedrock = { color = "#3a3a42" }
+blocks.cells = [
+    { at = [-24, -12, -24], size = [48, 1, 48], kind = "bedrock" },
+    { at = [-24, -11, -24], size = [48, 8, 48], kind = "stone" },
+    { at = [-24, -3, -24], size = [48, 3, 48], kind = "earth" },
+    { at = [-2, -5, -4], size = [2, 2, 1], kind = "gold" },
+]
+hardness.kinds.stone = { seconds = 0.9, tool = "pick", bare = 0.15, sound = "mine" }    # By hand it takes longer.
+hardness.kinds.gold = { seconds = 1.6, tool = "pick", sound = "mine" }                  # By hand not at all.
+hardness.kinds.bedrock = { never = true }
+[entities.player]
+digger = { player = true, tools = { pick = 1 }, bag = { stone = 20 } }
+[entities.camera]                                               # In place of the old one. `move/first-person` is better.
+camera.fov = 70
+rig = { kind = "eyes", target = "player" }
+# The pickaxe of the picture and the movement come from others: `agentengine add character/rogue character/hands prop/tools`.
+# `prefab = "rogue"` and `parts.tool.prefab = "tools/pickaxe"` on the player, and with `move/first-person` on the camera
+# `parts.hands = { prefab = "hands/rogue", hands = {} }`. The figure of a new game has no movement for digging.
+
+// In src/state.rs, at the top:
+use crate::kit::dig::{self, Deed};
+// In `settings`. The left button of the mouse digs, the right one builds, 1 to 9 and the wheel choose. It adds only what is
+// missing:
+dig::Wish::keys(&mut settings.bindings);
+settings.bindings.action("throw", ["g", "pad north"]);
+settings.bindings.action("aim", ["z"]);                         // Before `first_person::keys`, which takes the right button.
+// In `enum Command`:
+Dig(dig::Wish),
+Throw,
+// In `controls`:
+send.extend(dig::Wish::read(&self.world, input).map(Command::Dig));
+if input.pressed("throw") {
+    send.push(Command::Throw);
+}
+// In `step`, with the other commands:
+Command::Dig(wish) => wish.give(&mut self.world),
+Command::Throw => {
+    if let Some(player) = self.world.find("player") {
+        dig::throw(&mut self.world, step, &self.physics, player, "charge");    // `assets/prefabs/charge.toml`. How many is for the game.
+    }
+}
+// After the commands, before `step.navigate(..)` and `step.physics(..)`:
+for told in dig::step(&mut self.world, step, &self.physics) {
+    match told.what {
+        Deed::Dug { gives, count } => step.log(json!({ "dug": gives, "count": count })),    // `told.at` is where.
+        Deed::Refused(no) => step.log(json!({ "no": no.text() })),
+        Deed::Built | Deed::Burst { .. } => {}
+    }
+}
+// In `impl Game for State`. The edges of the block, the cracks and a point to aim with:
+fn draw(&self, frame: &mut Frame) {
+    if !self.menu {
+        dig::draw(&self.world, frame);
+    }
+}
+// In `ui`, for the bar with what is in the bag:
+let mut wishes = Vec::new();
+dig::bar(&self.world, ui, &mut wishes);
+send.extend(wishes.into_iter().map(Command::Dig));
+
+// The bag is `digger.bag`, a count for each kind: `own.put("gold", 1)` for a reward, and `own.take("gold", 5)` answers
+// whether there were 5, as for a price or a better pick: `own.tools.insert("pick".into(), 2.)` is twice as fast.
+// An explosion without a stick: `dig::burst(&mut self.world, step, &self.physics, at, &dig::Charge::default())`. Whom it
+// hurts is for the game: `Deed::Burst { radius, .. }` at `told.at`. With `system/shoot` `shoot::explode(..)` does it there.
+// Somebody else digs when the game says so in a tick: `digger = { at = { Point = [3, 1, 0] } }` and `digger.wish.dig = true`.
+// `gives = "coin"` puts something into the bag that is no block. Only what is in `blocks.kinds` or lies there can be built.
+// A kind with `like` or a picture needs `crumbs = "#8a6244"` and `picture = "textures/dirt/color.webp"` in its `hardness`.
+// Hills and caves from a seed: `Blocks` and `land::Noise` in `game/Blocks.md` of the engine.
+"""
+
+[picture]
+script = "hold w; step 95; release w; step 5"
