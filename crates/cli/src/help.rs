@@ -262,9 +262,10 @@ echo --at X,Y,Z [--bake NAME] [--scene NAME] [--seed N] [--ticks N] [-p PACKAGE]
 critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [--seed N] [--release]
   Judges the game as somebody would who plays it for the first time. Without a script the game plays itself for
   900 ticks (--ticks) with keys and clicks that lead somewhere, and keeps what it did in .x/critic/alone.play: name
-  that file to judge the same run again. FILE is such a script or a .replay recording. A script of your own that
-  shows the fights, the menus and the end sees more. It plays in games of its own, several at once, and never
-  touches the one that runs, but begins in the scene that this is in. It looks for:
+  that file to judge the same run again. Where the game takes several players (`input.join`), a second one comes in
+  halfway, or before a lobby closes. FILE is such a script or a .replay recording. A script of your own that shows
+  the fights, the menus and the end sees more. It plays in games of its own, several at once, and never touches the
+  one that runs, but begins in the scene that this is in. It looks for:
     art        boxes, the mannequin and files of a new game, plain ground, no icon, no title
     text       too small, too faint before what is really behind it, cut off, over other text or outside; also in
                a small, a wide and a 4:3 window, and in a language with longer words

@@ -400,6 +400,7 @@ fn scene(how: &str) -> String {
         let scene = match wrong {
             "inside" => scene("camera inside"),
             "hidden" => scene("hidden").replacen("at = [0, 1.5, 11]", "at = [-6, 1.5, 11]", 1),
+            "flickers" => scene("flickers").replacen("at = [-1.5, -0.05, 1]", "at = [-7.5, -0.05, 1]", 1),
             _ => SCENE.to_owned(),
         };
         return scene.replacen("camera = { fov = 60 }", "camera = { fov = 60, player = 1 }", 1)
@@ -767,6 +768,7 @@ fn each_view_of_a_split_screen_is_judged() {
         ("second hidden", Topic::Camera, "hidden player", "friend"),
         ("second lost", Topic::Camera, "lost player", "friend"),
         ("second dark", Topic::Picture, "too dark", ""),
+        ("second flickers", Topic::World, "flickers", "ground"),
     ]);
 }
 

@@ -11,6 +11,9 @@ struct Couch {
     here: Vec<bool>,
     /// The page on which people come in, with a button that has the focus.
     lobby: bool,
+    /// `closes`: nobody comes in after the lobby. `waits`: and it has no button before somebody is in. `full`: and it
+    /// ends by itself when both are.
+    door: String,
 }
 #[derive(Clone, Reflect)]
 enum Command {
@@ -26,10 +29,12 @@ impl Game for Couch {
         settings.bindings.axis("right", ["a/d", "pad left x"]).action("jump", ["space", "pad south"]);
     }
     fn new(_: &mut Start) -> Result<Self> {
-        Ok(Self { at: vec![0.; 2], jumps: vec![0; 2], here: vec![false; 2], lobby: true })
+        Ok(Self { at: vec![0.; 2], jumps: vec![0; 2], here: vec![false; 2], lobby: true, door: String::new() })
     }
     fn controls(&self, input: &Controls, send: &mut Vec<Command>) {
-        input.join("jump", 2);
+        if self.lobby || self.door.is_empty() {
+            input.join("jump", 2);
+        }
         for who in 0..2u32 {
             let own = input.player(who as usize + 1);
             if own.here() != self.here[who as usize] {
@@ -55,9 +60,10 @@ impl Game for Couch {
                 Command::Start => self.lobby = false,
             }
         }
+        self.lobby &= self.door != "full" || self.here.contains(&false);
     }
     fn ui(&self, ui: &mut Ui, send: &mut Vec<Command>) {
-        if self.lobby {
+        if self.lobby && (self.door != "waits" || self.here[0]) {
             ui.anchor(Anchor::Center).id("lobby").panel(|ui| {
                 if ui.autofocus().button("Start").clicked() {
                     send.push(Command::Start);
@@ -122,6 +128,31 @@ fn a_trace_says_which_player_it_was() {
         })
         .unwrap();
     assert!(trace.to_string().contains("command jump {who: 0}"), "{trace}");
+}
+
+#[test]
+fn the_critic_plays_for_two() {
+    let alone = |door: &str| {
+        let mut play = Play::<Couch>::new(1).unwrap();
+        play.set("door", door).unwrap();
+        let told = play.host.other("critic", &json!({"alone": 400})).unwrap().unwrap();
+        let script = told["script"].as_array().unwrap().iter().map(|line| line.as_str().unwrap());
+        let script: Vec<&str> = script.collect();
+        let game = play.game();
+        assert!(game.here == [true, true] && !game.lobby && game.at[1] != 0., "{door}: {script:?}");
+        let at = |line: &str| script.iter().position(|one| *one == line);
+        let came = ["press \"jump\"", "press \"player 2 jump\""].map(|line| at(line).expect(line));
+        (came, at("act lobby/start click"), script.len())
+    };
+    // One plays alone for a while, and then there are two.
+    let ([first, second], start, all) = alone("");
+    assert!(start.unwrap() < first && first + 8 < second && second + 8 < all, "{first} {second} {start:?} {all}");
+    // Or both come in before the door closes.
+    for door in ["closes", "waits"] {
+        let ([first, second], start, _) = alone(door);
+        assert!(first < second && second < start.unwrap(), "{door}: {first} {second} {start:?}");
+    }
+    assert_eq!(alone("full").1, None, "the button has gone");
 }
 
 #[test]

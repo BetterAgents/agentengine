@@ -104,10 +104,12 @@ fn parts(canvas: &Canvas) -> (Vec<Draw>, Vec<Vec2>, String) {
 }
 
 impl Looker {
-    fn look(&mut self, session: &mut Session<dyn AnyGame>, size: [u32; 2]) -> Result<Look> {
-        let picture = self.composer.compose(session, &Shot { exact: true, ..Shot::first(size) }, &[])?;
+    /// What this player sees, in the whole picture. 0 is the first view.
+    fn look(&mut self, session: &mut Session<dyn AnyGame>, size: [u32; 2], player: usize) -> Result<Look> {
+        let shot = Shot { exact: true, player: Some(player), ..Shot::new(size) };
+        let picture = self.composer.compose(session, &shot, &[])?;
         let fonts = self.composer.fonts_for(session)?;
-        self.menu.frame(session, fonts, (size, Some(0)), true, false)?;
+        self.menu.frame(session, fonts, (size, Some(player)), true, false)?;
         let mut look = Look {
             view: super::record::view(&picture),
             bodies: BTreeMap::new(),
@@ -202,8 +204,9 @@ fn differences(a: &Look, b: &Look, size: [u32; 2]) -> BTreeSet<Part> {
 }
 
 /// Whether whoever the player moves is in the middle of something: a blow, a jump, a fall, a moment that stands still.
-fn is_busy(world: &World) -> bool {
-    let Some(player) = crate::critic::eye::player(world) else { return false };
+fn is_busy(world: &World, player: usize) -> bool {
+    let view = u8::try_from(player).unwrap_or(0);
+    let Some(player) = crate::critic::eye::player_of(world, view) else { return false };
     let own = std::iter::once(player).chain(world.children(player).iter().copied());
     let acts = |own: &Animator| own.down || own.paused > 0 || own.playing.last().is_some_and(|one| one.once);
     // A jump that is pressed shortly before the ground is kept until there.
@@ -297,16 +300,18 @@ impl<G: Game> Answers<G> {
             let one = || Looker { composer: Composer::new(session.base().library.clone()), menu: Menu::default() };
             [one(), one()]
         });
+        // Whoever has pressed it looks for the answer in their own view.
+        let player = crate::controls::split(&input).0;
         let since = session.edited_at.and_then(|at| session.tick.0.checked_sub(at.0));
         let edited = since.is_some_and(|ticks| ticks < RESTS);
-        let busy = session.world().is_some_and(is_busy);
+        let busy = session.world().is_some_and(|world| is_busy(world, player));
         let mut twin = Twin {
             answer: Answer { input, tick: session.tick.0, first: None, figure: None, waited: 0, edited, busy },
             without,
             known: BTreeSet::new(),
         };
-        let known = lookers[0].look(session, size).and_then(|with| {
-            let without = lookers[1].look(&mut twin.without, size)?;
+        let known = lookers[0].look(session, size, player).and_then(|with| {
+            let without = lookers[1].look(&mut twin.without, size, player)?;
             Ok(differences(&with, &without, size))
         });
         if let Ok(known) = known {
@@ -321,8 +326,9 @@ impl<G: Game> Answers<G> {
         let (Some(twin), Some(lookers)) = (&mut self.open, &mut self.lookers) else { return Ok(()) };
         twin.without.step();
         twin.answer.waited += 1;
-        let with = lookers[0].look(session, self.size)?;
-        let without = lookers[1].look(&mut twin.without, self.size)?;
+        let player = crate::controls::split(&twin.answer.input).0;
+        let with = lookers[0].look(session, self.size, player)?;
+        let without = lookers[1].look(&mut twin.without, self.size, player)?;
         let world = session.world();
         let name = |part: &Part| match part {
             Part::Camera => "the camera".into(),

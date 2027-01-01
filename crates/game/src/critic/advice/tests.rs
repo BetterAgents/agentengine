@@ -98,6 +98,15 @@ fn a_dry_post_and_a_weak_lamp_get_notes_and_edits_in_their_own_tables() {
     assert!(notes.iter().filter(|f| f.fault != "contact pass").all(|f| f.at.is_some()));
     let turned = judge(&mut pond(&(POND.to_owned() + "\n[entities.turn]\nat = [0, 0, 0]\n")));
     assert!(turned.iter().any(|f| f.fault == "weak lamp" && f.tick >= 2), "{turned:#?}");
+    // Only the second of two players sees the pool and the lamp, in the right half.
+    let away = "\n[entities.away]\nat = [0, 1.5, 4]\ntransform.rotation = [0, 180, 0]\ncamera.player = 1\n";
+    let mut play = pond(&(POND.replace("camera = {}", "camera.player = 2") + away));
+    let half = play.host.size[0] as i32 / 2;
+    let second = judge(&mut play);
+    for fault in ["weak lamp", "dry edge"] {
+        let one = second.iter().find(|f| f.fault == fault).unwrap_or_else(|| panic!("{fault}: {second:#?}"));
+        assert!(one.at.is_some_and(|[x, ..]| x >= half), "{one:#?}");
+    }
     let inherited = pond(&POND.replace(r#"sky.mood = "day""#, r#"prefab = "light""#));
     let host = &inherited.host;
     let fix = edit(host, host.session.world().unwrap(), "morning", "sky", "occlusion", "0.75");

@@ -139,6 +139,13 @@ impl Controls {
             self.hear(|heard| heard.actions.extend([self.entry(who, action)]));
         }
     }
+    /// The next place that somebody can take now, and what a script presses for it.
+    pub(crate) fn next_place(&self) -> Option<(usize, String)> {
+        let places = self.places.get();
+        let (action, count) = places.open.as_ref()?;
+        let who = (1..=*count).find(|who| !places.hands.contains_key(who))?;
+        Some((who, self.entry(who, action)))
+    }
     /// What a script presses so that this player comes in. A key is only on the keyboard.
     fn entry(&self, who: usize, action: &str) -> String {
         let is_key = !self.parsed.actions.contains_key(action) && !action.starts_with("pad ");
@@ -485,10 +492,9 @@ impl Controls {
             (who.to_string(), json!({"with": with, "here": self.is_here(*hand)}))
         };
         all["players"] = Value::Object(places.hands.iter().map(one).collect());
-        if let Some((action, count)) = &places.open
-            && let Some(who) = (1..=*count).find(|who| !places.hands.contains_key(who))
-        {
-            all["join"] = self.entry(who, action).into();
+        drop(places);
+        if let Some((_, name)) = self.next_place() {
+            all["join"] = name.into();
         }
     }
 }

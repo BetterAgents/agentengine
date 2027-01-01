@@ -185,8 +185,9 @@ impl<G: Game> Host<G> {
         let mut advice = super::advice::Advice::default();
         let (mut texts, mut still) = (Texts::default(), Still::default());
         let mut sights: BTreeMap<Who, Sight> = BTreeMap::new();
+        // In how many pictures each view was, also one that comes and goes.
+        let mut looked: BTreeMap<Who, usize> = BTreeMap::new();
         let mut names: BTreeMap<String, u64> = BTreeMap::new();
-        let mut looked = 0;
         // The page that lay over all pictures so far.
         let mut only: Option<String> = Some(String::new());
         self.replay(tape, &mut |host: &mut Self, moment: Moment| {
@@ -220,7 +221,6 @@ impl<G: Game> Host<G> {
             if !sample {
                 return Ok(true);
             }
-            looked += 1;
             if only.is_some() {
                 only = Some(host.page()?).filter(Page::is_menu).map(|page| page.name());
             }
@@ -238,6 +238,7 @@ impl<G: Game> Host<G> {
                 let own = Shot { size: area.size, player: Some(alone(*view)), ..shot.clone() };
                 let mut picture = host.compose(&own)?;
                 let sight = sights.entry(*view).or_default();
+                *looked.entry(*view).or_default() += 1;
                 let [left, top] = area.corner.map(|side| side as f32);
                 if let Some(world) = host.session.world() {
                     if let Some(eye) = &picture.eye {
@@ -249,8 +250,8 @@ impl<G: Game> Host<G> {
                         art.look(world, &stage.items, &seen, sight.who, moment.tick);
                         let solids = Solids::of(stage);
                         #[cfg(not(feature = "packaged"))]
-                        if only.is_none() && *view == parts[0].0 {
-                            advice.scene(host, &picture, &solids, &seen, flaws);
+                        if only.is_none() {
+                            advice.scene(host, &picture, &solids, (&seen, alone(*view)), flaws);
                         }
                         sight.eyes.stands((stage, &solids), world, (*view, eye, &of(*view)), moment.tick, every, flaws);
                         if let Some(who) = sight.who {
@@ -299,17 +300,24 @@ impl<G: Game> Host<G> {
             still.look(cells(&pixels, Area { corner: [0; 2], size: shot.size }), moment.tick, menu > 0, flaws);
             host.judge_texts(&mut texts, &shot, &pixels, &written, sources, false, flaws)?;
             host.judge_page(&mut texts, &written, sources, false, flaws)?;
-            // What needs more pictures is asked of the first view, which begins in the corner of the whole one.
-            let (first, area) = parts[0];
-            let first = Shot { size: area.size, player: Some(alone(first)), ..shot };
-            #[cfg(not(feature = "packaged"))]
-            if has_scene && only.is_none() {
-                advice.lamps(host, first.size, flaws);
-            }
-            // At the start, in the middle and near the end.
-            if has_scene && [2, 4 + looked / 2].contains(&looked) || has_scene && moment.left < every as usize {
-                let sight = sights.entry(parts[0].0).or_default();
-                sight.grounds.flickers(host, &first, flaws)?;
+            // What needs more pictures.
+            for (view, area) in parts.into_iter().filter(|_| has_scene) {
+                let player = alone(view);
+                #[cfg(not(feature = "packaged"))]
+                if only.is_none() {
+                    advice.lamps(host, (player, area), flaws);
+                }
+                // At the start, in the middle and near the end.
+                let sight = sights.entry(view).or_default();
+                let looked = looked.get(&view).copied().unwrap_or(0);
+                if [2, 4 + looked / 2].contains(&looked) || moment.left < every as usize {
+                    let shot = Shot { size: area.size, player: Some(player), ..shot.clone() };
+                    let known = flaws.0.len();
+                    sight.grounds.flickers(host, &shot, flaws)?;
+                    for at in flaws.0[known..].iter_mut().filter_map(|one| one.at.as_mut()) {
+                        (at[0], at[1]) = (at[0] + area.corner[0] as i32, at[1] + area.corner[1] as i32);
+                    }
+                }
             }
             Ok(true)
         })?;

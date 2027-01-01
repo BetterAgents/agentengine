@@ -25,6 +25,8 @@ const LONG: u64 = 45;
 const LEAP: f64 = 3.;
 /// Tries for each piece of the way.
 const TRIES: usize = 14;
+/// How often somebody tries to come in, if the game does not take them.
+const KNOCKS: u32 = 3;
 
 /// Buttons that begin a game, the best first.
 const BEGIN: [&str; 11] = ["play", "start", "begin", "new", "go", "continue", "resume", "next", "ok", "yes", "skip"];
@@ -88,16 +90,23 @@ impl<G: Game> Host<G> {
         let mut known = Known::default();
         let begun = Instant::now();
         self.carry_out(&[Move::Step(20)], &mut script)?;
-        // Through the title to the game.
-        for _ in 0..4 {
-            let Some(path) = self.button()? else { break };
-            self.carry_out(&[Move::Act(path), Move::Step(25)], &mut script)?;
+        self.go_in(&mut script)?;
+        // A lobby can wait for somebody before its button does anything.
+        if self.come_in(1, &mut script)? {
+            self.go_in(&mut script)?;
         }
         let ends = self.session.tick.0 + ticks;
         self.meet(&mut known, &mut 0.)?;
         let keys = self.working_keys()?;
         let (mut turn, mut way, mut dear) = (0, Vec::new(), Duration::ZERO);
+        // One plays alone first, and then a second one comes in: the picture is another one from there on.
+        let (half, mut knocks) = (ends - ticks / 2, 0);
+        let mut last: Vec<Move> = Vec::new();
         while self.session.tick.0 < ends && self.session.broken.is_none() && !self.session.quit {
+            if self.session.tick.0 >= half && knocks < KNOCKS && self.newcomer().is_some() {
+                knocks += 1;
+                self.come_in(2, &mut script)?;
+            }
             let tries = self.tries(&keys, turn, &way)?;
             turn += 1;
             // What is left of the time is for all that is still to come.
@@ -155,6 +164,10 @@ impl<G: Game> Host<G> {
             *known.moves.entry(name_of(&moves)).or_default() += 1;
             let axes = moves.iter().filter(|one| matches!(one, Move::Axis(_, value) if *value != 0.));
             way = axes.cloned().collect();
+            // The second one does what the first one has just done.
+            let second = self.as_second(&last);
+            last.clone_from(&moves);
+            let moves = [second, moves].concat();
             if self.carry_out(&moves, &mut script).is_err() {
                 self.carry_out(&[Move::Step(LONG)], &mut script)?;
             }
@@ -165,9 +178,45 @@ impl<G: Game> Host<G> {
         Ok(script)
     }
 
+    /// Through the title to the game.
+    fn go_in(&mut self, script: &mut Vec<String>) -> Result<()> {
+        for _ in 0..4 {
+            let Some(path) = self.button()? else { break };
+            let goes = [Move::Act(path.clone()), Move::Step(25)];
+            if self.newcomer().is_some() {
+                // A lobby has to have all of them before the door closes.
+                let mut copy = self.session.copy()?;
+                let closes = self.on_copy(&mut copy, |host| {
+                    host.perform(&goes, false)?;
+                    Ok(host.newcomer().is_none())
+                });
+                // With all of them in, it can go on by itself.
+                if closes.unwrap_or(false) && self.come_in(2, script)? && self.button()?.as_ref() != Some(&path) {
+                    continue;
+                }
+            }
+            self.carry_out(&goes, script)?;
+        }
+        Ok(())
+    }
+    /// Let all up to this place come in, as far as the game takes them. The first one has the keyboard, for the rest of
+    /// the script speaks for it. `false` if there was nobody to let in.
+    fn come_in(&mut self, up_to: usize, script: &mut Vec<String>) -> Result<bool> {
+        let before = script.len();
+        for _ in 0..up_to {
+            let Some((who, name)) = self.newcomer().filter(|(who, _)| *who <= up_to) else { break };
+            let name = if who == 1 { name.trim_start_matches("player 1 ").to_owned() } else { name };
+            self.carry_out(&[Move::Press(name, 1), Move::Step(4)], script)?;
+        }
+        Ok(script.len() > before)
+    }
+
     fn carry_out(&mut self, moves: &[Move], script: &mut Vec<String>) -> Result<()> {
-        self.perform(moves, true)?;
-        script.extend(moves.iter().map(ToString::to_string));
+        for one in moves {
+            self.perform(std::slice::from_ref(one), true)?;
+            // At once, for the next one can fail.
+            script.push(one.to_string());
+        }
         Ok(())
     }
     /// `real` moves are watched and written down. `true` if a key has put the player somewhere else at once: it began
@@ -206,6 +255,39 @@ impl<G: Game> Host<G> {
 }
 
 impl Host<dyn AnyGame> {
+    /// Who can come in now, the first or the second, and what they press. A key is only on the keyboard, and a button
+    /// only on a gamepad, so there has to be an action for both.
+    fn newcomer(&self) -> Option<(usize, String)> {
+        let controls = &self.session.controls;
+        let is_action = |(who, name): &(usize, String)| {
+            let action = name.strip_prefix(&format!("player {who} "));
+            *who <= 2 && action.is_some_and(|action| controls.bindings().actions().contains_key(action))
+        };
+        controls.next_place().filter(is_action)
+    }
+    /// The same moves for the second player, if there is one: where they go, and the first thing that they do.
+    fn as_second(&self, moves: &[Move]) -> Vec<Move> {
+        let controls = &self.session.controls;
+        if !controls.players().contains(&2) {
+            return Vec::new();
+        }
+        let bindings = controls.bindings();
+        let (mut all, mut acts) = (Vec::new(), false);
+        for one in moves {
+            match one {
+                Move::Axis(name, value) if bindings.axes().contains_key(name) => {
+                    all.push(Move::Axis(format!("player 2 {name}"), *value));
+                }
+                Move::Press(name, _) if !acts && bindings.actions().contains_key(name) => {
+                    acts = true;
+                    all.push(Move::Press(format!("player 2 {name}"), 1));
+                }
+                _ => {}
+            }
+        }
+        all
+    }
+
     /// Remember what there is now, and add to the score what was not there before.
     fn meet(&mut self, known: &mut Known, score: &mut f64) -> Result<()> {
         for cue in self.session.sounds.drain(..) {

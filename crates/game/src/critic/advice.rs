@@ -4,28 +4,32 @@ use super::{Flaw, Flaws, Topic};
 use crate::any::AnyGame;
 use crate::host::Host;
 use crate::inspect::Seen;
+use crate::picture::split::Area;
 use crate::picture::{Composed, Shot, arrives, brightness};
 use crate::{Finish, Light, Material, MaterialField, Sky, SkyField, Sway, Water};
 use agentengine_core::Vec3;
 use agentengine_land::TerrainLook;
 use agentengine_render::look;
 use agentengine_world::{Entity, World};
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct Advice {
     sky: bool,
     water: bool,
-    lamps: bool,
-    try_lamps: bool,
+    /// The players whose view was asked about its lamps, and those whose view has any now.
+    lamps: BTreeSet<usize>,
+    try_lamps: BTreeSet<usize>,
 }
 
 impl Advice {
+    /// `player` is the number of the view in a divided picture, or 0.
     pub(super) fn scene(
         &mut self,
         host: &Host<dyn AnyGame>,
         picture: &Composed,
         solids: &Solids,
-        seen: &[Seen],
+        (seen, player): (&[Seen], usize),
         flaws: &mut Flaws,
     ) {
         let Some(world) = host.session.world() else { return };
@@ -33,9 +37,9 @@ impl Advice {
         let sky = world.first::<Sky>();
         let drawn = host.composer.weather.known.as_ref();
         let stage = &host.composer.stage;
-        // Spend the single small lighting pass on a view of a lamp's reach.
+        // Spend the single small lighting pass of each player on a view of a lamp's reach.
         // Turning away at the beginning of a walk must not lose the later view.
-        self.try_lamps = !self.lamps
+        let has_lamps = !self.lamps.contains(&player)
             && picture.eye.is_some_and(|eye| {
                 stage.lamps().filter(|(entity, lamp)| eligible(world, *entity, lamp, drawn)).take(32).any(
                     |(entity, lamp)| {
@@ -48,6 +52,11 @@ impl Advice {
                     },
                 )
             });
+        if has_lamps {
+            self.try_lamps.insert(player);
+        } else {
+            self.try_lamps.remove(&player);
+        }
         if !self.sky
             && let Some((entity, sky)) = sky
         {
@@ -124,14 +133,15 @@ impl Advice {
     }
 
     /// One small lighting pass for all eligible lamps. No extra draw for a game without them.
-    /// `whole` is the size of the picture that [`Self::scene`] was asked about.
-    pub(super) fn lamps(&mut self, host: &mut Host<dyn AnyGame>, whole: [u32; 2], flaws: &mut Flaws) {
-        if !self.try_lamps {
+    /// It is for a view that [`Self::scene`] was asked about, and that lies here in the picture.
+    pub(super) fn lamps(&mut self, host: &mut Host<dyn AnyGame>, (player, area): (usize, Area), flaws: &mut Flaws) {
+        if !self.try_lamps.remove(&player) {
             return;
         }
-        self.lamps = true;
+        self.lamps.insert(player);
+        let whole = area.size;
         let size = whole.map(|side| ((side as f64 * 320. / f64::from(whole[0].max(whole[1]).max(320))) as u32).max(1));
-        let shot = Shot { bare: true, grain: false, ..Shot::first(size) };
+        let shot = Shot { bare: true, grain: false, player: Some(player), ..Shot::new(size) };
         let Ok(measured) = host.lit(&shot) else { return };
         let Some(world) = host.session.world() else { return };
         let values = &measured.values;
@@ -183,8 +193,8 @@ impl Advice {
             }
             // Mark the brightest receiver in the full-size view.
             let [w, h] = values.size.map(|n| n.max(1) as usize);
-            let x = (pixel % w) * whole[0] as usize / w;
-            let y = (pixel / w) * whole[1] as usize / h;
+            let x = area.corner[0] as usize + (pixel % w) * whole[0] as usize / w;
+            let y = area.corner[1] as usize + (pixel / w) * whole[1] as usize / h;
             let percent = (peak * 10_000.).floor() / 100.;
             let part = if percent == 0. { "<0.01%".into() } else { format!("{percent:.2}%") };
             flaws.add(

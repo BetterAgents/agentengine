@@ -93,7 +93,8 @@ for (hero, player) in self.world.all::<Player>() {
 - **What is heard.** Each sound comes once, as the nearest of the players hears it.
 - **A large world.** On a [map](../../crates/game/Maps.md) each player with `anchor = {}` has the cells around them, and
   fog and shadows of a view reach as far as its own.
-- **The critic.** It judges the view of each player, and only lamps and flickering in that of the first. Let the others come in first, as in the line at the end:
+- **The critic.** It judges the view of each player. Without a script it plays alone for the first half, and then lets a
+  second one come in with the action of `input.join`, or earlier if a lobby closes. A script of your own says itself who comes:
   `agentengine critic "step 30; press 'player 2 jump'; step 120"`.
 - **What it costs.** All pixels together are as many as before, but shapes, shadows and choosing what is drawn come once
   for each view. In a finished racing game at 1080p on an Apple M5 Pro one view takes the card 4 ms and the processor
