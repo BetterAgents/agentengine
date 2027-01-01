@@ -28,6 +28,7 @@ impl Solids {
         agentengine_land::stand(world, &land.grounds, crate::ground::lowest, crate::ground::moves);
         crate::bodies::fit(world);
         crate::ground::fit_prepared(world, library, Some(land));
+        crate::made::fit(world, library);
         let mut physics = Physics::new();
         crate::bodies::give_models(world, &mut physics, library, Some(land), None);
         let ready = physics.prepare_colliders(world)?;

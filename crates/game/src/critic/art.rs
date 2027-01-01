@@ -157,7 +157,9 @@ impl Art {
             if model == "mannequin" {
                 // Clothes, or a figure in another color, are already a decision.
                 // They count too while something covers them.
-                let worn = world.all::<Mesh>().any(|(one, _)| one != *figure && belongs(world, one, *walks));
+                let worn = world
+                    .entities()
+                    .any(|one| one != *figure && crate::made::has_mesh(world, one) && belongs(world, one, *walks));
                 let dressed = worn || own.len() > 1 || world.has::<Look>(*figure);
                 let dyed = world.has::<Material>(*figure);
                 let weight = match (dressed, dyed, is_player) {
@@ -221,7 +223,7 @@ impl Art {
             let goes = (middle - first).length() > 2. && world.parent(entity).is_none();
             let large = size.x.max(size.z) > 0.35 && size.x.max(size.y).max(size.z) < 6.;
             // Hoops around a barrel and a handle on a box are a drawing of a thing.
-            let shapes = world.children(entity).iter().filter(|one| world.has::<Mesh>(**one)).count();
+            let shapes = world.children(entity).iter().filter(|one| crate::made::has_mesh(world, **one)).count();
             let large = large && shapes < 2;
             if goes && large && surface != Surface::Made && self.judged.insert(entity) {
                 let flaw = Flaw::new(Topic::Art, "placeholder", 0.45, 0.65)

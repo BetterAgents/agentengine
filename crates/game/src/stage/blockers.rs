@@ -1,5 +1,5 @@
 //! Only geometry that the camera really draws can hide something else.
-use super::{Aabb, Entity, Form, Key, Kind, Library, Mesh, NodeId, Stage, World, render, scenery};
+use super::{Aabb, Entity, Form, Key, Kind, Library, NodeId, Stage, World, render, scenery};
 
 pub(super) fn interior(key: &Key, mesh: &render::Mesh, library: &Library) -> Option<Aabb> {
     key.cell.as_ref()?;
@@ -40,7 +40,7 @@ impl Stage {
             if let Some(node) = self.figures.get(&entity).and_then(|one| one.node) {
                 return Some(node);
             }
-            if world.has::<Mesh>(entity)
+            if crate::made::has_mesh(world, entity)
                 && let Some(Some(seen)) = self.seen.get(entity.index())
                 && seen.entity == entity
                 && let Some(node) = seen.parts.iter().find_map(|part| self.groups.get(part.group)?.node)

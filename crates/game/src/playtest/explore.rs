@@ -161,7 +161,7 @@ impl<G: Game> Shared<G> {
         };
         let size = (number, (world.len() as u32 + 1).ilog2());
         if self.sizes.lock().is_ok_and(|mut sizes| sizes.insert(size))
-            && let (Some(new), Ok(mut bounds)) = (player::bounds(world), self.bounds.lock())
+            && let (Some(new), Ok(mut bounds)) = (player::bounds(world, &self.base().library), self.bounds.lock())
         {
             *bounds = Some(bounds.map_or(new, |all| all.merge(new)));
         }

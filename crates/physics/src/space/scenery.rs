@@ -110,6 +110,11 @@ impl Physics {
         self.state.models.contains_key(name)
     }
 
+    /// All names of [`add_model`](Self::add_model), in order.
+    pub fn model_names(&self) -> impl Iterator<Item = &str> {
+        self.state.models.keys().map(String::as_str)
+    }
+
     /// Of the points and triangles that a name stands for now, to see whether somebody has replaced them.
     pub fn model_hash(&self, name: &str) -> Option<u64> {
         self.state.models.get(name).map(|model| model.hash)

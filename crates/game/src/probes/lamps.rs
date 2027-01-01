@@ -2,7 +2,7 @@
 use super::LAYER;
 use crate::library::Library;
 use crate::stage::Stage;
-use crate::{Light, Look, Material, Mesh, Sky};
+use crate::{Light, Look, Material, Sky};
 use agentengine_core::{Aabb, Color, Vec3};
 use agentengine_render::{Content, Environment, LampShadow, Node};
 use agentengine_world::{Entity, World};
@@ -51,10 +51,11 @@ fn fixtures(stage: &mut Stage, world: &World, library: &Library, automatic: bool
         return;
     }
     let mut hash = DefaultHasher::new();
-    (world.version::<Mesh>(), world.version::<Material>(), world.version::<Look>(), library.version()).hash(&mut hash);
+    (crate::made::version(world), world.version::<Material>(), world.version::<Look>(), library.version())
+        .hash(&mut hash);
     let bits = |point: Vec3| point.to_array().map(f32::to_bits);
     for item in &stage.items {
-        if world.has::<Mesh>(item.entity) {
+        if crate::made::has_mesh(world, item.entity) {
             let b = item.around();
             (item.entity, bits(b.position), bits(b.size)).hash(&mut hash);
             // A model can turn a bulb from one side to the other inside identical bounds.
@@ -89,7 +90,7 @@ fn fixture(world: &World, library: &Library, stage: &Stage, lamp: Entity, at: Ve
     let items = &stage.items;
     let bulbs = items
         .iter()
-        .filter(|item| item.around().grow(gap).has_point(at) && world.has::<Mesh>(item.entity))
+        .filter(|item| item.around().grow(gap).has_point(at) && crate::made::has_mesh(world, item.entity))
         .flat_map(|item| {
             stage.emitters(item, library).filter_map(move |(bounds, light)| {
                 let glow = brightness(light);
@@ -112,7 +113,7 @@ fn fixture(world: &World, library: &Library, stage: &Stage, lamp: Entity, at: Ve
     let mut shell = near;
     for item in items {
         let b = item.around();
-        if !bulb.grow(0.07).intersects(b) || !world.has::<Mesh>(item.entity) {
+        if !bulb.grow(0.07).intersects(b) || !crate::made::has_mesh(world, item.entity) {
             continue;
         }
         let outer = radius(b);

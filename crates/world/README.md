@@ -57,6 +57,9 @@ assert!(world.has::<Frozen>(player));
 - `Maker` is a component that brings parts: `types.add_maker::<Plan>()`. Where a file or `spawn` puts one, its parts
   are made too, as if the file had them below `parts`. A game gets the trait as `agentengine_game::world::Maker`.
 
+- `MeshSource` is a component that a mesh is made of: `types.add_mesh::<Tower>()`. Its `fn mesh` tells a `MeshBuilder` the
+  boxes, tubes and triangles that its fields stand for. `World::mesh_types` finds them, and `MeshType::make` never panics.
+
 - `types.files::<Cake>("cakes")` makes every `assets/cakes/*.toml` a `Cake`, and `world.files::<Cake>().get("lemon")` has
   it: for things, talks and tasks. A game reads them before it begins and again when one changes. They are no part of the
   state. `Types::take_files` gives them to a world without a game, as in a test. `types.texts::<Poem>("poems", "txt",

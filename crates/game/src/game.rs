@@ -466,6 +466,8 @@ pub(crate) fn colliders(
     crate::ground::settle(world, base);
     crate::bodies::fit(world);
     crate::ground::fit(world, &base.library);
+    crate::made::fit(world, &base.library);
+    crate::made::check(world, &base.library);
     let prepared = active.filter(|_| sync).and_then(|cells| cells.install(physics, &base.library));
     crate::bodies::give_models(world, physics, &base.library, None, active);
     // A replacement can be the first solid of a map with no named models.
@@ -1274,6 +1276,7 @@ impl<C> Step<'_, C> {
             if navigation.is_new() {
                 crate::bodies::fit(world);
                 crate::ground::fit(world, &self.base.library);
+                crate::made::fit(world, &self.base.library);
                 crate::bodies::give_models(world, physics, &self.base.library, None, None);
                 physics.sync(world);
             }

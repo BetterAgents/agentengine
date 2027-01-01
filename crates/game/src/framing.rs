@@ -19,6 +19,7 @@ use agentengine_core::math::scalar::wrapf;
 use agentengine_core::{Aabb, Basis, Fault, Quat, Result, Transform3D, Vec3, jobs};
 use agentengine_reflect::{Reader, Reflect, StateHash, Value, json};
 use agentengine_world::{Entity, Transform, World};
+use std::borrow::Cow;
 
 /// How much of its subject a picture shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
@@ -623,7 +624,7 @@ fn parts(world: &World, top: Entity, library: &Library, has_head: bool) -> Vec<(
         }
         left.extend(world.children(one));
         let figure = world.get::<Animator>(one).map(|own| Mesh::Model { file: own.model.clone(), part: String::new() });
-        if let Some(mesh) = world.get::<Mesh>(one).cloned().or(figure) {
+        if let Some(mesh) = crate::made::mesh_of(world, one, library).map(Cow::into_owned).or(figure) {
             all.push((one, box_of(&mesh, library)));
         }
     }

@@ -5,7 +5,7 @@ use crate::any::AnyGame;
 use crate::host::Host;
 use crate::inspect::Seen;
 use crate::picture::{Composed, Shot, arrives, brightness};
-use crate::{Finish, Light, Material, MaterialField, Mesh, Sky, SkyField, Sway, Water};
+use crate::{Finish, Light, Material, MaterialField, Sky, SkyField, Sway, Water};
 use agentengine_core::Vec3;
 use agentengine_land::TerrainLook;
 use agentengine_render::look;
@@ -82,7 +82,7 @@ impl Advice {
             for (owner, (item, shown)) in host.composer.stage.items.iter().zip(seen).enumerate() {
                 let entity = item.entity;
                 if shown.visible < 12
-                    || !world.has::<Mesh>(entity)
+                    || !crate::made::has_mesh(world, entity)
                     || crate::scenery::is_mover(world, entity)
                     || world.has::<Sway>(entity)
                     || world.get::<TerrainLook>(entity).is_some_and(|look| look.bank.is_some())
