@@ -65,8 +65,8 @@ impl<G: Game> Host<G> {
         };
         let ticks = (strip.ticks as usize).min(tape.len());
         let (mut frames, mut coming) = (0_u64, VecDeque::new());
-        let mut send = |host: &mut Self, picture| {
-            let pixels = host.arrived(picture)?;
+        let mut send = |picture| {
+            let pixels = crate::host::arrived(picture)?;
             out.write_all(&[1]).and_then(|()| out.write_all(&pixels)).map_err(failed)
         };
         let done = self.replay_last(&tape, ticks, &mut |_| Ok(()), &mut |host, moment| {
@@ -86,13 +86,13 @@ impl<G: Game> Host<G> {
             if coming.len() > AHEAD
                 && let Some(first) = coming.pop_front()
             {
-                send(host, first)?;
+                send(first)?;
             }
             Ok(true)
         });
         self.history.put(tape);
         done?;
-        coming.into_iter().try_for_each(|picture| send(self, picture))?;
+        coming.into_iter().try_for_each(send)?;
         out.write_all(&[0]).map_err(failed)?;
         Ok(json!({"frames": frames, "size": size, "rate": rate}))
     }

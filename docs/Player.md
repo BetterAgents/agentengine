@@ -123,12 +123,19 @@ cargo run -- --replay climb-1767225600-tick51234.replay --window   # the same to
 
 ### When the graphics card stops
 
-A driver that starts again or is replaced takes the card away from every game. The state is whole then, so the engine
-keeps it in `player.unfinished.json` beside the profile, and the next start asks whether to go on from there. It does the
-same when the card has no memory left. The game does nothing for that, and needs no page of saved games. No list shows
-the file, and no saved game of the player is touched. A room is kept at its host as the saved room `unfinished`, for the
-menu of `lobby`. Your own game leaves a state in `.x/crash`, and says the `--state` that goes on from it. To see that,
-`agentengine call card lose=true` takes the card away from a game that runs, other than one with a `lobby`.
+A driver that starts again or is replaced takes the card away from every game. The state is whole then, so the window
+opens the card again, loads everything as at the start and goes on in the same tick. A room goes on meanwhile, and so do
+the sound and the connections. The game does nothing for that. Only what belongs to no state begins anew, such as the
+pictures before this one that smooth it. For a game without a window the next card draws a `shot` at once, and a film has to be asked for again.
+
+The game ends if no card opens within 15 seconds, if the fourth one goes within a minute, or if the card has no memory
+left. Then the engine keeps the state in `player.unfinished.json` beside the profile, and the next start asks whether to
+go on from there. No list shows the file, and no saved game of the player is touched. A room is kept at its host as the
+saved room `unfinished`, for the menu of `lobby`. Your own game leaves a state in `.x/crash`, and says the `--state` that
+goes on from it.
+
+`agentengine call card lose=true` takes the card away from a game that runs, other than one with a `lobby`. The log tells
+how long the player saw nothing new. Do it four times to see how it ends.
 
 ## Saved games
 

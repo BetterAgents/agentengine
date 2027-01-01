@@ -305,6 +305,10 @@ impl Gpu {
         let _ = self.ask(PollType::Poll);
         self.errors.lock().expect("error lock").lost.map(gone)
     }
+    /// Whether somebody has found out already that the device is gone. It asks nobody.
+    pub fn is_gone(&self) -> bool {
+        self.errors.lock().expect("error lock").lost.is_some()
+    }
     /// Ask the device how far it is, or wait for it. wgpu panics when the driver answers that the device is gone.
     fn ask(&self, poll: PollType) -> Result<()> {
         self.asked(|| self.device.poll(poll))

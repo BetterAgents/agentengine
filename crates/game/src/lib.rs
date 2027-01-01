@@ -4,6 +4,7 @@
 // The test program has so much unwind data that `ld` leaves out an index of it. Only panics get slower by that.
 #![cfg_attr(test, allow(linker_messages))]
 mod absent;
+mod again;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 mod agent;
 mod alone;

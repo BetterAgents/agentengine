@@ -216,7 +216,10 @@ fn a_picture_without_its_card_tells_why() {
     let mut screen = window(session);
     let shot = Shot::new([64, 64]);
     screen.host.take(&shot).unwrap();
-    screen.host.painter().unwrap().gpu.device.destroy();
+    // As that of a window, which opens the next one itself.
+    let painter = screen.host.painter().unwrap();
+    painter.windowless = false;
+    painter.gpu.device.destroy();
     let fault = screen.host.take(&shot).err().unwrap();
     let told = screen.keep(fault.clone());
     assert!(told.fix.contains("offers to go on"), "{fault}: {told}");

@@ -1,4 +1,5 @@
 //! From `main` to the end: arguments, the loops with and without a window, and what is left behind.
+use crate::again::Again;
 use crate::args::{Args, HELP};
 use crate::base::Base;
 #[cfg(not(feature = "packaged"))]
@@ -706,6 +707,11 @@ impl Output {
     }
 }
 
+/// Whether this is no card, but a program that draws in its place.
+fn is_slow(gpu: &Gpu) -> bool {
+    gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu
+}
+
 /// A game in its window. Everything happens on this thread, one after the other: wait until the window takes a
 /// picture, read the input, answer agents, compute the ticks that are due, draw. So a key that goes down is in the
 /// very next picture.
@@ -735,6 +741,7 @@ pub(crate) struct Screen<G: Game> {
     failed: bool,
     /// The game waits until the player has answered this.
     pub(crate) offer: Option<Offer>,
+    again: Again,
 }
 
 /// Tells the end to whoever has started the window.
@@ -759,16 +766,19 @@ impl<G: Game> Outer<G> {
 
 impl<G: Game> App for Outer<G> {
     fn ready(&mut self, desktop: &mut Desktop) -> Result<()> {
-        self.screen.open(&desktop.window).map_err(|fault| self.ends(fault))
+        let opened = self.screen.open(&desktop.window).or_else(|fault| self.screen.lose(fault));
+        opened.map_err(|fault| self.ends(fault))
     }
     fn wait(&mut self, desktop: &mut Desktop) -> Result<()> {
-        self.screen.wait(desktop).map_err(|fault| self.ends(fault))
+        let waited = self.screen.wait(desktop).or_else(|fault| self.screen.lose(fault));
+        waited.map_err(|fault| self.ends(fault))
     }
     fn input(&mut self, event: Input) {
         self.screen.input(event);
     }
     fn draw(&mut self, desktop: &mut Desktop) -> Result<bool> {
-        let goes_on = self.screen.draw(desktop).map_err(|fault| self.ends(fault))?;
+        let drawn = self.screen.draw(desktop).or_else(|fault| self.screen.lose(fault).map(|()| true));
+        let goes_on = drawn.map_err(|fault| self.ends(fault))?;
         self.failed.set(self.screen.failed);
         Ok(goes_on)
     }
@@ -799,12 +809,45 @@ impl<G: Game> Screen<G> {
             proof: args.proof.clone().map(Proof::new).transpose()?,
             failed: false,
             offer: None,
+            again: Again::default(),
         })
     }
 
     /// Why there is no card any more, if it is gone. What somebody has met first can be a symptom of that.
     fn gone(&self) -> Option<Fault> {
         self.surface.as_ref()?.gpu.lost()
+    }
+    /// The card is gone. All that was on it goes too, and the window waits for the next one. The fault comes back when it
+    /// is about something else, or when no other card would help.
+    pub(crate) fn lose(&mut self, fault: Fault) -> Result<()> {
+        let gone = self.gone().or_else(|| agentengine_gpu::is_lost(&fault).then(|| fault.clone()));
+        // There is none to lose while none is open.
+        let Some(gone) = gone.filter(|_| self.proof.is_none() && !self.again.waits()) else { return Err(fault) };
+        let slow = self.surface.as_ref().is_some_and(|output| is_slow(&output.gpu));
+        self.again.lost(gone, slow, Instant::now())?;
+        // A window has one surface at a time, so this one goes before the next card opens.
+        self.surface = None;
+        self.host.close();
+        Ok(())
+    }
+    /// Open the next card when it is time. `false` while there is none.
+    fn open_again(&mut self, window: &Arc<Window>) -> Result<bool> {
+        if self.again.is_due(Instant::now()) {
+            let opened = self.open(window);
+            if let Err(fault) = &opened {
+                self.host.session.once(fault);
+                self.surface = None;
+                self.host.close();
+            }
+            self.again.tried(opened.is_ok(), Instant::now())?;
+            // What does not fit now does not fit in a moment either.
+            if let Err(fault) = opened
+                && agentengine_gpu::is_full(&fault)
+            {
+                return Err(fault);
+            }
+        }
+        Ok(!self.again.waits())
     }
     /// The window ends because of this. If it is for the card, the game of the player is kept, and they read what to do.
     pub(crate) fn keep(&mut self, fault: Fault) -> Fault {
@@ -827,6 +870,9 @@ impl<G: Game> Screen<G> {
         } else {
             Gpu::for_window(window.clone())?
         };
+        if self.again.refuses(is_slow(&gpu)) {
+            return Err(Fault::new("warning: there is no graphics card yet, only a program that draws"));
+        }
         self.host.open(gpu)?;
         let gpu = self.host.painter()?.gpu.clone();
         let able = surface.get_capabilities(&gpu.adapter);
@@ -861,6 +907,11 @@ impl<G: Game> Screen<G> {
     /// The window lets a picture wait for the screen. What the player does meanwhile is in that picture if it waits
     /// before the input, and not after the drawing.
     fn wait(&mut self, desktop: &Desktop) -> Result<()> {
+        if !self.open_again(&desktop.window)? {
+            // A room goes on, and nothing else holds the loop back.
+            std::thread::sleep(Duration::from_millis(8));
+            return Ok(());
+        }
         // A window that moves to another screen tells nothing.
         if self.screen.is_none_or(|(asked, _)| asked.elapsed() > Duration::from_secs(1)) {
             self.screen = Some((Instant::now(), desktop.refresh()));
@@ -878,7 +929,7 @@ impl<G: Game> Screen<G> {
 
     pub(crate) fn input(&mut self, mut event: Input) {
         if let Input::Move { delta, .. } = &mut event
-            && self.socket.as_ref().is_some_and(Socket::is_held)
+            && (self.socket.as_ref().is_some_and(Socket::is_held) || self.again.is_pending())
         {
             // Or the view would jump when the game goes on.
             *delta = Default::default();
@@ -1099,11 +1150,14 @@ impl<G: Game> Screen<G> {
     /// The ticks that are due.
     pub(crate) fn advance(&mut self, held: bool, elapsed: Duration) -> Result {
         let host = &mut self.host;
-        let held = held || self.offer.is_some();
+        let held = held || self.offer.is_some() || self.again.is_pending();
         let waits = host.session.settings.pauses && !host.session.controls.focused();
+        // A room goes on for the others while there is no card.
+        let (asks, pending) = (self.offer.is_some(), self.again.is_pending());
+        let stands = |place| asks || pending && place == Place::Alone;
         // What spoken lines keep time with.
         let lines;
-        if let Some(live) = self.live.as_mut().filter(|_| self.offer.is_none()) {
+        if let Some(live) = self.live.as_mut().filter(|live| !stands(live.place())) {
             for _ in 0..self.clock.advance(elapsed).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
                     break;
@@ -1138,7 +1192,7 @@ impl<G: Game> Screen<G> {
         }
         // A hold can present many pictures without a tick. Only the ordinary clock pauses for a hold or loss of focus.
         let paused = match &self.live {
-            Some(live) => self.offer.is_some() || live.waits(&self.host),
+            Some(live) => stands(live.place()) || live.waits(&self.host),
             None => self.proof.is_none() && (held || waits),
         };
         let session = &mut self.host.session;
@@ -1234,6 +1288,10 @@ impl<G: Game> Screen<G> {
         if std::mem::take(&mut self.photo) {
             self.photograph(&shot);
         }
+        if shown.is_none() {
+            let covered = self.again.covered(Instant::now());
+            self.goes_on(covered);
+        }
         let (Some(output), Some(shown), Some(frame)) = (&mut self.surface, shown, next) else { return Ok(()) };
         let mut encoder = output.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1249,6 +1307,7 @@ impl<G: Game> Screen<G> {
         } else {
             self.host.session.motion_history.missed();
         }
+        let back = self.again.shown(Instant::now());
         #[cfg(all(feature = "voice", feature = "p2p"))]
         if question.is_some()
             && let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
@@ -1278,7 +1337,18 @@ impl<G: Game> Screen<G> {
             let told = self.host.take(&shot)?;
             proof.compare(window, &Pixels { width: size[0], height: size[1], rgba }, &told)?;
         }
+        self.goes_on(back);
         Ok(())
+    }
+
+    /// The next card is in place of the one that was gone for so long.
+    fn goes_on(&mut self, after: Option<Duration>) {
+        let Some(after) = after else { return };
+        let told =
+            format!("warning: the graphics card was gone, and the window goes on with the next one after {after:.1?}");
+        self.host.session.fault(&Fault::new(told));
+        // The player has seen nothing of that time.
+        (self.clock, self.last) = (Clock::default(), Instant::now());
     }
 
     /// How many rows the scene gets in the next picture, by the time of the card.
