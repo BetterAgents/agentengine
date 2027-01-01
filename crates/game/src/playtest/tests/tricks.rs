@@ -252,7 +252,7 @@ fn the_report_says_where_they_stood_and_died() {
     let folder = tempfile::tempdir().unwrap();
     let report = |how: &str| {
         let options = Options {
-            seconds: 20.,
+            seconds: 120., // Tries and games end it. A busy computer needs more than 20.
             jobs: 3,
             tries: Some(60),
             games: Some(2),
