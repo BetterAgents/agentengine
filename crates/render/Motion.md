@@ -55,6 +55,9 @@ A figure is drawn from the vertices of its earlier pose, so its limbs have their
 own motion. Set that pose with `Figure::previous_pose`. Without one it bends as it
 does now and only its place moves.
 
+The `fn vertex` of a surface function is asked with the earlier time, but with the numbers
+of now. What moves only because a number changes has no motion here.
+
 What only colours the picture below it leaves the motion there alone and adds to
 the rejection. This is a surface with `depth=none`, or one that reads the scene as
 `decal.wgsl` does: blended, `cull=front` and `depth=read`.

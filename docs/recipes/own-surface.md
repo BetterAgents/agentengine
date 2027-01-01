@@ -1,7 +1,7 @@
 # How do I write my own surface, such as lava or a force field?
 
 <!-- world: space -->
-<!-- words: custom shader, shader, ShaderMaterial, Shader Graph, ShaderLab, surface shader, spatial shader, fragment, WGSL, GLSL, HLSL, procedural texture, noise, lava, force field, hologram, snow, stripes, dissolve, burn away, alpha clip, clip, discard, cutout, holes, grid, animated texture, uniform -->
+<!-- words: custom shader, shader, ShaderMaterial, Shader Graph, ShaderLab, surface shader, spatial shader, fragment, WGSL, GLSL, HLSL, procedural texture, noise, lava, force field, hologram, snow, stripes, dissolve, burn away, vertex shader, vertex displacement, world position offset, flag, cloth, waves, wobble, pulse, inflate, alpha clip, clip, discard, cutout, holes, grid, animated texture, uniform -->
 
 Write one function in `shaders/lava.wgsl` and name it in a material. It gets the point of the surface and gives back a
 color, metal, light and a normal, and says where there is a hole. The engine does the rest: lamps, shadows, fog, mirrors.
@@ -39,6 +39,11 @@ at = [-13.5, 0.05, 1]
 animator = { model = "mannequin" }
 material = { shader = "dissolve", numbers = { gone = 0.4 }, color = "#90b0a0", emission = "#ff8020", energy = 4 }
 
+[entities.flag]
+at = [-18.5, 1.9, 1]
+mesh.screen.size = [1.6, 1]
+material = { shader = "flag", color = "#c04040" }
+
 [entities.lava_view]
 at = [-16, 3, 6]
 transform.rotation = [-24, 0, 0]
@@ -56,6 +61,18 @@ fn surface(at: Point) -> Look {
     look.cut = -left;
     look.light = at.light * smoothstep(0.06, 0.0, left);
     return look;
+}
+```
+
+A `fn vertex` in the same file, or alone in one, gives back how many metres a point of the mesh moves, along the axes of
+the world. `reach` in the first line is the most: nothing goes further, and that far the camera and the shadows look for
+the thing.
+
+```text
+# In `shaders/flag.wgsl`:
+//! numbers reach=0.2 speed=5
+fn vertex(at: Vertex) -> vec3f {
+    return vec3f(0.0, 0.0, sin(at.uv.x * 9.0 - at.time * at.my.speed) * at.uv.x * at.my.reach);
 }
 ```
 
@@ -89,6 +106,11 @@ first line names up to four numbers with their usual values. Change one in play 
   does is asked again for each shadow, and if it reads `at.time`, the shadows of lamps are drawn in each picture. So let a
   number drive what happens once. In a shadow `at.eye` points to the light, and `at.pixel` is a texel of its map. Physics
   still feels the whole thing.
+- `Vertex` has `place`, `own`, `uv`, `normal`, `my` and `time`, all before the point moves. The light and the shadows
+  follow, and both sides are drawn. `at.normal * x` makes a thing grow, but a box opens at its edges. The shapes of the
+  engine get enough points to bend, and a model needs them in its file. In a pixel it is asked three times, and counts so.
+  If its file reads `at.time` anywhere, the shadows of lamps are drawn in each picture. Let `reach` stand still in play.
+  It is only in the picture: physics, rays and the state know nothing of it, so give a door or a lift a `transform`.
 - It is for solid things. Glass, `wet`, `weather`, `sway` and the like beside `shader` are a mistake. `cut` of the
   material is one too: that is for the alpha of a picture.
 - Give the material the `color` and `emission` that the surface has on the whole. Ray probes, ray mirrors,

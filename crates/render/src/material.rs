@@ -92,6 +92,9 @@ pub struct Material {
     pub priority: i32,
     /// Draw this solid surface again to reflect the picture. Per use, like priority.
     pub polish: bool,
+    /// How many metres its shader moves a point of the mesh at most. So much more room a thing that wears it gets where
+    /// the engine looks who can be seen or has a shadow. Per use, like priority.
+    pub reach: f32,
     pub next_pass: Option<Arc<Material>>,
 }
 impl std::fmt::Debug for Material {
@@ -111,6 +114,7 @@ impl Material {
             })),
             priority: 0,
             polish: false,
+            reach: 0.,
             next_pass: None,
         }
     }
@@ -134,6 +138,7 @@ impl Material {
             })),
             priority: 0,
             polish: false,
+            reach: 0.,
             next_pass: None,
         }
     }

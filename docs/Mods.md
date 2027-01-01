@@ -977,7 +977,7 @@ material = { shader = "lava", numbers = { heat = 2 }, color = "#3a2420" }
 
 **A game that sets `settings.mods.files` also lets mods bring surface functions.** There is no switch for them alone,
 and the player is not asked. Such a function gets one point of a surface and gives back its color, metal, light,
-normal and whether there is a hole, or one pixel of the picture with its neighbours. It cannot read a file or the state of the game, and it can
+normal, whether there is a hole and how far a point of the mesh moves, or one pixel of the picture with its neighbours. It cannot read a file or the state of the game, and it can
 change or send nothing. It
 can look bad or hide something in the picture, and it takes time on the graphics card: about a millisecond for each
 layer that fills the picture, and up to three for one that changes the whole picture. The engine checks it before the graphics card gets it, and a program of its maker

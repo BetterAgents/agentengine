@@ -240,7 +240,7 @@ fn surface(at: Point) -> Look {
 fn every_function_is_ready_and_a_number_compiles_nothing() -> Result<()> {
     for samples in [1, 4] {
         // Nothing wears one of them while the view loads.
-        let mut stage = Stage::new(samples, &[("plain", PLAIN), ("green", GREEN), ("half", HALF)])?;
+        let mut stage = Stage::new(samples, &[("plain", PLAIN), ("green", GREEN), ("half", HALF), ("lift", LIFT)])?;
         // The second time each surface says how it moves too.
         stage.view.environment.vectors = (samples == 4).then(Arc::default);
         stage.load()?;
@@ -257,6 +257,8 @@ fn every_function_is_ready_and_a_number_compiles_nothing() -> Result<()> {
         assert_eq!(count(&stage.draw()?, green), 0);
         stage.wear(thing, own("half", Vec4::ZERO));
         assert!((100..count(&first, green)).contains(&count(&stage.draw()?, green)));
+        stage.wear(thing, own("lift", Vec4::ZERO));
+        assert!(count(&stage.draw()?, green) > 300);
         assert_eq!(stage.gpu.pipelines_made(), made);
         // A name that nobody has given to the renderer.
         stage.wear(thing, own("gren", Vec4::ZERO));
@@ -462,5 +464,140 @@ fn a_lamp_shines_through_a_hole_and_keeps_its_shadow_until_that_changes() -> Res
     assert_eq!(stage.renderer.lamps().unwrap().redrawn, 0);
     material.edit(|own: &mut Own| own.numbers.x = 9.)?;
     assert_eq!(lit(&stage.draw()?), [0, 0]);
+    Ok(())
+}
+
+/// Up by the number, and down where x is below zero.
+const LIFT: &str = "//! numbers reach=0 tilt=0
+fn vertex(at: Vertex) -> vec3f {
+    return vec3f(0.0, at.my.reach + at.own.x * at.my.tilt, 0.0);
+}
+fn surface(at: Point) -> Look {
+    var look = plain(at);
+    look.color = vec3f(0.0, 1.0, 0.0);
+    return look;
+}";
+
+#[test]
+fn a_moved_mesh_is_where_a_node_there_would_be_with_its_shadow() -> Result<()> {
+    for (samples, smoothing) in [(1, Smoothing::Samples), (4, Smoothing::Best)] {
+        let solid = HALF.replace("look.cut = at.own.x - at.my.edge;", "");
+        let holes = LIFT.replace("return look;", "look.cut = at.own.x; return look;");
+        let functions = [("lift", LIFT), ("solid", &solid), ("holes", &holes), ("half", HALF)];
+        let mut stage = Stage::with(Quality { samples, smoothing, ..Default::default() }, 1024, &functions)?;
+        let behind = at(0.5, 3., -2.).looking_at(Vec3::ZERO, Vec3::UP);
+        for sun in [&mut stage.view.environment.sun, &mut stage.view.environment.fill].into_iter().flatten() {
+            sun.pose = behind.into();
+        }
+        stage.scene.remove(stage.thing);
+        let wall = |y: f32, name: &str, reach: f32| -> Result<Node> {
+            let mut material = own(name, Vec4::new(reach, 0., 0., 0.));
+            material.reach = reach;
+            Ok(Node::from(cuboid(Vec3::new(1.2, 0.5, 0.3))?).material(material).at(at(0., y, 0.)))
+        };
+        let mut shape = |y: f32, name: &str, reach: f32| {
+            let id = stage.scene.add(wall(y, name, reach)?);
+            let picture = stage.draw();
+            stage.scene.remove(id);
+            picture
+        };
+        for (moved, still) in [("lift", "solid"), ("holes", "half")] {
+            let there = shape(0.3, still, 0.)?;
+            assert!(count(&there, green) > 100);
+            // From where the camera would not see it at all, and neither would the sun.
+            for reach in [0.5, 6.] {
+                let lifted = shape(0.3 - reach, moved, reach)?;
+                let apart = there.iter().zip(&lifted).filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 3)).count();
+                assert!(apart < 8, "{samples} {moved} {reach}: {apart}");
+            }
+        }
+        // `reach` is in metres of the world, also for a small copy in a field of them.
+        let small = |y: f32, name: &str, reach: f32| -> Result<Node> {
+            let transform = Transform3D { basis: Basis::from_scale(Vec3::splat(0.1)), ..at(0., y, 0.) };
+            let mesh = cuboid(Vec3::new(12., 5., 3.))?;
+            let node = wall(0., name, reach)?;
+            let copies = vec![Part { mesh, instance: Instance { transform, ..Default::default() } }];
+            Ok(Node::from(Assembly::new(copies)?).material(node.material_override.unwrap()))
+        };
+        let mut field = |node: Node| {
+            let id = stage.scene.add(node);
+            let picture = stage.draw();
+            stage.scene.remove(id);
+            picture
+        };
+        let there = field(small(0.3, "solid", 0.)?)?;
+        let lifted = field(small(0.3 - 6., "lift", 6.)?)?;
+        assert!(count(&there, green) > 100);
+        assert!(count(&lifted, green).abs_diff(count(&there, green)) < 8);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_surface_that_is_tilted_has_the_light_of_a_tilted_one() -> Result<()> {
+    let mut stage = Stage::new(
+        1,
+        &[
+            ("lift", &LIFT.replace("1.0, 0.0)", "0.5, 0.0)").replace("at.my.reach +", "")),
+            (
+                "solid",
+                "fn surface(at: Point) -> Look { var look = plain(at); look.color = vec3f(0.0, 0.5, 0.0); return look; }",
+            ),
+        ],
+    )?;
+    stage.scene.remove(stage.thing);
+    stage.view.camera = at(0., 2., 0.01).looking_at(Vec3::ZERO, Vec3::FORWARD).into();
+    stage.view.environment.shadows = None;
+    let sheet = || cuboid(Vec3::new(1.5, 0.02, 1.5));
+    let mut middle = |material: Material, basis: Basis| -> Result<u8> {
+        let id =
+            stage.scene.add(Node::from(sheet()?).material(material).at(Transform3D { basis, ..Transform3D::IDENTITY }));
+        let picture = stage.draw()?;
+        stage.scene.remove(id);
+        Ok(picture[24 * 64 + 32][1])
+    };
+    let mut seen = vec![];
+    for tilt in [-0.8f32, -0.3, 0., 0.4, 0.8] {
+        let turned = Basis::from_axis_angle(Vec3::new(0., 0., 1.), tilt.atan().into());
+        let real = middle(own("solid", Vec4::ZERO), turned)?;
+        let mut material = own("lift", Vec4::new(1., tilt, 0., 0.));
+        material.reach = 1.;
+        let moved = middle(material, Basis::IDENTITY)?;
+        assert!(moved.abs_diff(real) < 3, "{tilt}: {moved} and {real}");
+        seen.push(real);
+    }
+    assert!(seen[0].abs_diff(seen[4]) > 20, "{seen:?}");
+    Ok(())
+}
+
+#[test]
+fn a_wave_is_as_smooth_after_an_hour() -> Result<()> {
+    let wave = "//! numbers reach=0.1
+fn vertex(at: Vertex) -> vec3f { return vec3f(0.0, sin(at.own.x * 4.0 - at.time * 5.0) * at.my.reach, 0.0); }
+fn surface(at: Point) -> Look { var look = plain(at); look.color = vec3f(0.0, 0.5, 0.0); return look; }";
+    let mut stage = Stage::new(1, &[("wave", wave)])?;
+    stage.scene.remove(stage.thing);
+    stage.view.camera = at(0., 0.25, 0.01).looking_at(Vec3::ZERO, Vec3::FORWARD).into();
+    stage.view.environment.shadows = None;
+    // A pixel is half a millimetre, as in a large picture.
+    stage.view.projection = Projection::Perspective { fov_y: 5. };
+    // It shines flat over the slopes, so that a wrong one is seen.
+    if let Some(sun) = &mut stage.view.environment.fill {
+        sun.pose = at(2., 1., 0.).looking_at(Vec3::ZERO, Vec3::UP).into();
+        sun.energy = 2.;
+    }
+    let mut material = own("wave", Vec4::new(0.1, 0., 0., 0.));
+    material.reach = 0.1;
+    stage.scene.add(Node::from(cuboid(Vec3::new(1.5, 0.02, 1.5))?).material(material));
+    // The same place of the wave, early and late.
+    let late = 3600.;
+    let early = (late * 5. % std::f64::consts::TAU) / 5.;
+    let mut pictures = vec![];
+    for time in [early, late] {
+        stage.view.time = time as _;
+        pictures.push(stage.draw()?);
+    }
+    let apart = pictures[0].iter().zip(&pictures[1]).map(|(a, b)| a[1].abs_diff(b[1])).max();
+    assert!(apart < Some(4), "{apart:?}");
     Ok(())
 }

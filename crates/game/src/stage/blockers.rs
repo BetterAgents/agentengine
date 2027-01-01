@@ -10,6 +10,7 @@ pub(super) fn interior(key: &Key, mesh: &render::Mesh, library: &Library) -> Opt
         || key.skin.band.is_some()
         || key.skin.bank.is_some()
         || key.skin.has_holes()
+        || key.skin.moves()
     {
         return None;
     }
