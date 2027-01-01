@@ -27,6 +27,15 @@ impl Args {
         self.find(name).map(|at| self.words.remove(at)).is_some()
     }
 
+    /// The same for something that nobody can take back. `--name=false` is a question, and no yes.
+    pub fn sure(&mut self, name: &'static str) -> Result<bool> {
+        match self.find(name).map(|at| self.words.remove(at)) {
+            Some(word) if word.text != name => Err(Problem::usage(format!("`{}` says too much", word.text))
+                .fix(format!("use `{name}` alone, or leave it out"))),
+            word => Ok(word.is_some()),
+        }
+    }
+
     /// `--no-pictures`. Whoever knows `run` says `--no-gpu` for it.
     pub fn no_pictures(&mut self) -> bool {
         let no_gpu = self.flag("--no-gpu");

@@ -84,7 +84,7 @@ skips the copy and says why. You can still build in the new worktree when there 
 4. If cleanup was refused, choose another finished build. Check `df` again before retrying the job.
 
 Keep individual object files with their build for backtraces. `--remove` deletes the whole worktree,
-including ignored files. See `agentengine help worktree` for both commands.
+including ignored files. It first refuses for saved games and the like in `.x`, and names them. See `agentengine help worktree` for both commands.
 
 ## On a desktop
 

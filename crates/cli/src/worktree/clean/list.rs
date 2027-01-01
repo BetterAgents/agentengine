@@ -25,7 +25,7 @@ pub(super) fn bytes(folder: &Path) -> u64 {
 }
 
 /// How to call a worktree from here, for the shell.
-fn called(here: &Path, trees: &[Worktree], one: &Worktree) -> String {
+pub fn called(here: &Path, trees: &[Worktree], one: &Worktree) -> String {
     if here == one.place {
         return ".".into();
     }

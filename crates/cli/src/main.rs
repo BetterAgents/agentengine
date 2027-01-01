@@ -358,6 +358,11 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         "watch" => watch::run(context, &mut args),
         "worktree" => {
             let (gone, branch) = (args.flag("--remove"), args.text("--branch")?);
+            let with_saves = args.sure("--delete-saves")?;
+            if with_saves && !gone {
+                return Err(Problem::usage("`--delete-saves` is for `--remove`")
+                    .fix("use `agentengine worktree --remove NAME --delete-saves`"));
+            }
             if let Some(name) = args.text("--clean")? {
                 if gone || branch.is_some() || name.is_empty() {
                     return Err(
@@ -374,7 +379,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             args.end()?;
             match branch {
                 Some(_) if gone => Err(Problem::usage("`--remove` keeps the branch").fix("leave out `--branch`")),
-                _ if gone => worktree::remove(context, &name),
+                _ if gone => worktree::remove(context, &name, with_saves),
                 branch => worktree::make(context, &name, branch),
             }
         }

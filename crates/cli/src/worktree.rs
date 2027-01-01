@@ -151,7 +151,8 @@ pub fn make(context: &mut Context, name: &str, branch: Option<String>) -> Result
     Ok(())
 }
 
-pub fn remove(context: &mut Context, name: &str) -> Result<()> {
+/// `with_saves` is the word of somebody who has seen what people and games made in `.x` and does not need it.
+pub fn remove(context: &mut Context, name: &str, with_saves: bool) -> Result<()> {
     let here = top(&context.folder)?;
     let mut all = all(&here)?;
     let main = all.remove(0).place;
@@ -181,6 +182,23 @@ pub fn remove(context: &mut Context, name: &str) -> Result<()> {
     }
     // Git ignores what is built, and the trials beside it. It would delete them without a word.
     clean::scratch::kept(&clean::scratch::trials(&place.join("target")))?;
+    // Nor would it say that somebody has played here. A game can also be in a submodule.
+    let mut games = clean::games::Found::default();
+    let folders = own.iter().map(|module| place.join(module));
+    for folder in [place.clone()].into_iter().chain(folders).filter(|folder| folder.exists()) {
+        let found = clean::games::all_of(&folder)?;
+        games.again.extend(found.again);
+        games.kept.extend(found.kept);
+    }
+    clean::scratch::kept(&games.folders())?;
+    // All of it: whoever gives the word has to know what it is for.
+    let saves = games.names(place, usize::MAX);
+    if let Some(names) = saves.as_ref().filter(|_| !with_saves) {
+        let what = "may be all there is of it, such as saved games or what was recorded before a crash";
+        let again = format!("agentengine worktree --remove {} --delete-saves", clean::called(&here, &all, one));
+        return Err(Problem::no(format!("{} has what {what}: {names}", place.display()))
+            .fix(format!("look at it and copy what somebody needs to another place. Then: {again}")));
+    }
     // The repository of a submodule goes away too, with its branches.
     for module in &own {
         let folder = place.join(module);
@@ -203,7 +221,11 @@ pub fn remove(context: &mut Context, name: &str) -> Result<()> {
         let only = if count == "0" { String::new() } else { format!(", with {} on no remote", are(&count)) };
         text += &format!(". The branch `{branch}` stays{only}; `git branch -D {branch}` deletes it");
     }
-    context.answer(vec![text], &json!({"removed": place, "branch": branch}), "");
+    if let Some(names) = saves {
+        text += &format!(". With it went {names}");
+    }
+    let kept: Vec<_> = games.kept.iter().map(|(path, _)| path).collect();
+    context.answer(vec![text], &json!({"removed": place, "branch": branch, "saves": kept}), "");
     Ok(())
 }
 
