@@ -428,7 +428,7 @@ fn cracks_grow_in_the_picture() -> Result<()> {
         let picture = play.pixels()?;
         let (width, height) = (picture.width, picture.height);
         let near = |x: u32, y: u32| x.abs_diff(width / 2) < width / 8 && y.abs_diff(height / 2) < width / 8;
-        let points = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).zip(picture.rgba.chunks_exact(4));
+        let points = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).zip(picture.rgba.as_chunks::<4>().0);
         Ok(points.filter(|((x, y), color)| near(*x, *y) && color[..3].iter().all(|part| *part < 40)).count())
     };
     let before = dark(&mut play)?;
