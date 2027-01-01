@@ -115,6 +115,41 @@ impl HashOption for Option<&[u32; 3]> {
     }
 }
 
+/// What is above an entity, kept for the next one: most parts of a thing come one after the other.
+#[derive(Default)]
+struct Above {
+    parent: Option<Entity>,
+    /// The places from the parent upwards. `None` if one of them has a body or is a character.
+    places: Option<Vec<Matrix>>,
+}
+
+impl Above {
+    /// Whether an attached entity, whose own parts are as they were, still stands where it stood. Only for a wall or the
+    /// like, which has nothing but a collider of its own: whatever belongs to a body is looked at in every step.
+    fn keeps(&mut self, world: &World, link: &Link) -> bool {
+        let entity = Entity::from_bits(link.entity);
+        let parent = world.parent(entity);
+        if link.rigid.is_some()
+            || link.joint.is_some()
+            || link.collider.as_ref().is_some_and(|outfit| outfit.carrier.is_some())
+            || !link.problems.is_empty()
+            || parent.map(Entity::to_bits) != link.parent
+            || world.name(entity).map_or_else(|| link.name != world.label(entity), |name| link.name != name)
+        {
+            return false;
+        }
+        if self.parent != parent {
+            let all = || std::iter::successors(parent, |one| world.parent(*one));
+            let moves = |one| world.has::<Body>(one) || world.has::<Character>(one);
+            self.places = (!all().any(moves)).then(|| all().map(|one| own(world, one).matrix()).collect());
+            self.parent = parent;
+        }
+        // In the same order as `global`, so that it is the same to the last digit.
+        let Some(places) = &self.places else { return false };
+        split(places.iter().fold(link.place.matrix(), |all, above| *above * all)) == (link.pose, link.scale)
+    }
+}
+
 /// Things to do after all entities were looked at.
 #[derive(Default)]
 pub(super) struct Later {
@@ -218,6 +253,7 @@ impl Physics {
         type Parts<'a> = (Option<&'a Place>, AnyOf<(Body, Collider, Joint, Character)>);
         let links = &self.state.links;
         let (mut todo, mut gone, mut next) = (Vec::new(), Vec::new(), 0);
+        let mut attached = Vec::new();
         // Merge the occupied component slots with the old links in index order. A gap can
         // mean either a despawn or an entity that lost its last physics component.
         let missing = |from: usize, to: usize| (from..to.min(links.len())).filter(|&i| links[i].is_some());
@@ -248,13 +284,16 @@ impl Physics {
                 && body == link.body.as_ref()
                 && joint == link.joint.as_deref()
                 && character.is_some() == link.walks
-                && collider.map_or(link.collider.is_none(), suits)
-                // Those above it can have moved.
-                && link.parent.is_none();
+                && collider.map_or(link.collider.is_none(), suits);
             if !same {
                 todo.push(entity);
+            } else if link.parent.is_some() {
+                attached.push((entity, link));
             }
         });
+        // Those above it can have moved.
+        let mut above = Above::default();
+        todo.extend(attached.into_iter().filter(|(_, link)| !above.keeps(world, link)).map(|(entity, _)| entity));
         gone.extend(missing(next, links.len()));
         for link in links.iter().flatten().filter(|link| link.parent.is_none()) {
             let entity = Entity::from_bits(link.entity);
@@ -833,4 +872,118 @@ fn sync_removes_the_last_part_even_when_the_whole_column_is_emptied() {
     physics.step(&mut world);
     assert!(physics.state.colliders.is_empty() && physics.state.bodies.is_empty());
     assert!(physics.state.links.iter().all(Option::is_none));
+}
+
+#[test]
+fn a_wall_below_something_is_only_looked_at_when_that_changes() {
+    let (mut world, mut physics) = (World::new(), Physics::new());
+    let [house, floor, wall, other] = ["house", "floor", "wall", "other"].map(|name| world.spawn(name));
+    let at = |metres: f64| Place { position: Point::UP * metres, ..Place::default() };
+    world.with(house, at(1.)).with(floor, at(2.)).with(wall, at(3.)).with(wall, Collider::ball(1.));
+    world.attach(floor, Some(house)).unwrap();
+    world.attach(wall, Some(floor)).unwrap();
+    physics.sync(&mut world);
+    let mut looks = |change: &dyn Fn(&mut World)| {
+        change(&mut world);
+        let todo = physics.compare(&mut world, false).0.contains(&wall);
+        physics.sync(&mut world);
+        assert!(!physics.compare(&mut world, false).0.contains(&wall) || world.has::<Body>(house));
+        todo
+    };
+    assert!(!looks(&|_| {}));
+    assert!(!looks(&|world| drop(world.rename(house, "home"))));
+    assert!(!looks(&|world| _ = world.insert(other, at(9.))));
+    assert!(looks(&|world| _ = world.insert(house, at(4.))));
+    assert!(looks(&|world| world.get_mut::<Place>(floor).unwrap().scale *= 2.));
+    assert!(looks(&|world| world.attach(floor, Some(other)).unwrap()));
+    assert!(looks(&|world| world.attach(wall, Some(other)).unwrap()));
+    assert!(looks(&|world| world.attach(wall, Some(floor)).unwrap()));
+    assert!(looks(&|world| drop(world.rename(wall, "door"))));
+    assert!(looks(&|world| drop(world.rename(wall, ""))));
+    world.attach(floor, Some(house)).unwrap();
+    physics.sync(&mut world);
+    // What belongs to a body is looked at in every step, and once more when the body goes.
+    world.insert(house, Body::fixed());
+    for _ in 0..2 {
+        assert!(physics.compare(&mut world, false).0.contains(&wall));
+        physics.sync(&mut world);
+    }
+    world.remove::<Body>(house);
+    assert!(physics.compare(&mut world, false).0.contains(&wall));
+    physics.sync(&mut world);
+    assert!(physics.compare(&mut world, false).0.is_empty());
+}
+
+#[test]
+fn what_is_left_out_is_what_a_look_at_all_would_not_change() {
+    use agentengine_reflect::state_hash;
+    use agentengine_world::Random;
+
+    let near = |random: &mut Random| Point::UP * random.range(-3., 3.) + Point::RIGHT * random.range(-3., 3.);
+    let change =
+        |world: &mut World, random: &mut Random| {
+            let all: Vec<Entity> = world.entities().collect();
+            let (one, two) = (*random.pick(&all).unwrap(), *random.pick(&all).unwrap());
+            match random.whole(0, 13) {
+                0 | 1 => _ = world.insert(one, Place { position: near(random), ..Place::default() }),
+                2 => world.get_mut::<Place>(one).into_iter().for_each(|place| place.scale *= 1.5),
+                3 | 4 => drop(world.attach(one, Some(two))),
+                5 => drop(world.attach(one, None)),
+                6 => drop(world.insert(one, Collider::ball(random.range(0.2, 1.) as f32))),
+                7 => drop(world.remove::<Collider>(one)),
+                8 => drop(world.insert(
+                    one,
+                    [Body::fixed(), Body::dynamic(), Body::kinematic()][random.whole(0, 2) as usize].clone(),
+                )),
+                9 => drop(world.remove::<Body>(one)),
+                10 => drop(world.rename(one, ["", "a", "b"][random.whole(0, 2) as usize])),
+                11 if random.chance(0.3) => drop(world.insert(one, Character::default())),
+                12 => drop(world.remove::<Character>(one)),
+                13 if all.len() > 12 => drop(world.despawn(one)),
+                _ => drop(world.spawn_unnamed()),
+            }
+        };
+    let mut left_out = 0;
+    for seed in 0..40 {
+        let mut random = Random::new(seed);
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        for i in 0..24 {
+            let one = world.spawn_unnamed();
+            world.with(one, Place { position: near(&mut random), ..Place::default() });
+            if i % 2 == 0 {
+                world.insert(one, Collider::ball(0.5));
+            }
+        }
+        let (mut other, mut thorough) = (world.clone(), physics.clone());
+        let mut kept = (world.clone(), physics.clone());
+        for step in 0..60 {
+            let mut same = random.clone();
+            (0..random.whole(0, 2)).for_each(|_| change(&mut world, &mut random));
+            (0..same.whole(0, 2)).for_each(|_| change(&mut other, &mut same));
+            // Another name makes it look at one again.
+            let attached = thorough.state.links.iter_mut().flatten().filter(|link| link.parent.is_some());
+            attached.for_each(|link| link.name.clear());
+            left_out += thorough.compare(&mut other, false).0.len() - physics.compare(&mut world, false).0.len();
+            if random.chance(0.5) {
+                physics.sync(&mut world);
+                thorough.sync(&mut other);
+            } else {
+                physics.step(&mut world);
+                thorough.step(&mut other);
+                // Before the step Rapier also knows which colliders somebody has asked for, changed or not.
+                assert_eq!(state_hash(&physics), state_hash(&thorough), "seed {seed}, step {step}");
+            }
+            assert_eq!(state_hash(&world), state_hash(&other), "seed {seed}, step {step}");
+            // Back to a moment before, as a game does that guesses ahead.
+            match random.whole(0, 9) {
+                0 => kept = (world.clone(), physics.clone()),
+                1 => {
+                    (world, physics) = (kept.0.clone(), kept.1.clone());
+                    (other, thorough) = (kept.0.clone(), kept.1.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(left_out > 1000, "{left_out}");
 }

@@ -191,7 +191,8 @@ impl Physics {
             }
             state.unwrap_or_default()
         };
-        self.colliders_seen = None;
+        // The solver kept there which walls are near something fast.
+        self.forget_work();
         Some(())
     }
 }
