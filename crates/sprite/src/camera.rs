@@ -36,6 +36,10 @@ pub struct Camera2 {
     /// What lies behind everything. Lamps shine on it like on all that is lit.
     pub background: Color,
     pub active: bool,
+    /// Whose view it shows. Two to four players with an active camera each divide the picture: a split screen. 0 is for
+    /// everybody, and is seen while no player has one.
+    #[reflect(max = 8, added)]
+    pub player: u8,
 
     /// [`follow`] moves the camera after this entity.
     pub follow: Option<Entity>,
@@ -92,6 +96,7 @@ impl Default for Camera2 {
             limits: None,
             background: Color::new(0.11, 0.12, 0.16, 1.),
             active: true,
+            player: 0,
             follow: None,
             offset: Vec2::ZERO,
             dead_zone: Vec2::ZERO,
@@ -132,6 +137,25 @@ impl Camera2 {
         let way = Vec2::new(wave(71., 113., 0.3), wave(83., 127., 1.7));
         (way * f64::from(hard * self.shake_size), wave(67., 101., 2.9) * hard * self.shake_degrees)
     }
+}
+
+/// The camera that shows this player the world, or without one that of nobody, or of whoever comes first. 0 is for a
+/// picture that is not divided.
+pub fn seen(world: &World, player: u8) -> Option<Entity> {
+    let mut best: Option<(u8, Entity)> = None;
+    for (entity, camera) in world.all::<Camera2>().filter(|(_, camera)| camera.active) {
+        // Own ones first. Then those of players, from the first on, before one of nobody.
+        let rank = match camera.player {
+            own if own == player && own != 0 => 0,
+            0 if player == 0 => u8::MAX,
+            0 => 1,
+            other => other.saturating_add(1),
+        };
+        if best.is_none_or(|(least, _)| rank < least) {
+            best = Some((rank, entity));
+        }
+    }
+    best.map(|(_, entity)| entity)
 }
 
 /// Moves all cameras after what they follow, and lets their shaking fade. Call it in the step, after
@@ -314,7 +338,7 @@ impl View2 {
     }
 
     pub(crate) fn at(world: &World, camera: Option<Entity>, size: [u32; 2], moment: Moment<'_>, shaking: f32) -> Self {
-        let entity = camera.or_else(|| world.all::<Camera2>().find(|(_, camera)| camera.active).map(|(e, _)| e));
+        let entity = camera.or_else(|| seen(world, 0));
         let Some((entity, camera)) = entity.and_then(|e| Some((e, world.get::<Camera2>(e)?))) else {
             return Self::new(Vec2::ZERO, Camera2::default().height, size);
         };

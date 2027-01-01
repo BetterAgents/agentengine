@@ -205,6 +205,7 @@ fn both_queries_count_and_find_the_closest_world() {
     let around = Around {
         world: None,
         ear: Ear::Space(Transform3D::IDENTITY),
+        more: &[],
         walls: &walls,
         hits: &hits,
         motion: None,

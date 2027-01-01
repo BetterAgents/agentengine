@@ -14,6 +14,7 @@ fn environment(world: Option<&World>) -> Around<'_> {
         game: None,
         now: None,
         ear: Ear::Space(Transform3D::IDENTITY),
+        more: &[],
         walls: &|_, _, _| None,
         hits: &|_, _, _, _| None,
         motion: None,

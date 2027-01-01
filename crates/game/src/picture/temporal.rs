@@ -133,7 +133,8 @@ impl Composed {
 impl Painter {
     /// The surface has accepted this picture. Only the window updates its clock.
     pub(crate) fn presented_at(&mut self, when: Instant) {
-        self.upscaling.presented = Some(when);
+        let views = self.views[1].iter_mut().map(|own| &mut own.upscaling);
+        views.chain([&mut self.upscaling]).for_each(|one| one.presented = Some(when));
     }
 
     pub(crate) fn take_upscale_warning(&mut self) -> Option<Fault> {

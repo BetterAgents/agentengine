@@ -210,9 +210,14 @@ pub(super) fn step_with_suspended(
     }
 }
 
-/// Where the camera looks that makes the picture.
-fn view(world: &World) -> Option<Vec3> {
-    let (camera, _) = crate::rig::front(world)?;
+/// Where the camera looks that makes the picture: of a split screen the one that looks at this figure.
+fn view(world: &World, entity: Entity) -> Option<Vec3> {
+    let of =
+        |camera: Entity| world.get::<crate::Rig>(camera).and_then(|rig| rig.target).or_else(|| world.parent(camera));
+    let views = crate::rig::views(world);
+    let own =
+        views.iter().filter_map(|who| crate::rig::seen(world, *who)).find(|(camera, _)| of(*camera) == Some(entity));
+    let (camera, _) = own.or_else(|| crate::rig::front(world))?;
     Some(world.global(camera).basis * Vec3::FORWARD)
 }
 
@@ -224,7 +229,7 @@ fn sight(world: &World, entity: Entity, turns: &Turns) -> Option<Vec3> {
     };
     let target = match turns.at {
         Toward::Walk => return None,
-        Toward::Camera => return view(world),
+        Toward::Camera => return view(world, entity),
         Toward::Entity(other) => world.contains(other).then(|| middle(other))?,
         Toward::Point(point) => point,
     };

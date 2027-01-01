@@ -132,7 +132,7 @@ impl Advice {
         let size = host
             .size
             .map(|side| ((side as f64 * 320. / f64::from(host.size[0].max(host.size[1]).max(320))) as u32).max(1));
-        let shot = Shot { bare: true, grain: false, ..Shot::new(size) };
+        let shot = Shot { bare: true, grain: false, ..Shot::first(size) };
         let Ok(measured) = host.lit(&shot) else { return };
         let Some(world) = host.session.world() else { return };
         let values = &measured.values;

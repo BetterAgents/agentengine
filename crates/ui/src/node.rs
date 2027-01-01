@@ -183,6 +183,8 @@ pub(crate) enum Place {
     Screen(Anchor),
     /// The whole window.
     Cover,
+    /// Exactly here: the view of a player.
+    At(Rect2),
     /// Under this node or, without room there, above it.
     Beside(u32),
     /// With the corner here.
@@ -423,6 +425,8 @@ pub(crate) struct Node {
     pub flags: u32,
     /// The player whose page it is on, or 0 for anybody.
     pub who: u8,
+    /// The node that is the window for it: the root, or the view of a player.
+    pub home: u32,
     pub role: Role,
     pub layout: Layout,
     pub look: Look,

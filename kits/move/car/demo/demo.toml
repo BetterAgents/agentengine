@@ -124,6 +124,7 @@ car = { player = true }
 
 [entities.camera]
 prefab = "car-camera"
+camera.player = 1
 rig.target = "player"
 # From the side, where the car flies over the parked ones.
 [entities.side]

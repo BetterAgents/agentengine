@@ -392,7 +392,7 @@ impl Host<dyn AnyGame> {
             .world()
             .ok_or_else(|| Fault::new("there is no world to inspect").fix("return the world from `Game::world`"))?;
         let mut composer = Composer::new(self.session.base().library.clone());
-        let picture = composer.compose(&self.session, &Shot::new(self.size), &[])?;
+        let picture = composer.compose(&self.session, &Shot::first(self.size), &[])?;
         let env = picture.lit.map(|lit| lit.environment).unwrap_or_default();
         let mut names = (1..).map(|i| format!("light_grid_{i}")).filter(|name| world.find(name).is_none());
         let mut existing = world.all::<Probes>();

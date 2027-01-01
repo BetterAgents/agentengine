@@ -500,7 +500,7 @@ impl Events {
         }
         self.new.extend(new.iter().map(|(at, _)| (tick, *at)));
         let here = player.filter(|one| world.contains(*one)).map(|one| place(world, one));
-        let eye = crate::rig::placed(world);
+        let eye = crate::rig::placed(world, 0);
         // Whom nobody can see may be taken away at once. Outside of the picture there is still a shadow or a sound.
         let is_far = |at: Vec3| {
             let size = Vec2::new(1600., 900.);

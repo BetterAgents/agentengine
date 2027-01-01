@@ -103,7 +103,7 @@ impl Ui {
         self.scene.nodes[index].holds = Holds::Count(rows as u32);
         // What was visible last time, and one more at each end for the focus to go to. If the layout finds that this
         // was not enough, the description runs again.
-        let view = self.old.find(id).map_or(self.area.size[1], |i| self.old.nodes[i].size[1]);
+        let view = self.old.find(id).map_or(self.size().y, |i| self.old.nodes[i].size[1]);
         let offset = self.scene.nodes[index].offset[1].min((rows as f32 * height - view).max(0.));
         let first = ((offset / height) as usize).saturating_sub(1);
         let last = (((offset + view) / height).ceil() as usize + 1).min(rows);

@@ -11,6 +11,7 @@ fn ask<'a>(walls: crate::sound::space::Walls<'a>) -> Around<'a> {
     Around {
         world: None,
         ear: Ear::Space(Transform3D::IDENTITY),
+        more: &[],
         walls,
         hits: &|_, _, _, _| None,
         motion: None,

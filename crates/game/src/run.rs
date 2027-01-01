@@ -1014,7 +1014,7 @@ impl<G: Game> Screen<G> {
         if let Some(speaker) = &mut self.speaker {
             let session = &self.host.session;
             let wanted = session.preferences();
-            session.heard_from(self.host.ear, |around| speaker.update(around, &wanted, &self.host.composer.library));
+            session.heard_by(&self.host.ears, |around| speaker.update(around, &wanted, &self.host.composer.library));
         }
         Ok(true)
     }
@@ -1089,7 +1089,7 @@ impl<G: Game> Screen<G> {
         sounds.extend(self.host.menu.sounds.drain(..).map(|sound| Cue::plain(sound, library)));
         if let Some(speaker) = &mut self.speaker {
             speaker.pace(if session.broken.is_some() { 0. } else { lines });
-            session.heard_from(self.host.ear, |around| speaker.play(sounds, around, library));
+            session.heard_by(&self.host.ears, |around| speaker.play(sounds, around, library));
             speaker.music(session.now.tune.as_ref(), stingers, library);
         }
         Ok(())
@@ -1162,7 +1162,7 @@ impl<G: Game> Screen<G> {
             }
         };
         self.steer(shown.is_some())?;
-        let motion = if shown.is_some() { self.host.painter()?.recorded_motion() } else { None };
+        let motion = if shown.is_some() { self.host.painter()?.take_motions() } else { Vec::new() };
         if std::mem::take(&mut self.photo) {
             self.photograph(&shot);
         }
@@ -1174,8 +1174,8 @@ impl<G: Game> Screen<G> {
         let wanted = self.proof.as_mut().is_some_and(|proof| proof.wants(size));
         let shown = wanted.then(|| output.gpu.arrived(output.gpu.bring(&frame.texture)?)).transpose()?;
         output.gpu.queue.present(frame);
-        if let Some(motion) = motion {
-            motion.presented();
+        if !motion.is_empty() {
+            motion.into_iter().for_each(|view| view.presented());
             self.host.painter()?.presented_at(Instant::now());
             self.host.session.motion_history.presented();
         } else {

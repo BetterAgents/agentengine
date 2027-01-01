@@ -8,9 +8,10 @@ use crate::game::{Game, Mouse};
 use crate::inspect::inspect;
 use crate::menu::{Menu, act_of};
 use crate::motion::Watch;
+use crate::picture::split::Window;
 use crate::picture::{Composed, Composer, Painter, Pixels, Shot, only_drawn};
 use crate::saves;
-use crate::session::Session;
+use crate::session::{Live, Session};
 use crate::sound::{Ear, Now};
 use crate::tape::Tape;
 #[cfg(not(feature = "packaged"))]
@@ -78,8 +79,8 @@ pub(crate) struct Host<G: ?Sized> {
     pub size: [u32; 2],
     /// Where the camera stands in the last picture that had to find a place for one, for people and for programs.
     pub framed: Option<Value>,
-    /// From where the last picture for the player is heard.
-    pub ear: Ear,
+    /// From where the last picture for the players is heard: one for each view.
+    pub ears: Vec<Ear>,
     /// How long the last picture took, on the processor and on the graphics card.
     pub spent: Vec<(String, Duration)>,
     /// See [`Composed::lowest`], of the last picture in the window.
@@ -135,7 +136,7 @@ impl<G: Game> Host<G> {
             graphics: Graphics::Closed,
             size,
             framed: None,
-            ear: Ear::Nowhere,
+            ears: vec![Ear::Nowhere],
             spent: Vec::new(),
             lowest: None,
         }
@@ -331,8 +332,12 @@ impl Host<dyn AnyGame> {
 
     /// Describe the interface, so that it is as the state wants it. Returns the commands that came of it.
     pub fn describe_ui(&mut self, size: [u32; 2], still: bool) -> Result<Vec<Value>> {
+        self.describe_for((size, None), still)
+    }
+    /// The same for a picture with the view of one player alone, see [`Shot::player`].
+    fn describe_for(&mut self, whole: ([u32; 2], Option<usize>), still: bool) -> Result<Vec<Value>> {
         let fonts = self.composer.fonts_for(&self.session)?;
-        self.menu.frame(&mut self.session, fonts, size, still, !self.ahead)
+        self.menu.frame(&mut self.session, fonts, whole, still, !self.ahead)
     }
 
     /// Everything of a picture that needs no graphics card.
@@ -361,7 +366,7 @@ impl Host<dyn AnyGame> {
         let part = |i: usize| f64::from(self.size[i]) / f64::from(shot.size[i].max(1));
         let more = part(0).max(part(1));
         let size = shot.size.map(|side| (f64::from(side) * more).round() as u32);
-        self.describe_ui(size, shot.exact)?;
+        self.describe_for((size, shot.player), shot.exact)?;
         if !self.panel.open || self.ahead {
             return self.composer.compose_for(&self.session, shot, &[(&self.menu, size)], window);
         }
@@ -394,14 +399,14 @@ impl Host<dyn AnyGame> {
     fn take_shifted(&mut self, shot: &Shot, shift: [f64; 2]) -> Result<Pixels> {
         let began = Instant::now();
         let mut picture = self.compose(shot)?;
-        if shot.fine > 1 && picture.eye.is_none() {
+        if shot.fine > 1 && picture.is_flat() {
             return Err(Fault::new("a flat game is as sharp as it gets").fix("leave out `--fine`"));
         }
         picture.shift = shift;
         let (composed, size) = (began.elapsed(), picture.kept());
         self.tell(std::mem::take(&mut picture.faults));
         if shot.sight == Sight::Game && !shot.bare && shot.part.is_none() {
-            (self.session.controls.eye, self.session.controls.flat) = (picture.eye, picture.flat);
+            self.shown(&picture);
         }
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
@@ -491,6 +496,15 @@ impl Host<dyn AnyGame> {
         Ok(pixels)
     }
 
+    /// The player points into what this picture shows.
+    fn shown(&mut self, picture: &Composed) {
+        let first = picture.panes.first().map_or(picture, |pane| &pane.picture);
+        let canvas = self.session.settings.canvas;
+        let controls = &mut self.session.controls;
+        (controls.eye, controls.flat) = (first.eye, first.flat);
+        controls.views = Window::of(&picture.panes, picture.size, canvas);
+    }
+
     /// What a window would show, without drawing it. From here the player also hears, and points into the scene.
     pub fn prepare(&mut self, shot: &Shot) -> Result<Composed> {
         self.prepare_for(shot, false)
@@ -499,8 +513,8 @@ impl Host<dyn AnyGame> {
     fn prepare_for(&mut self, shot: &Shot, window: bool) -> Result<Composed> {
         let mut picture = self.compose_for(shot, window)?;
         self.tell(std::mem::take(&mut picture.faults));
-        (self.session.controls.eye, self.session.controls.flat) = (picture.eye, picture.flat);
-        self.ear = picture.ear();
+        self.shown(&picture);
+        self.ears = picture.ears();
         Ok(picture)
     }
 
@@ -595,6 +609,15 @@ impl<G: Game> Host<G> {
     }
 }
 
+/// What lies at a pixel of this view, from front to back.
+fn picked(composer: &Composer, picture: &Composed, live: Live, art: &agentengine_sprite::Art, at: Vec2) -> Vec<Value> {
+    let mut found = picture.plane(live, art).map(|shot| crate::plane::pick(&shot, at)).unwrap_or_default();
+    if let (Some(eye), Some(world)) = (&picture.eye, live.world) {
+        found.extend(crate::inspect::pick(&composer.stage, world, eye, picture.size, at));
+    }
+    found
+}
+
 impl Host<dyn AnyGame> {
     /// What is in a picture, without drawing it. In that of the player also what is heard there.
     pub fn inspect(&mut self, shot: &Shot, most: usize) -> Result<Value> {
@@ -604,7 +627,7 @@ impl Host<dyn AnyGame> {
         if shot.sight == Sight::Game {
             let loudness = session.preferences().loudness();
             let library = &self.composer.library;
-            let (sounds, echo, cost) = session.heard_from(picture.ear(), |around| {
+            let (sounds, echo, cost) = session.heard_by(&picture.ears(), |around| {
                 let heard = session.now.list(around, session.tick, library, loudness, usize::MAX);
                 (heard, Now::echo(around, library), session.now.cost(around))
             });
@@ -1011,11 +1034,18 @@ impl Host<dyn AnyGame> {
         let picture = self.compose(shot)?;
         let live = self.session.live();
         let art = self.composer.library.art();
-        let mut found = picture.plane(live, &art).map(|shot| crate::plane::pick(&shot, at)).unwrap_or_default();
-        if let (Some(eye), Some(world)) = (&picture.eye, live.world) {
-            found.extend(crate::inspect::pick(&self.composer.stage, world, eye, picture.size, at));
+        if !picture.panes.is_empty() {
+            let mut found = Vec::new();
+            self.composer.each_pane(&picture, live, |composer, pane| {
+                if pane.area.has(at) {
+                    let [x, y] = pane.area.corner;
+                    let at = at - Vec2::new(x as f32, y as f32);
+                    found.extend(picked(composer, &pane.picture, live, &art, at));
+                }
+            });
+            return Ok(found.into());
         }
-        Ok(found.into())
+        Ok(picked(&self.composer, &picture, live, &art, at).into())
     }
 
     fn look(&mut self, args: &Value) -> Result<Value> {

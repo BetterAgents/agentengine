@@ -1,5 +1,5 @@
 about = "An arcade car that is fun at once: it holds the road, drifts with the handbrake and gets a boost for that, jumps, bumps into others, gets slow on grass and finds back when it lies on its roof. With springs, turning wheels, dust, skid marks, engine sound and a camera."
-tags = ["car", "drive", "racing", "kart", "vehicle", "drift", "boost", "arcade", "wheels", "camera"]
+tags = ["car", "drive", "racing", "kart", "vehicle", "drift", "boost", "arcade", "wheels", "camera", "split screen"]
 world = "space"
 use = """
 # In a scene. The cars of `vehicle/cars` are ready for it; any other needs a `body`, a `collider` and parts with the
@@ -41,6 +41,11 @@ for event in car::step(&mut self.world, step, &self.physics) {
 
 // To ask: `car.kmh()`, `car.level()` of the drift, `car.now` for the rest. Anybody drives a car with `car.wish`:
 // `move/driver` does it for the computer, and counts laps.
+
+// Two players, each with a car and a half of the window: the cameras have `camera.player = 1` and `camera.player = 2`.
+// Only the first car has `player = true`. In a command with the wish for the second one, as its `car.wish`:
+car::Wish::read(&self.world, &input.player(2))
+// How they come in and get their part of the interface: `agentengine recipes split-screen`.
 """
 needs = ["vehicle/cars"]
 

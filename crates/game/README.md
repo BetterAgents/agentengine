@@ -53,7 +53,7 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 - [`blocks`](Blocks.md) are ground to dig and build. [Surfaces](Surfaces.md): skies, colors, materials, `sway`, `water`. `describe land`: `terrain`, `grass`, `decal`.
 - `camera.lens = 35`, in millimetres, or `fov`. `focus = "player"` and `aperture = 2.8` blur the rest. `shot --frame NAME`
   finds a place for it. `rig = { kind = "behind", target = "player" }` follows and stays out of walls, `rig.frame =
-  "full"` finds how far away: `describe rig`. `solid = {}` follows the mesh. `body`, `character`, `joint` need `step.physics`.
+  "full"` finds how far away: `describe rig`. `camera.player = 2` is a [view for player 2](../../docs/recipes/split-screen.md). `solid = {}` follows the mesh. `body`, `character`, `joint` need `step.physics`.
 - A `walker` with a goal needs `step.navigate` before that, or `step.navigate2` in a flat world seen from above. It goes
   around what is solid or moves, and to the edge of an entity. `Group::to(place).send(..)` sends many in rows. `link = {
   to = [0, 3, -1] }` is a ladder or a door (not in flat worlds), `area = { size = [6, 2, 3], cost = 5 }` mud or a road.
