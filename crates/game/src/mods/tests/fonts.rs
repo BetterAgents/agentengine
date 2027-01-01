@@ -157,3 +157,40 @@ pub(super) fn mend(font: &mut [u8]) {
         font[record + 4..record + 8].copy_from_slice(&sum.to_be_bytes());
     }
 }
+
+/// The menus of a game with a font of its own. A mod replaces the file.
+#[test]
+fn only_safe_rust_reads_the_font_that_a_mod_gives_to_the_menus() -> Result<()> {
+    use agentengine_ui::Theme;
+    static THEME: Tuning<Theme> = Tuning::new("theme.toml", "[fonts]\ntext = 'fonts/menu.ttf'");
+    #[derive(Clone, Reflect)]
+    struct Menus {}
+    impl Game for Menus {
+        const NAME: &str = "sample";
+        type Command = ();
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+            settings.theme = Some(&THEME);
+        }
+        fn new(_: &mut Start) -> Result<Self> {
+            Ok(Self {})
+        }
+        fn step(&mut self, _: &mut Step<()>) {}
+        fn ui(&self, ui: &mut agentengine_ui::Ui, _: &mut Vec<()>) {
+            ui.label("MHM");
+        }
+    }
+    let root = tempdir()?;
+    let root = root.path();
+    write(root, "assets/fonts/menu.ttf", INTER);
+    write(&install(root, "wide", ""), "fonts/menu.ttf", GROTESK);
+    let readers = |names: &[&str]| -> Result<[usize; 2]> {
+        let mut play = Play::<Menus>::with_mods(root, 1, None, &selected(names))?;
+        play.ui()?;
+        Ok(play.host.composer.fonts()?.readers())
+    };
+    // The signs, the title and the two of the engine for its own pages.
+    assert_eq!(readers(&[])?, [5, 0]);
+    assert_eq!(readers(&["wide"])?, [4, 1]);
+    Ok(())
+}

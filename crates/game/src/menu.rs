@@ -119,6 +119,10 @@ impl Menu {
             (self.ui, self.theme) = (None, None);
             return Err(Fault { cause: format!("{} in `Game::ui`", fault.cause), ..fault });
         }
+        let own = &ui.theme().fonts;
+        if *own != Default::default() && session.settings.theme.is_none_or(|theme| theme.get().fonts != *own) {
+            session.once(&crate::letters::not_taken());
+        }
         if session.settings.ui_sounds {
             self.sounds.extend(ui.cues().iter().map(|cue| heard(*cue)));
         }
@@ -151,7 +155,7 @@ impl Menu {
         describe: impl FnMut(&mut Ui),
     ) -> Result<()> {
         let ui = self.ui.get_or_insert_with(|| {
-            let mut ui = Ui::with_theme(Faces { body: fonts::TEXT, heading: fonts::TITLE }, theme());
+            let mut ui = Ui::with_theme(crate::letters::OWN, theme());
             ui.rest();
             ui
         });

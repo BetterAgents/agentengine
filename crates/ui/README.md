@@ -60,9 +60,9 @@ assert!(ui.problems().is_empty());
 - **Many things:** `list` and `table` describe only the rows in view. `branch`: part of a tree. `reveal` goes to a row.
 - **Above the page:** `tip`, `tooltip`, `context_menu`, `toast`.
 - `lend(value)` before `frame` gives widgets of your own what is not in the state. They call `take_lent::<T>()`.
-- `Theme` is data. A TOML file names only what differs: `[colors]`, `accent = "#40c0ff"`. With `[pictures]` parts of one
-  image take the place of the drawn surfaces: `image = "sprites/skin.webp"`,
-  `button = { at = [0, 0, 64, 62], edge = [20, 20, 20, 26], over = [68, 0], down = [136, 0] }`. Corners keep their size.
+- `Theme` is data. A TOML file names only what differs: `[colors]`, `accent = "#40c0ff"`. `[fonts]` has files for `text`,
+  `title` and `fallback`, for whoever makes the `Fonts`. With `[pictures]` parts of one image replace the surfaces:
+  `image = "sprites/skin.webp"`, `button = { at = [0, 0, 64, 62], edge = [20, 20, 20, 26], over = [68, 0] }`.
 
 ## For agents
 

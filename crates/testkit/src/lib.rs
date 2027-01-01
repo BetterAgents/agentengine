@@ -1,4 +1,7 @@
 //! Headless harness, image comparison and contact sheets.
+mod font;
+pub use font::{block_font, font_with};
+
 /// WARP stores the whole scene in system memory. Keep one world alive at a time
 /// there, without making simulations or tests on hardware wait for it.
 /// Take this on the test thread before starting the loading jobs.

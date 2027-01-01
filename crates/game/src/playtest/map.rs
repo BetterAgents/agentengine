@@ -1,7 +1,7 @@
 //! Where the bots were and where they died, over a picture of the level.
 use super::runner::Runner;
-use crate::frame::fonts;
 use crate::game::Game;
+use crate::letters::OWN;
 use crate::look::{Mood, Sky};
 use crate::picture::{Pixels, Shot};
 use crate::view::{Sight, fit};
@@ -99,7 +99,7 @@ pub fn draw<G: Game>(runner: &mut Runner<G>, marks: &Marks, graphics: bool) -> R
     let edge = (marks.deaths.len() < 300).then(|| Color::BLACK.with_alpha(f64::from(much) * 0.5));
     dots(&marks.deaths, if edge.is_some() { 6. } else { 5. }, color(DEATH, much), edge);
     let write = |canvas: &mut Canvas, text: &str, at: Vec2, size: u16, ink: Color| {
-        canvas.draw_string(fonts::TEXT, at, text, Align::Left, -1., size, ink);
+        canvas.draw_string(OWN.body, at, text, Align::Left, -1., size, ink);
     };
     for (at, name) in &marks.found {
         let Some(at) = place(*at) else { continue };
@@ -124,7 +124,7 @@ pub fn draw<G: Game>(runner: &mut Runner<G>, marks: &Marks, graphics: bool) -> R
             continue;
         }
         let fonts = runner.host.composer.fonts()?;
-        x -= fonts.get_string_size(fonts::TEXT, text, Align::Left, -1., 15).map_or(60., |size| size.x);
+        x -= fonts.get_string_size(OWN.body, text, Align::Left, -1., 15).map_or(60., |size| size.x);
         write(&mut canvas, text, Vec2::new(x, 23.), 15, Color::WHITE);
         canvas.draw_circle(Vec2::new(x - 12., 17.), 6., color(ink, 1.), true, -1., true);
         x -= 38.;

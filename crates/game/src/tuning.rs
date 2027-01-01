@@ -82,7 +82,7 @@ pub(crate) fn read<T: Reflect>(path: &str, text: &str) -> Result<T, Vec<Fault>> 
 }
 
 /// Where the last part of a path that the file has is written, with a key below it. 0 if it has none of them.
-fn line(text: &str, path: &str, key: Option<&str>) -> u32 {
+pub(crate) fn line(text: &str, path: &str, key: Option<&str>) -> u32 {
     let Ok(file) = DeTable::parse(text) else { return 0 };
     let (mut table, mut list) = (Some(file.get_ref()), None);
     let mut found = None;

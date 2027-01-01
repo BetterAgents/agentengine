@@ -43,7 +43,7 @@ impl Game for State {
         settings.bindings.action("haunt", ["space", "pad south"]).axis("right", ["a/d", "pad left x"]);
         settings.bindings.axis("up", ["s/w", "pad left y"]).label("up", "Down/Up"); // For `ui.keys()`.
         settings.tables.push(&TUNE);
-        // `settings.theme` gives the interface other colors and pictures, and `settings.cursors` the pointer, which is a
+        // `settings.theme` gives the interface other colors, pictures and fonts, and `settings.cursors` the pointer, which is a
         // sword over an enemy with `frame.cursor("sword")` in `draw`. `kits ui` has both.
     }
     fn types(types: &mut Types) {

@@ -6,6 +6,7 @@ use crate::focus;
 use crate::frame::{self, Frame, Marks, fonts};
 use crate::framing::{self, Framed};
 use crate::game::Mouse;
+use crate::letters::Letters;
 use crate::library::Library;
 use crate::look::{Camera, Light, Sky, Smoothing};
 use crate::map_shaders::{Brings, Own, Reach};
@@ -328,6 +329,7 @@ pub struct Composer {
     map: Option<MapShaders>,
     brought: Option<Brought>,
     fonts: Option<Fonts>,
+    letters: Letters,
     pub(crate) weather: Weather,
 }
 
@@ -361,7 +363,15 @@ pub(crate) fn blind() -> Fault {
 
 impl Composer {
     pub fn new(library: Library) -> Self {
-        Self { library, stage: Stage::default(), map: None, brought: None, fonts: None, weather: Weather::default() }
+        Self {
+            library,
+            stage: Stage::default(),
+            map: None,
+            brought: None,
+            fonts: None,
+            letters: Letters::default(),
+            weather: Weather::default(),
+        }
     }
 
     /// A run recorded before a file edit has its own models, textures and
@@ -377,17 +387,17 @@ impl Composer {
     /// Reading the fonts takes a few milliseconds, which a game without a picture does not spend.
     pub fn fonts(&mut self) -> Result<&mut Fonts> {
         if self.fonts.is_none() {
-            let mut fonts = Fonts::new()?;
-            for (bytes, wanted) in [
-                (include_bytes!("../../canvas/fonts/inter.ttf").as_slice(), fonts::TEXT),
-                (include_bytes!("../../canvas/fonts/space-grotesk.ttf").as_slice(), fonts::TITLE),
-            ] {
-                let font = fonts.add(Arc::from(bytes), 0)?;
-                debug_assert_eq!(font, wanted);
-            }
-            self.fonts = Some(fonts);
+            self.fonts = Some(self.letters.fonts(&self.library)?);
         }
         self.fonts.as_mut().ok_or_else(|| Fault::new("no fonts"))
+    }
+
+    /// The same with the files that the theme of this game names, as they are now.
+    pub fn fonts_for(&mut self, session: &Session<dyn AnyGame>) -> Result<&mut Fonts> {
+        if self.letters.look(session.settings.theme, &self.library) {
+            self.fonts = None;
+        }
+        self.fonts()
     }
 
     /// `menus` are the interfaces over the picture, from below, with the size that they were described for.
@@ -497,7 +507,7 @@ impl Composer {
         });
         let sky = scene.and_then(|world| world.first::<Sky>()).map_or_else(Sky::default, |(_, sky)| sky.clone());
         let tick = session.tick.seconds() - (1. - shot.weight) * agentengine_core::Tick::DT;
-        self.fonts()?;
+        self.fonts_for(session)?;
         let Some(fonts) = &mut self.fonts else { return Err(Fault::new("no fonts")) };
         let now = game.view().unwrap_or_default();
         let view = match &follows {

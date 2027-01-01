@@ -389,7 +389,7 @@ pub struct Settings {
     pub map_navigation: Option<agentengine_nav::NavSettings>,
     /// Stand still while the player looks at another window.
     pub pauses: bool,
-    /// Colors and sizes of the interface: `Some(&THEME)` with
+    /// Colors, sizes and fonts of the interface: `Some(&THEME)` with
     /// `static THEME: Tuning<Theme> = Tuning::new("theme.toml", include_str!("../theme.toml"));`
     pub theme: Option<&'static Tuning<Theme>>,
     /// Pictures in place of the pointer of the system, see [`Cursors`](crate::Cursors).

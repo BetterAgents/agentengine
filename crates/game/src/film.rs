@@ -4,10 +4,10 @@
 //! say where something moves and which moments differ most, and only those are drawn, large and only that part.
 use crate::any::AnyGame;
 use crate::closeup::{Bounds, fitting, grown, join, part, sides};
-use crate::frame::fonts;
 use crate::game::Game;
 use crate::host::{Host, known};
 use crate::inspect::texts;
+use crate::letters::OWN;
 use crate::motion::record::{View, figures, lens, view};
 use crate::picture::{Composed, Part, Pixels, Shot, only_drawn};
 use crate::rig::Rig;
@@ -451,7 +451,7 @@ fn together(cells: &[(Pixels, String)], columns: usize, fonts: &mut Fonts) -> Re
             rgba[to..to + long].copy_from_slice(&cell.rgba[from..from + long]);
         }
         let at = Vec2::new(x as f32 + 4., (y + h) as f32 + 19.);
-        canvas.draw_string(fonts::TEXT, at, label, Align::Left, -1., 17, Color::rgb(0.92, 0.93, 0.95));
+        canvas.draw_string(OWN.body, at, label, Align::Left, -1., 17, Color::rgb(0.92, 0.93, 0.95));
     }
     let mut tessellator = Tessellator::default();
     let geometry = tessellator.tessellate(&canvas, Transform2D::IDENTITY, Some(fonts))?;

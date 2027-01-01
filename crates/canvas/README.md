@@ -23,11 +23,13 @@ UVs are normalized, RGBA is straight and indices are u32.
 
 ## Fonts
 
-Load the two TTF files with `FontBook::load(path, 0)` or add shared bytes.
-Set `book.system_fallback(agentengine_platform::fonts::system_font)` before
-building. Canvas and FontBook are Send + Sync. Clone the book and call
-`build()` on each worker to get the same font IDs with local FreeType faces.
-Use the assigned IDs. Zero is reserved for the bundled symbols.
+Load TTF files with `FontBook::load(path, 0)` or add shared bytes. Set
+`book.system_fallback(agentengine_platform::fonts::system_font)` before
+building. Canvas and FontBook are Send + Sync. Clone the book and call `build()`
+on each worker to get the same font IDs with local FreeType faces. Zero is
+reserved for the bundled symbols. With `fall_back(font, &others)` a letter that
+`font` lacks comes from the first of them that has it. `edition()` changes with
+the fonts, so measure again then. A variable font is drawn at weight 400.
 
 FreeType and HarfBuzz are C code, so `add` and `load` are only for fonts that
 come with the game. Add a font of a mod with `add_untrusted(&bytes, 0)`, on
