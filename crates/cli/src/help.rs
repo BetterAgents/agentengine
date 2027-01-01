@@ -764,7 +764,8 @@ worktree                        all of them with the size of build and scratch, 
                                 the command that cleans each finished one
 worktree --clean NAME           remove target of a finished worktree, and what its games make again in .x. Give a path
                                 for an ambiguous name, and `.` for the one you stand in, at the end of your work
-worktree --remove NAME          remove ../NAME, or else the only one that is called so. The branch stays
+worktree --remove NAME [--delete-saves]
+                                remove ../NAME, or else the only one that is called so. The branch stays
   The new worktree gets its own build folders. On APFS and Linux with reflinks, copies share space until they
   change. On Linux without reflinks, a plain copy of at most 20 GB can start if it leaves at least 15 GiB free.
   Submodules are filled from here, and files that cargo reads and git ignores come along: Cargo.lock,
@@ -786,8 +787,9 @@ worktree --remove NAME          remove ../NAME, or else the only one that is cal
   it along. They refuse while a repository in it, or in target/tmp of the tests, has work that is not committed or on
   no remote.
   --remove refuses while there is work that would be lost: files that are not committed, commits that are on no
-  branch, and in submodules commits that are on no remote and in no other worktree. It says which. What git ignores
-  goes with the folder."),
+  branch, and in submodules commits that are on no remote and in no other worktree. It says which. It also refuses for
+  what --clean would leave in the .x of a game, such as saved games, and names it. With --delete-saves that goes too.
+  What git ignores elsewhere goes with the folder."),
     ("call", "\
 call VERB [name=value ..] | call VERB {name: value}
   Any verb of the socket or of the game itself, with its arguments.

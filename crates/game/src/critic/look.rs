@@ -238,7 +238,6 @@ impl<G: Game> Host<G> {
                 let own = Shot { size: area.size, player: Some(alone(*view)), ..shot.clone() };
                 let mut picture = host.compose(&own)?;
                 let sight = sights.entry(*view).or_default();
-                let is_first = *view == parts[0].0;
                 let [left, top] = area.corner.map(|side| side as f32);
                 if let Some(world) = host.session.world() {
                     if let Some(eye) = &picture.eye {
@@ -250,7 +249,7 @@ impl<G: Game> Host<G> {
                         art.look(world, &stage.items, &seen, sight.who, moment.tick);
                         let solids = Solids::of(stage);
                         #[cfg(not(feature = "packaged"))]
-                        if only.is_none() && is_first {
+                        if only.is_none() && *view == parts[0].0 {
                             advice.scene(host, &picture, &solids, &seen, flaws);
                         }
                         sight.eyes.stands((stage, &solids), world, (*view, eye, &of(*view)), moment.tick, every, flaws);

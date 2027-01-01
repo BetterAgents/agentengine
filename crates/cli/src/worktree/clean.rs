@@ -1,6 +1,6 @@
 //! A cleanup suggestion and the explicit command have the same requirements. Never infer a
 //! finished build from a name, a missing branch, or the timestamp of the top directory alone.
-mod games;
+pub(super) mod games;
 mod guard;
 mod inventory;
 mod list;
@@ -13,6 +13,7 @@ use crate::problem::{Problem, Result};
 use crate::process::ask;
 use agentengine_turns::{Job, snapshot};
 use inventory::Inventory;
+pub(super) use list::called;
 pub use list::{list, told};
 use serde_json::json;
 use std::fs::{self, File, Metadata};

@@ -1125,6 +1125,75 @@ fn what_games_make_again_goes_with_the_build_and_what_they_saved_stays() {
 }
 
 #[test]
+fn a_worktree_with_saved_games_goes_only_with_a_clear_word() {
+    let (one, wheel) = (Repository::new(), Repository::new());
+    let root = &one.root;
+    write(root, ".gitignore", ".x/\npriv/\n");
+    write(root, "sure/.x/tracked", "safe");
+    good(root, "git", &["add", "-f", "sure/.x/tracked"]);
+    let url = wheel.root.to_str().unwrap();
+    good(root, "git", &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", url, "wheel"]);
+    commit(root);
+    tool(root, &["worktree", "two"]);
+    let two = root.with_file_name("two");
+    let remove = &["worktree", "--remove", "two"];
+    write(&two, "game/.x/assets/blobs/1", "cooked");
+    write(&two, "game/.x/run.lock", "");
+    write(&two, "game/.x/saves/one.json", "saved");
+    write(&two, "game/.x/playtest/1-crash.play", "step 5");
+    // A submodule goes away too, and so do its games.
+    let info = good(&two.join("wheel"), "git", &["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]);
+    write(Path::new("/"), info.trim().trim_start_matches('/'), ".x/\n");
+    write(&two, "wheel/kits/.x/my.play", "step 5");
+    let said = refused(root, remove);
+    says(&said, &["saved games", "game/.x/playtest because of game/.x/playtest/1-crash.play, game/.x/saves"]);
+    says(&said, &[", wheel/kits/.x/my.play", "copy", "--remove two --delete-saves"]);
+    assert!(!said.contains("assets") && !said.contains("run.lock"), "{said}");
+    fs::remove_dir_all(two.join("game/.x/saves")).unwrap();
+    fs::remove_dir_all(two.join("game/.x/playtest")).unwrap();
+    says(&refused(root, remove), &["two has", ": wheel/kits/.x/my.play"]);
+    // The word is for games. Work in a repository is told apart from it.
+    good(&two.join("game/.x/assets"), "git", &["init", "-q", "made"]);
+    write(&two, "game/.x/assets/made/idea", "work");
+    let word = &["worktree", "--remove", "two", "--delete-saves"];
+    says(&refused(root, word), &["assets/made has work that is not committed"]);
+    fs::remove_dir_all(two.join("game/.x/assets/made")).unwrap();
+    says(&refused(root, &["worktree", "--clean", "two", "--delete-saves"]), &["is for `--remove`"]);
+    assert!(two.join("wheel/kits/.x/my.play").is_file());
+    says(&tool(root, word), &["two is gone"]);
+    assert!(!two.exists());
+    // What is made again is no reason to keep it.
+    tool(root, &["worktree", "two"]);
+    write(&two, "game/.x/assets/blobs/1", "cooked");
+    write(&two, "game/.x/kits/use.txt", "how");
+    write(&two, "sure/.x/assets/blobs/1", "cooked");
+    write(&two, "priv/game/.x/assets/blobs/1", "cooked");
+    says(&tool(root, remove), &["two is gone"]);
+    // Git is silent about what lies beside a file that it knows, and in a folder that it ignores as a whole. All is
+    // named, however much it is, and once more when it is gone.
+    let spaced = "../my games/it's";
+    tool(root, &["worktree", spaced, "--branch", "three"]);
+    let three = root.with_file_name("my games").join("it's");
+    (0..9).for_each(|i| write(&three, &format!("game/.x/new-{i}/file"), ""));
+    write(&three, "sure/.x/saves/one.json", "saved");
+    write(&three, "priv/game/.x/saves/one.json", "saved");
+    let said = refused(root, &["worktree", "--remove", spaced]);
+    let all = ["game/.x/new-0", "game/.x/new-8", "priv/game/.x/saves", "sure/.x/saves"];
+    says(&said, &all);
+    assert!(!said.contains("tracked") && said.contains(r"my games/it'\''s' --delete-saves"), "{said}");
+    good(&three.join("priv"), "git", &["init", "-q", "made"]);
+    write(&three, "priv/made/idea", "work");
+    says(&refused(root, &["worktree", "--remove", spaced, "--delete-saves"]), &["priv/made has work"]);
+    fs::remove_dir_all(three.join("priv/made")).unwrap();
+    says(&refused(root, &["worktree", "--remove", spaced, "--delete-saves=false"]), &["says too much"]);
+    says(
+        &tool(root, &["worktree", "--remove", spaced, "--delete-saves"]),
+        &[&["is gone", "With it went"], &all[..]].concat(),
+    );
+    assert!(!three.exists());
+}
+
+#[test]
 fn work_in_the_scratch_folder_that_is_nowhere_else_stays() {
     let one = Repository::new();
     let root = &one.root;
