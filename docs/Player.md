@@ -97,6 +97,29 @@ assert_eq!((play.game().level, play.preferences().music), (2, 0.5));
   up, and never to more than all. `step.rumble(0.5, 0.2).player = Some(2)` is for one of several people. `play.rumbles()` tells a test what was asked for. It works on Windows and Linux. The
   library for gamepads has none on a Mac, and the row of the page is grey there.
 
+## When the game breaks
+
+A game for players that cannot go on tells it and writes two files into `crash` in the folder of the player: a report,
+and a recording of the last 10 to 20 minutes that leads there, or of all if there were fewer. Send yourself both, and play the recording in the version that
+the report names:
+
+```sh
+cargo run -- --replay climb-1767225600-tick51234.replay            # ends in the same fault, or says that it is mended
+cargo run -- --replay climb-1767225600-tick51234.replay --window   # the same to look at, for a fault in a picture
+```
+
+- **The engine sends nothing.** The player reads where the files are. A game that wants to have them asks the player
+  itself.
+- The report has the fault, the versions of the game and the engine, the system, the graphics card with its driver, the
+  tick, the seed, the scene, the mods and the last warnings. It has no folders, and no name of the account.
+- The recording has the whole state of the game, what it keeps for the player and every command. So a name that the player
+  has typed into the game is in there.
+- Two copies of the game and about 16 MB of commands lie in memory, and as much of what mods did. Five reports stay, with 64 MB in all. A world with
+  more than 100 000 entities has no recording.
+- A guest in a room has at most the state of its last picture, because a room runs at its host. There is only a report
+  for a panic in the solver of the physics on several threads, and for one that is in no step and no picture. A program
+  that the system ends by force leaves nothing, nor does a room that the game opens without `lobby`.
+
 ## Saved games
 
 `step.save("quick")` and `step.load("quick")` are all that one saved game needs. For a page on which the player chooses,

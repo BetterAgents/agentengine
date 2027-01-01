@@ -131,6 +131,34 @@ fn one_window_can_draw_a_room_and_then_its_original_menu() -> Result {
     Ok(())
 }
 
+/// The files of an installed game belong to nobody who plays, and a room has no error output of its own.
+#[test]
+fn a_room_that_breaks_leaves_its_report_with_the_player() -> Result {
+    let (folder, home) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut window = Window::new(folder.path())?;
+    let mut clip = Memory::default();
+    window.host.session.keeps = false;
+    window.host.session.reports = Some(crate::report::Reports::new("line", folder.path(), home.path()));
+    window.host.session.talk();
+    window.go(Action::Host, &mut clip)?;
+    assert!(window.host.session.talks);
+    // As in a game for players.
+    window.host.session.keeps = false;
+    window.tick(&mut clip)?;
+    window.host.session.state.game.joined.clear();
+    window.tick(&mut clip)?;
+    let notice = &window.info().notice;
+    assert!(notice.contains("self.joined.contains") && notice.contains("a report lies in"), "{notice}");
+    assert_eq!(window.info().stage, Stage::Menu);
+    let files = || std::fs::read_dir(home.path().join("crash")).map(|files| files.count());
+    assert_eq!(files()?, 2);
+    assert!(!folder.path().join(".x/crash").exists());
+    // The next one leaves its own.
+    window.go(Action::Host, &mut clip)?;
+    assert_eq!(window.info().stage, Stage::Hosting);
+    Ok(())
+}
+
 #[test]
 fn the_menu_can_host_join_play_and_return_after_host_loss() -> Result {
     let folder = tempfile::tempdir()?;

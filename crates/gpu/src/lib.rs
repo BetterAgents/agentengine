@@ -2,7 +2,7 @@
 use agentengine_core::{Fault, Result};
 use pollster::block_on;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicUsize, Ordering},
 };
 pub use wgpu;
@@ -29,6 +29,13 @@ pub struct Gpu {
     entries: Entries,
     made: AtomicUsize,
     blit: util::TextureBlitter,
+}
+
+static OPENED: Mutex<Option<String>> = Mutex::new(None);
+
+/// The card that was opened last, and its driver, for a report about a failure.
+pub fn opened() -> Option<String> {
+    OPENED.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 fn fault(e: impl std::fmt::Display) -> Fault {
@@ -220,6 +227,11 @@ impl Gpu {
     }
 
     fn from_device(adapter: Adapter, device: Device, queue: Queue) -> Result<Self> {
+        let info = adapter.get_info();
+        let driver = [info.driver, info.driver_info].join(" ");
+        let driver = if driver.trim().is_empty() { "that of the system" } else { driver.trim() };
+        *OPENED.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(format!("{} with {:?}, driver: {driver}", info.name, info.backend));
         let features = device.features();
         let errors = Arc::new(Mutex::new(Errors::default()));
         let uncaptured = errors.clone();

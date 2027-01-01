@@ -3,6 +3,7 @@ use crate::blame;
 use crate::host::Host;
 use crate::prelude::*;
 use crate::recording;
+use crate::report::Reports;
 use crate::tape::{Hands, Tape};
 use agentengine_sim::check;
 use std::cell::Cell;
@@ -362,6 +363,60 @@ fn a_crash_keeps_what_was_done_before_it() {
     // The repaired step goes on to the blow of the mod, which nobody had come to.
     assert_eq!((&answer["mended"], &answer["unanswered"]), (&json!(true), &json!(1)));
     same(&Replay::from_bytes(&std::fs::read(&new).unwrap()).unwrap());
+}
+
+/// The recording of a player begins later again and again, and so does what the mods did.
+#[test]
+fn a_crash_at_a_player_has_the_last_minutes_of_the_mods() {
+    let (root, mut session, _) = modded();
+    let home = tempfile::tempdir().unwrap();
+    session.keeps = false;
+    let mut reports = Reports::new("duel", root.path(), home.path());
+    reports.part = 50;
+    session.reports = Some(reports);
+    go(&mut session, 149);
+    let (_other, mut other, _) = modded();
+    go(&mut other, 149);
+    BREAKS.set(true);
+    session.send(Command::Last);
+    session.step();
+    BREAKS.set(false);
+    let all = std::fs::read_dir(home.path().join("crash")).unwrap().map(|file| file.unwrap().path());
+    let file = all.into_iter().find(|file| file.extension().is_some_and(|end| end == "replay")).unwrap();
+    let old = Replay::from_bytes(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!((old.from, old.until), (Tick(50), Tick(150)));
+    let memory = recording::unwrap(&old.start).unwrap().mods().unwrap().unwrap();
+    assert!(memory.table.unwrap().ticks.keys().all(|tick| (51..=150).contains(tick)));
+    // Without the mods it goes the same way, to the same end.
+    let (_third, mut third) = plain();
+    third.play(old).unwrap();
+    while third.tick < Tick(149) {
+        third.step();
+    }
+    assert_eq!(third.hash(), other.hash());
+    BREAKS.set(true);
+    third.step();
+    BREAKS.set(false);
+    assert!(third.broken.as_ref().is_some_and(|fault| fault.cause.contains("nobody has won")), "{:?}", third.broken);
+}
+
+/// Their log has a limit of its own, and the recording takes a later start before it is full.
+#[test]
+fn mods_that_do_much_leave_the_last_minutes_too() {
+    let (root, mut session, _) = modded();
+    let home = tempfile::tempdir().unwrap();
+    session.keeps = false;
+    session.reports = Some(Reports::new("duel", root.path(), home.path()));
+    go(&mut session, 1);
+    session.state.mods_log().unwrap().limit = 3000;
+    go(&mut session, 1000);
+    assert!(!texts(&session).contains("always runs now begins"), "{}", texts(&session));
+    session.has_no_picture(agentengine_core::Fault::new("no picture"));
+    let mut all = std::fs::read_dir(home.path().join("crash")).unwrap().map(|file| file.unwrap().path());
+    let file = all.find(|file| file.extension().is_some_and(|end| end == "replay")).unwrap();
+    let old = Replay::from_bytes(&std::fs::read(file).unwrap()).unwrap();
+    assert!((20..900).contains(&(old.until.0 - old.from.0)), "{} ticks", old.until.0 - old.from.0);
+    same(&old);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 //! What stays when a game panics: where it was, a recording that leads there, and the state before.
+use crate::report::Reports;
 use agentengine_core::{Fault, jobs};
 use std::io::Write;
 use std::panic::Location;
@@ -16,13 +17,28 @@ pub fn file(at: &Location<'_>) -> String {
     at.file().replace('\\', "/")
 }
 
-/// Where the reports of this program go, without the ending.
-static REPORT: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Where the reports of this program go: for an author a file without its ending.
+enum Place {
+    Author(PathBuf),
+    Player(Reports),
+}
+static REPORT: Mutex<Option<Place>> = Mutex::new(None);
 
 /// Put the report about a panic that ends the program beside the recordings that others leave.
 pub fn report_to(folder: &Path, name: &str) {
     let file = folder.join(format!("{name}-{}", std::process::id()));
-    *REPORT.lock().unwrap_or_else(PoisonError::into_inner) = Some(file);
+    *REPORT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Place::Author(file));
+}
+/// The same for a player.
+pub(crate) fn report_for(reports: Option<Reports>) {
+    *REPORT.lock().unwrap_or_else(PoisonError::into_inner) = reports.map(Place::Player);
+}
+/// A player gets a report about a failure that ends the program, unless there is one. The fault then says where it lies.
+pub(crate) fn last(fault: Fault) -> Fault {
+    match &*REPORT.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some(Place::Player(reports)) => reports.leave(fault, &[], None),
+        _ => fault,
+    }
 }
 
 /// Hear of every panic from now on.
@@ -57,19 +73,24 @@ pub fn listen() {
 /// The other threads of the step wait for this one for good, and the thread of the game waits for them. It has the
 /// recording, so that is lost.
 fn end(fault: Fault) -> ! {
-    let fault = fault.fix(
+    let told = fault.clone().fix(
         "a panic in the solver of the physics ends the program when several threads share the step, and then there is \
          no recording. `RAYON_NUM_THREADS=1` in the environment gives it: play the same again with that, and the \
          panic leaves the recording in `.x/crash`",
     );
-    // `eprintln!` would tell it to the test that has started this thread, and nobody would read it there.
-    let _ = writeln!(std::io::stderr(), "{fault}");
     // The solver can panic on several threads at once. Whoever comes later waits here until the program is gone, or it
     // would end it before the report is written.
     let report = REPORT.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(file) = report.as_ref().map(|file| file.with_added_extension("txt")) {
+    let told = match &*report {
+        Some(Place::Player(reports)) => reports.leave(fault, &[], None),
+        _ => told,
+    };
+    // `eprintln!` would tell it to the test that has started this thread, and nobody would read it there.
+    let _ = writeln!(std::io::stderr(), "{told}");
+    if let Some(Place::Author(file)) = &*report {
+        let file = file.with_added_extension("txt");
         let _ = file.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(file, format!("{fault}\n"));
+        let _ = std::fs::write(file, format!("{told}\n"));
     }
     std::process::exit(101)
 }

@@ -99,6 +99,7 @@ pub fn export<G: Game>(folder: &Path, out: &Path) -> Result<String> {
     let credits = beside(folder, &files, CREDITS)?;
     let program = build(folder, &plan)?;
     std::fs::write(files.join("NOTICES.txt"), notices)?;
+    std::fs::write(files.join(crate::report::VERSION), format!("{}\n", plan.version))?;
     let size = |file: &Path| std::fs::metadata(file).map_or(0., |data| data.len() as f64 / 1e6);
     #[cfg(target_os = "macos")]
     let place = {

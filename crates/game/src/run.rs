@@ -3,7 +3,7 @@ use crate::args::{Args, HELP};
 use crate::base::Base;
 #[cfg(not(feature = "packaged"))]
 use crate::blame;
-use crate::crash::{UNFINISHED, guard};
+use crate::crash::{self, UNFINISHED, guard};
 use crate::files::{Files, Made};
 use crate::frame_log::{FrameLog, Picture};
 use crate::game::{Game, Mouse, Settings};
@@ -12,6 +12,7 @@ use crate::picture::{Pixels, Shot};
 use crate::player::{self, Player};
 use crate::proof::Proof;
 use crate::recording::{again, missing_mods, play, recorded_reason, same_scenes, was_won};
+use crate::report::Reports;
 use crate::rumble::Shaker;
 use crate::saves::{Saves, shared};
 use crate::session::Session;
@@ -71,7 +72,10 @@ pub(crate) fn program<G: Game>(
         return;
     }
     // Everything is gone before the program ends, such as the file of the socket.
-    match start::<G>(&args, &from, prepare, show) {
+    let begin = || start::<G>(&args, &from, prepare, show);
+    // An author sees a panic and where it was. A player has only what stays of it.
+    let done = if cfg!(feature = "packaged") { guard(begin).flatten().map_err(crash::last) } else { begin() };
+    match done {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
         Err(fault) => {
@@ -186,6 +190,8 @@ fn start<G: Game>(
     // Players have their own folder, and nobody else may write into it.
     let profile =
         if cfg!(feature = "packaged") { Some(GameFolders { name: G::NAME, old: None }.open_game()?) } else { None };
+    let reports = profile.as_ref().map(|profile| Reports::new(G::NAME, &args.folder(), profile.path()));
+    crash::report_for(reports.clone());
     // Who plays is known before the first state, which may depend on it.
     let player = match (&args.player, &profile) {
         (Some(file), _) => Player::open(std::path::absolute(file)?),
@@ -216,6 +222,7 @@ fn start<G: Game>(
     }
     if let Some(profile) = &profile {
         session.saves = shared(Saves::folder(profile.path().to_owned()));
+        session.reports = reports;
     }
     if let Some(file) = &args.state {
         let bytes = std::fs::read(file).map_err(|e| Fault::from(e).at(file.display().to_string(), 0))?;
@@ -717,18 +724,31 @@ struct Outer<G: Game> {
     failed: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
+impl<G: Game> Outer<G> {
+    /// The window cannot go on, such as without its card. That ends the program, and here is still what was recorded.
+    fn ends(&mut self, fault: Fault) -> Fault {
+        let session = &mut self.screen.host.session;
+        if session.reports.is_none() {
+            return fault;
+        }
+        crash::report_for(None);
+        session.break_off(fault);
+        session.broken.clone().expect("it was just broken off")
+    }
+}
+
 impl<G: Game> App for Outer<G> {
     fn ready(&mut self, desktop: &mut Desktop) -> Result<()> {
-        self.screen.open(&desktop.window)
+        self.screen.open(&desktop.window).map_err(|fault| self.ends(fault))
     }
     fn wait(&mut self, desktop: &mut Desktop) -> Result<()> {
-        self.screen.wait(desktop)
+        self.screen.wait(desktop).map_err(|fault| self.ends(fault))
     }
     fn input(&mut self, event: Input) {
         self.screen.input(event);
     }
     fn draw(&mut self, desktop: &mut Desktop) -> Result<bool> {
-        let goes_on = self.screen.draw(desktop)?;
+        let goes_on = self.screen.draw(desktop).map_err(|fault| self.ends(fault))?;
         self.failed.set(self.screen.failed);
         Ok(goes_on)
     }
