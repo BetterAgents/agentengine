@@ -46,10 +46,23 @@ pub fn make() -> Vec<u8> {
 }
 
 fn generate(expressive: bool) -> Vec<u8> {
-    let parts = body::parts();
+    let mut parts = body::parts();
     // The clips need the skeleton, so it is read back once without them.
     let still = file::write(&parts, &[], false);
-    let gltf = agentengine_assets::read_gltf("mannequin.glb", &still, |_| None).expect("the new file can be read");
+    let mut gltf = agentengine_assets::read_gltf("mannequin.glb", &still, |_| None).expect("the new file can be read");
+    // The engine draws this file without cooking it. The one with a face is for the assets of a game, which are cooked.
+    if !expressive {
+        agentengine_assets::coarser_levels(&mut gltf.model).expect("the new file is whole");
+        for (part, surface) in parts.iter_mut().zip(&gltf.model.meshes[0].surfaces) {
+            // A model is clockwise, and a file is not.
+            let corners = |lod: &agentengine_assets::Lod| {
+                let mut corners = gltf.model.corners(lod.first_index, lod.indices);
+                corners.as_chunks_mut::<3>().0.iter_mut().for_each(|face| face.swap(1, 2));
+                corners
+            };
+            part.levels = surface.lods.iter().map(|lod| (lod.edge, corners(lod))).collect();
+        }
+    }
     let clips = motion::clips(&agentengine_animation::Skeleton::of(&gltf.model));
     file::write(&parts, &clips, expressive)
 }

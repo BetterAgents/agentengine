@@ -134,7 +134,7 @@ impl Default for SoundSettings {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct ModelSettings {
-    /// Whether it gets coarser levels. Without an answer only a heavy one does.
+    /// Whether it gets coarser levels. Without an answer a heavy one and a figure do.
     pub lods: Option<bool>,
     /// For heavy files, make longer whole-surface chains by triangle count.
     pub halves: bool,
