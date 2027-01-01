@@ -246,10 +246,13 @@ jobs:
       TITLE: The tests on main fail
     steps:
       - run: |
-          open=$(gh issue list --author app/github-actions --state open --limit 100 --json number,title \
-            --jq '[.[] | select(.title == env.TITLE)][0].number // empty')
+          # Not with --author: for this app it finds nothing.
+          open=$(gh issue list --state open --limit 100 --json number,title,author \
+            --jq '.[] | select(.title == env.TITLE and .author.is_bot) | .number')
           if [ "$PASSED" = true ]; then
-            [ -z "$open" ] || gh issue close "$open" --comment "\`main\` passes again at $GITHUB_SHA: $RUN"
+            for number in $open; do
+              gh issue close "$number" --comment "\`main\` passes again at $GITHUB_SHA: $RUN"
+            done
           elif [ -z "$open" ]; then
             gh issue create --title "$TITLE" --body "At $GITHUB_SHA: $RUN
 
