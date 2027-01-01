@@ -185,3 +185,133 @@ fn an_agent_finds_the_methods_for_several_people() {
         assert!(told.contains(method.trim_start_matches("pub fn ")), "{told}");
     }
 }
+
+/// A pause that belongs to whoever has pressed it, and a colour for each.
+#[derive(Clone, Reflect)]
+struct Lounge {
+    pause: usize,
+    colors: Vec<usize>,
+    hits: Vec<String>,
+}
+#[derive(Clone, Reflect)]
+enum Say {
+    Pause(usize),
+    Color(usize, usize),
+    Hit(String),
+}
+impl Game for Lounge {
+    const NAME: &str = "lounge";
+    type Command = Say;
+    fn settings(settings: &mut Settings) {
+        settings.bindings.action("jump", ["space", "pad south"]).action("menu", ["escape", "pad start"]);
+    }
+    fn new(_: &mut Start) -> Result<Self> {
+        Ok(Self { pause: 0, colors: vec![0; 3], hits: Vec::new() })
+    }
+    fn controls(&self, input: &Controls, send: &mut Vec<Say>) {
+        input.join("jump", 3);
+        for who in 1..=3 {
+            let own = input.player(who);
+            send.extend((self.pause == 0 && own.pressed("menu")).then_some(Say::Pause(who)));
+            send.extend(own.pressed("jump").then(|| Say::Hit(format!("{who} jumps"))));
+        }
+    }
+    fn step(&mut self, step: &mut Step<Say>) {
+        for command in step.commands {
+            match command {
+                Say::Pause(who) => self.pause = *who,
+                Say::Color(who, color) => self.colors[who - 1] = *color,
+                Say::Hit(what) => self.hits.push(what.clone()),
+            }
+        }
+    }
+    fn ui(&self, ui: &mut Ui, send: &mut Vec<Say>) {
+        if self.pause > 0 {
+            ui.for_player(self.pause, |ui| {
+                ui.id("pause").panel(|ui| {
+                    ui.label(format!("{:?}", ui.grip().device));
+                    if ui.button("Resume").clicked() || ui.back() {
+                        send.push(Say::Pause(0));
+                    }
+                    if ui.button("Leave").clicked() {
+                        send.push(Say::Hit("left".into()));
+                    }
+                });
+            });
+            return;
+        }
+        for who in 1..=3 {
+            ui.for_player(who, |ui| {
+                let mut color = self.colors[who - 1];
+                ui.scope(format!("seat-{who}"), |ui| ui.stepper("Colour", &mut color, 0..=7));
+                send.extend((color != self.colors[who - 1]).then_some(Say::Color(who, color)));
+            });
+        }
+    }
+}
+
+#[test]
+fn a_script_moves_only_in_the_page_of_its_player() {
+    let mut play = Play::<Lounge>::new(1).unwrap();
+    play.step(1).press("player 1 pad south").step(1).press("player 2 pad south").step(1);
+    play.press("player 2 pad right").step(1).press("player 2 pad right").press("player 1 pad right").step(1);
+    assert_eq!(play.game().colors, [1, 2, 0], "two choose at the same time");
+    play.press("player 2 pad start").step(1);
+    assert_eq!(play.game().pause, 2);
+    play.press("player 1 pad down").press("player 1 pad east").press("player 1 pad south").step(1);
+    assert_eq!((play.game().pause, &play.game().hits[2..]), (2, &["1 jumps".to_string()][..]), "the game hears them");
+    let tree = play.host.other("ui", &json!({})).unwrap().unwrap().to_string();
+    assert!(tree.contains("of player 2 focused") && tree.contains("Pad"), "{tree}");
+    let fault = play.host.act("player 1 pause/leave", agentengine_ui::Act::Click).unwrap_err();
+    assert!(fault.cause.contains("belongs to player 2"), "{fault}");
+    assert!(play.host.act("player 3 pause/leave", agentengine_ui::Act::Click).unwrap_err().cause.contains("nobody"));
+    play.host.act("player 2 pause/leave", agentengine_ui::Act::Click).unwrap();
+    // The click has left the focus there.
+    play.press("player 2 pad south").step(1);
+    assert_eq!((play.game().pause, &play.game().hits[3..]), (2, &["left".to_string(), "left".to_string()][..]));
+    // The battery dies, and the other one goes on.
+    play.release("player 2").step(1).press("player 1 pad east").step(1);
+    assert_eq!(play.game().pause, 0);
+}
+
+#[test]
+fn a_new_gamepad_gets_the_place_of_whoever_is_away() {
+    let mut play = Play::<Lounge>::new(1).unwrap();
+    play.step(1).press("new pad south").step(1).press("new pad south").step(1).release("player 2").step(1);
+    let here = |play: &Play<Lounge>| [1, 2, 3].map(|who| play.host.session.controls.player(who).here());
+    assert_eq!(here(&play), [true, false, false]);
+    assert!(play.host.key("new pad east", true, Some(1)).unwrap_err().fix.contains("`jump`"));
+    play.press("new pad south").step(1);
+    assert_eq!(here(&play), [true, true, false]);
+    play.press("new pad south").step(1);
+    assert_eq!(here(&play), [true, true, true]);
+    assert_eq!(play.game().hits, ["1 jumps", "2 jumps", "2 jumps", "3 jumps"]);
+    assert!(play.host.key("new pad south", true, Some(1)).unwrap_err().fix.contains("release 'player 2'"));
+}
+
+#[test]
+fn in_a_window_each_gamepad_has_its_page() {
+    let play = Play::<Lounge>::new(1).unwrap();
+    let args = crate::args::Args { mute: true, ..Default::default() };
+    let mut screen = Screen::new(play.host, &args).unwrap();
+    let mut tick = |events: &[Input]| {
+        let size = screen.host.size;
+        screen.host.describe_ui(size, false).unwrap();
+        events.iter().for_each(|event| screen.input(event.clone()));
+        screen.host.describe_ui(size, false).unwrap();
+        screen.host.step();
+        let game = &screen.host.session.state.game;
+        (game.colors.clone(), game.pause)
+    };
+    let press = |pad, button| [true, false].map(|down| Input::PadButton { pad, button, down });
+    let push = |pad, value| Input::PadAxis { pad, axis: 0, value };
+    tick(&[]);
+    tick(&press(4, 0));
+    tick(&press(7, 0));
+    assert_eq!(tick(&[push(4, 1.), push(7, -1.)]).0, [1, 0, 0]);
+    assert_eq!(tick(&[push(4, 0.), push(7, 0.), push(7, 1.)]).0, [1, 1, 0]);
+    tick(&[push(7, 0.)]);
+    assert_eq!(tick(&press(4, 6)).1, 1);
+    assert_eq!(tick(&press(7, 1)).1, 1, "not theirs");
+    assert_eq!(tick(&press(4, 1)).1, 0);
+}

@@ -59,6 +59,7 @@ assert!(ui.problems().is_empty());
   cell of a board. Delete, the right button or X on a gamepad empties a `binding`.
 - **Many things:** `list` and `table` describe only the rows in view. `branch`: part of a tree. `reveal` goes to a row.
 - **Above the page:** `tip`, `tooltip`, `context_menu`, `toast`.
+- **Several players:** `for_player(2, |ui| ..)` is for player 2 alone, with a focus of their own. See `players`, `act_by`.
 - `lend(value)` before `frame` gives widgets of your own what is not in the state. They call `take_lent::<T>()`.
 - `Theme` is data. A TOML file names only what differs: `[colors]`, `accent = "#40c0ff"`. `[fonts]` has files for `text`,
   `title` and `fallback`, for whoever makes the `Fonts`. With `[pictures]` parts of one image replace the surfaces:
@@ -75,14 +76,13 @@ assert!(ui.problems().is_empty());
 ## Invariants
 
 - The picture of a frame shows what the input before it caused: `frame` runs the description again when something was
-  used. So describe from state, and change state only when a response says so.
+  used. So describe from state, and change state only when a response says so. Time is `Screen::time`.
 - A widget is known by the names around it and its label. Give `id` to one whose label changes.
 - A page or dialog with something to use always has a focus. A dialog gives it back. What opened last lies on top.
   `hud` and widgets with `no_focus()` never take keys. `autofocus()` says where a page starts. `ui.focus("shop/buy")`
   moves the focus from code: once, also when it is called in every frame, and it waits for a widget that is not there.
 - A release goes to whoever got the press, the interface or the game. `taker(&event)` names the widget, and why.
 - Lengths are logical pixels of a window of 1280x720 and grow with it. Events and `caret` are pixels of the window.
-- Time comes from `Screen::time` only. The same events at the same times give the same pictures.
 - After `frame` ask for `cursor`, `caret`, `take_clipboard` and `cues` (sounds). Answer Ctrl+V with `Event::Paste`.
 
 ## Test and measure

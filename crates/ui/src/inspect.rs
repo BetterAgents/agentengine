@@ -4,6 +4,7 @@ use crate::{
     input::{Binding, Button, Dir, Event, Key},
     node::*,
     paint::{contrast, tone_of},
+    seats::Seat,
     text::slug,
     ui::{Queued, Seek, Told, Ui},
     widgets::option_named,
@@ -68,6 +69,8 @@ pub struct Widget {
     /// `null` for a widget that holds none.
     pub value: Value,
     pub state: Vec<State>,
+    /// The player who has the page, by [`Ui::for_player`]. 0 if anybody can use it.
+    pub player: u32,
     /// Logical pixels of the window.
     pub rect: Rect2,
 }
@@ -90,6 +93,9 @@ impl fmt::Display for Widget {
         }
         if !self.value.is_null() {
             write!(f, " = {}", self.value)?;
+        }
+        if self.player > 0 {
+            write!(f, " of player {}", self.player)?;
         }
         for state in &self.state {
             write!(f, " {}", format!("{state:?}").to_lowercase())?;
@@ -258,13 +264,14 @@ impl Ui {
             }
         };
         let id = Some(node.id);
-        add(self.focus == id, State::Focused);
+        let seat = self.seat_of(node.who);
+        add(seat.focus == id, State::Focused);
         add(self.hovered == id, State::Hovered);
-        add(self.press.map(|press| press.id) == id, State::Pressed);
+        add(seat.press.map(|press| press.id) == id, State::Pressed);
         add(node.is(is::SELECTED), State::Selected);
         add(node.is(is::DISABLED), State::Disabled);
         add(node.is(is::LISTENS), State::Listening);
-        add(self.carry.map(|carry| carry.id) == id, State::Dragged);
+        add(seat.carry.map(|carry| carry.id) == id, State::Dragged);
         let (rect, seen) = (node.rect(), node.visible());
         let hidden = rect.has_area() && !seen.has_area();
         add(hidden, State::Hidden);
@@ -281,6 +288,7 @@ impl Ui {
             text: self.scene.read(&self.scene.nodes[i].label).to_owned(),
             value: self.value_of(i),
             state: self.states_of(i),
+            player: self.scene.nodes[i].who.into(),
             rect: self.shown_rect(i),
         });
         Tree(widgets.collect())
@@ -294,6 +302,7 @@ impl Ui {
             text: self.scene.read(&self.scene.nodes[i].label).to_owned(),
             value: self.value_of(i),
             state: self.states_of(i),
+            player: self.scene.nodes[i].who.into(),
             rect: self.shown_rect(i),
         })
     }
@@ -379,25 +388,36 @@ impl Ui {
     }
 
     /// Do to a widget what a player would do. The next frame tells the program. A refusal says why a player could not
-    /// do it either.
+    /// do it either. If the page belongs to a [player](Self::for_player), it is they who do it.
     pub fn act(&mut self, path: &str, act: Act) -> Result<()> {
+        self.act_by(0, path, act)
+    }
+    /// The same by one of several players. It is refused if the page belongs to another one.
+    pub fn act_by(&mut self, player: usize, path: &str, act: Act) -> Result<()> {
         let found = self.resolve(path)?;
         // Everything lies somewhere else once the list has gone to a row that was asked for before.
         if self.seek.is_some() || self.queue.iter().any(|queued| matches!(queued, Queued::Act(..))) {
-            self.queue.push_back(Queued::Act(path.to_owned(), act));
+            self.queue.push_back(Queued::Act(player, path.to_owned(), act));
             return Ok(());
         }
         let (path, i) = match found {
             Ok(found) => found,
             Err(row) => {
                 // It happens in the next frame, when the row is there. Until then nobody can know more.
-                self.seek = Some(Seek { list: row.list, row: row.row, act: Some((path.to_owned(), act)), tries: 0 });
+                self.seek =
+                    Some(Seek { list: row.list, row: row.row, act: Some((player, path.to_owned(), act)), tries: 0 });
                 self.again = true;
                 return Ok(());
             }
         };
+        let owner = self.scene.nodes[i].who;
+        if owner > 0 && player > 0 && usize::from(owner) != player {
+            return Err(Fault::new(format!("`{path}` belongs to player {owner}, and player {player} cannot use it"))
+                .fix(format!("say `player {owner} {path}`, or only `{path}`")));
+        }
+        let by = if owner > 0 { usize::from(owner) } else { player };
         if act == Act::Release {
-            self.input(Event::Button { button: Button::Left, down: false });
+            self.input_by(by, Event::Button { button: Button::Left, down: false });
             return Ok(());
         }
         // A player would scroll to it first.
@@ -432,8 +452,8 @@ impl Ui {
                     Fault::new(format!("there is nothing to scroll in `{path}`")).fix("all of it is there already")
                 );
             }
-            self.point(at);
-            self.input(Event::Wheel(Vec2::new(0., -lines)));
+            self.point(by, at);
+            self.input_by(by, Event::Wheel(Vec2::new(0., -lines)));
             return Ok(());
         }
         if node.is(is::DISABLED) && act != Act::Hover {
@@ -462,34 +482,41 @@ impl Ui {
         match act {
             Act::Click => match crate::widgets::chosen_at(node) {
                 // Something else may be chosen by then.
-                Some(_) if self.turning() || !self.queue.is_empty() => self.queue.push_back(Queued::Act(path, act)),
+                Some(_) if self.turning() || !self.queue.is_empty() => {
+                    self.queue.push_back(Queued::Act(player, path, act))
+                }
                 // The middle of a radial menu is not a choice.
-                chosen => self.click_at(chosen.unwrap_or(at), Button::Left),
+                chosen => self.click_at(by, chosen.unwrap_or(at), Button::Left),
             },
             Act::DoubleClick => {
-                self.click_at(at, Button::Left);
-                self.click_at(at, Button::Left);
+                self.click_at(by, at, Button::Left);
+                self.click_at(by, at, Button::Left);
             }
-            Act::RightClick => self.click_at(at, Button::Right),
+            Act::RightClick => self.click_at(by, at, Button::Right),
             Act::Press => {
-                self.point(at);
-                self.input(Event::Button { button: Button::Left, down: true });
+                self.point(by, at);
+                self.input_by(by, Event::Button { button: Button::Left, down: true });
             }
-            Act::Hover => self.point(at),
+            Act::Hover => self.point(by, at),
             Act::Focus => {
                 if !node.takes_focus() {
                     return Err(Fault::new(format!("`{path}` never takes the focus, because it is part of a HUD"))
                         .fix("click it, or describe it outside of `hud`"));
                 }
-                self.device = crate::Device::Keyboard;
+                self.sit(owner);
+                // Whoever has a gamepad goes on with it.
+                if self.seat.device == crate::Device::Mouse || owner == 0 {
+                    self.seat.device = crate::Device::Keyboard;
+                }
                 self.set_focus(i, true);
+                self.sit(0);
             }
             Act::Set(value) => {
                 let value = self.checked(&path, i, value)?;
                 if self.turning() || !self.queue.is_empty() {
                     self.queue.push_back(Queued::Told(id, Told::Set(value)));
                 } else {
-                    self.set_focus(i, false);
+                    self.focus_for(i, false);
                     self.tell(id, Told::Set(value));
                 }
             }
@@ -498,13 +525,13 @@ impl Ui {
                     .fix("use a text field"));
             }
             Act::Type(text) => {
-                self.set_focus(i, true);
-                self.input(Event::Text(text));
+                self.focus_for(i, true);
+                self.input_by(by, Event::Text(text));
             }
             Act::Submit => {
-                self.set_focus(i, true);
-                self.input(Event::key(Key::Enter));
-                self.input(Event::key_up(Key::Enter));
+                self.focus_for(i, true);
+                self.input_by(by, Event::key(Key::Enter));
+                self.input_by(by, Event::key_up(Key::Enter));
             }
             Act::DragTo(target) => {
                 let (target, to) = self.resolve(&target)?.map_err(|row| row.fault(&target))?;
@@ -516,11 +543,11 @@ impl Ui {
                     return Err(Fault::new(format!("nothing can be dropped on `{target}`")).fix("use a slot"));
                 }
                 let end = self.reach(to).map_err(|cover| self.covered(&target, to, cover))?;
-                self.point(at);
-                self.input(Event::Button { button: Button::Left, down: true });
-                self.point(at.lerp(end, 0.5));
-                self.point(end);
-                self.input(Event::Button { button: Button::Left, down: false });
+                self.point(by, at);
+                self.input_by(by, Event::Button { button: Button::Left, down: true });
+                self.point(by, at.lerp(end, 0.5));
+                self.point(by, end);
+                self.input_by(by, Event::Button { button: Button::Left, down: false });
             }
             Act::Scroll(_) | Act::Release => {}
         }
@@ -528,9 +555,9 @@ impl Ui {
     }
 
     /// An act that had to wait, before everything that came later.
-    pub(crate) fn act_in_turn(&mut self, path: &str, act: Act) {
+    pub(crate) fn act_in_turn(&mut self, by: usize, path: &str, act: Act) {
         let later = std::mem::take(&mut self.queue);
-        if let Err(fault) = self.act(path, act) {
+        if let Err(fault) = self.act_by(by, path, act) {
             self.refused.push(fault);
         }
         self.queue.extend(later);
@@ -548,13 +575,18 @@ impl Ui {
         Fault::new(format!("`{path}` is covered by the {what} `{name}`")).fix(fix)
     }
 
-    fn point(&mut self, at: Vec2) {
-        self.input(Event::Pointer(at * f64::from(self.area.scale)));
+    fn focus_for(&mut self, i: usize, visible: bool) {
+        self.sit(self.scene.nodes[i].who);
+        self.set_focus(i, visible);
+        self.sit(0);
     }
-    fn click_at(&mut self, at: Vec2, button: Button) {
-        self.point(at);
-        self.input(Event::Button { button, down: true });
-        self.input(Event::Button { button, down: false });
+    fn point(&mut self, by: usize, at: Vec2) {
+        self.input_by(by, Event::Pointer(at * f64::from(self.area.scale)));
+    }
+    fn click_at(&mut self, by: usize, at: Vec2, button: Button) {
+        self.point(by, at);
+        self.input_by(by, Event::Button { button, down: true });
+        self.input_by(by, Event::Button { button, down: false });
     }
 
     /// Whether a widget can take a value, and which one is meant.
@@ -649,7 +681,7 @@ impl Ui {
                 add(ProblemKind::SmallTarget, i, cause, "make it at least 24 pixels wide and high");
             }
         }
-        self.find_unreachable(&mut add);
+        self.all_seats().for_each(|seat| self.find_unreachable(seat, &mut add));
         if let Some((ask, fault)) = self.ask.as_ref().and_then(|ask| Some((ask, ask.fault.clone()?))) {
             let cause = format!("does not get the focus that the program asked for: {}", fault.cause);
             list.push(Problem { kind: ProblemKind::Unfocused, path: ask.path.clone(), cause, fix: fault.fix });
@@ -825,17 +857,20 @@ impl Ui {
     }
 
     /// Everything that can be clicked should also be in reach of a gamepad.
-    fn find_unreachable(&self, add: &mut dyn FnMut(ProblemKind, usize, String, &str)) {
+    fn find_unreachable(&self, seat: &Seat, add: &mut dyn FnMut(ProblemKind, usize, String, &str)) {
         let nodes = &self.scene.nodes;
-        let all: Vec<usize> = self.scope_nodes().filter(|i| nodes[*i].takes_focus()).collect();
+        if seat.blocked {
+            return;
+        }
+        let all: Vec<usize> = self.focusable(seat).collect();
         if all.is_empty() {
-            if self.scope_is_modal() {
+            if self.scope_is_modal(seat) {
                 let cause = "has nothing that can have the focus".to_owned();
-                add(ProblemKind::Unreachable, self.scope_node(), cause, "give it a button that closes it");
+                add(ProblemKind::Unreachable, self.scope_node(seat), cause, "give it a button that closes it");
             }
             return;
         }
-        let start = self.focus.and_then(|id| self.scene.find(id)).filter(|i| all.contains(i)).unwrap_or(all[0]);
+        let start = seat.focus.and_then(|id| self.scene.find(id)).filter(|i| all.contains(i)).unwrap_or(all[0]);
         let mut seen = vec![start];
         let mut next = 0;
         while next < seen.len() {
@@ -843,7 +878,7 @@ impl Ui {
             next += 1;
             // Sideways changes the value of some, so only up and down leave them.
             let ways = if nodes[from].is(is::ADJUST) { &[Dir::Up, Dir::Down][..] } else { &Dir::ALL[..] };
-            let beside = ways.iter().filter_map(|dir| self.neighbour(from, *dir, true));
+            let beside = ways.iter().filter_map(|dir| self.neighbour(seat, from, *dir, true));
             // From the first and last row of a list one gets out of it, also when nobody has described them.
             let list = self.scene.around(from, is::ROW).map(|row| nodes[row].parent as usize);
             let out = list.into_iter().flat_map(|list| {

@@ -6,6 +6,7 @@ use crate::{
     layout::{Area, Solver},
     node::*,
     route::BAR,
+    seats::Seat,
     text::{Faces, Map, Measure, hash, slug},
     theme::{Theme, Tone},
     widgets::covers,
@@ -94,19 +95,22 @@ impl Told {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Queued {
-    Event(Event),
-    Repeat(Dir),
+    /// Of this player.
+    Event(u8, Event),
+    /// On the pages of this seat.
+    Repeat(u8, Dir),
     /// From an agent, for this widget.
     Told(u64, Told),
     /// The same, if it has to look where the widget is by then.
-    Act(String, crate::Act),
+    Act(usize, String, crate::Act),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
     Button(Button),
     Key(Key),
-    Pad(Pad),
+    /// That of this player.
+    Pad(u8, Pad),
     Stick,
 }
 
@@ -174,7 +178,8 @@ pub(crate) struct Came {
 pub(crate) struct Seek {
     pub list: u64,
     pub row: u64,
-    pub act: Option<(String, crate::Act)>,
+    /// By this player.
+    pub act: Option<(usize, String, crate::Act)>,
     pub tries: u8,
 }
 
@@ -376,46 +381,25 @@ pub struct Ui {
     /// Input that must not go on before the description has run again.
     pub(crate) again: bool,
     pub(crate) owned: Vec<Source>,
+    /// The pages that are being described or used.
+    pub(crate) seat: Seat,
+    /// Those of everybody else who is there.
+    pub(crate) others: Vec<Seat>,
     /// In logical pixels.
     pub(crate) pointer: Option<Vec2>,
-    pub(crate) device: Device,
-    pub(crate) focus: Option<u64>,
-    pub(crate) focus_visible: bool,
-    /// The player knows where the focus is although it is not shown, because they have just clicked there.
-    pub(crate) focus_known: bool,
-    /// Where the focus was, for when its widget is gone.
-    pub(crate) focus_rect: Rect2,
-    pub(crate) focus_parent: u64,
-    pub(crate) history: Vec<u64>,
-    pub(crate) scope: u64,
+    /// Who moved it.
+    pub(crate) pointer_by: u8,
     /// Layers from the bottom to the top.
     opened: Vec<u64>,
-    /// Dialogs and menus that are open, with the focus below each.
-    pub(crate) returns: Vec<(u64, Option<u64>)>,
-    pub(crate) press: Option<Press>,
-    pub(crate) carry: Option<Carry>,
     pub(crate) hovered: Option<u64>,
     pub(crate) hovered_since: f64,
-    pub(crate) focused_since: f64,
-    pub(crate) came: Option<Came>,
     /// The space bar was used as a button, and its text is still to come.
     pub(crate) space_used: bool,
     pub(crate) last_click: Option<(u64, f64, Vec2, u8)>,
-    pub(crate) held: Option<Held>,
-    pub(crate) stick: Option<Dir>,
-    /// Where the left stick is, for a radial menu.
-    pub(crate) stick_at: Vec2,
     longer: bool,
-    pub(crate) right_stick: Vec2,
-    pub(crate) listens: Option<u64>,
-    pub(crate) popup: Option<Popup>,
-    pub(crate) asks_back: bool,
-    /// The keys of [`Ui::pressed_key`] on this page.
-    pub(crate) asks_keys: Vec<Key>,
     /// The dialog that is being described shall close.
     pub(crate) closes: bool,
     pub(crate) seek: Option<Seek>,
-    pub(crate) reveal: bool,
     /// The container that shall be seen, and how much from its top on.
     pub(crate) shown: Option<(u64, f32)>,
     pub(crate) ask: Option<Ask>,
@@ -476,37 +460,18 @@ impl Ui {
             queue: VecDeque::new(),
             again: false,
             owned: Vec::new(),
+            seat: Seat::default(),
+            others: Vec::new(),
             pointer: None,
-            device: Device::default(),
-            focus: None,
-            focus_visible: true,
-            focus_known: true,
-            focus_rect: Rect2::default(),
-            focus_parent: 0,
-            history: Vec::new(),
-            scope: 1,
+            pointer_by: 0,
             opened: Vec::new(),
-            returns: Vec::new(),
-            press: None,
-            carry: None,
             hovered: None,
             hovered_since: 0.,
-            focused_since: 0.,
-            came: None,
             space_used: false,
             last_click: None,
-            held: None,
-            stick: None,
-            stick_at: Vec2::ZERO,
             longer: false,
-            right_stick: Vec2::ZERO,
-            listens: None,
-            popup: None,
-            asks_back: false,
-            asks_keys: Vec::new(),
             closes: false,
             seek: None,
-            reveal: false,
             shown: None,
             ask: None,
             asked: Default::default(),
@@ -609,8 +574,10 @@ impl Ui {
         self.stack.clear();
         self.taken.clear();
         self.next = Next::default();
-        self.asks_back = false;
-        self.asks_keys.clear();
+        self.each_seat(|ui| {
+            ui.seat.asks_back = false;
+            ui.seat.asks_keys.clear();
+        });
         let layout = Layout {
             pad: self.area.inset,
             gap: [self.theme.space.gap; 2],
@@ -624,7 +591,7 @@ impl Ui {
     /// `true` if the description has to run again, because it could not know what the layout found.
     fn end_pass(&mut self, fonts: &mut Fonts) -> Result<bool> {
         self.describe_toasts();
-        self.describe_tip();
+        self.each_seat(Self::describe_tip);
         // A container that a panic or an early return left open would be a bug of this crate.
         while let Some(open) = self.stack.pop() {
             self.scene.nodes[open.node as usize].end = self.scene.nodes.len() as u32;
@@ -632,11 +599,14 @@ impl Ui {
         self.lay_out(fonts)?;
         self.scene.arrange(&mut self.opened);
         let more = self.lists_need_more() | self.bars_change();
-        self.settle_focus();
+        self.each_seat(Self::settle_focus);
+        self.find_homes();
         let more = self.follow_ask() || more;
-        if std::mem::take(&mut self.reveal) {
-            self.reveal_focus();
-        }
+        self.each_seat(|ui| {
+            if std::mem::take(&mut ui.seat.reveal) {
+                ui.reveal_focus();
+            }
+        });
         if let Some((id, room)) = self.shown.take()
             && let Some(i) = self.scene.find(id)
         {
@@ -754,10 +724,14 @@ impl Ui {
     fn go_on(&mut self) {
         while !self.turning() {
             match self.queue.pop_front() {
-                Some(Queued::Event(event)) => self.route(&event),
-                Some(Queued::Repeat(dir)) => self.steer(dir, true),
+                Some(Queued::Event(by, event)) => self.route(by, &event),
+                Some(Queued::Repeat(who, dir)) => {
+                    self.sit(who);
+                    self.steer(dir, true);
+                    self.sit(0);
+                }
                 Some(Queued::Told(id, told)) => self.tell(id, told),
-                Some(Queued::Act(path, act)) => self.act_in_turn(&path, act),
+                Some(Queued::Act(by, path, act)) => self.act_in_turn(by, &path, act),
                 None => break,
             }
         }
@@ -799,16 +773,13 @@ impl Ui {
         if self.memory.len() > 4096 {
             self.memory.retain(|_, memory| memory.seen + 600 > frame);
         }
-        if self.popup.is_some_and(|popup| self.scene.find(popup.owner).is_none()) {
-            self.popup = None;
-        }
+        let gone = |id: u64| self.scene.find(id).is_none();
         // A row that is scrolled away can still be carried, but not on a page where it can go nowhere.
-        let nowhere = |id| self.scene.find(id).is_none() && !self.scene.nodes.iter().any(|node| node.is(is::DROP));
-        if self.carry.is_some_and(|carry| nowhere(carry.id)) {
-            self.carry = None;
-        }
-        if self.listens.is_some_and(|id| self.scene.find(id).is_none()) {
-            self.listens = None;
+        let nowhere = !self.scene.nodes.iter().any(|node| node.is(is::DROP));
+        for seat in std::iter::once(&mut self.seat).chain(&mut self.others) {
+            seat.popup = seat.popup.filter(|popup| !gone(popup.owner));
+            seat.carry = seat.carry.filter(|carry| !(nowhere && gone(carry.id)));
+            seat.listens = seat.listens.filter(|id| !gone(*id));
         }
     }
 
@@ -833,7 +804,7 @@ impl Ui {
     /// A [`binding`](Self::binding) waits for the next key. Tell it the key by its place and not by what is written on
     /// it, or an action would be somewhere else in another layout.
     pub fn waits_for_key(&self) -> bool {
-        self.listens.is_some()
+        self.all_seats().any(|seat| seat.listens.is_some())
     }
 
     /// From logical pixels to those of the window.
@@ -849,9 +820,9 @@ impl Ui {
     pub fn time(&self) -> f64 {
         self.now
     }
-    /// What the player used last.
+    /// What the player used last: whoever has the page that is being described.
     pub fn device(&self) -> Device {
-        self.device
+        self.seat.device
     }
     /// Where the pointer is, in the units of the interface. `None` until it has moved, and while it is outside.
     pub fn pointer(&self) -> Option<Vec2> {
@@ -864,11 +835,12 @@ impl Ui {
     /// Where the text cursor is, in pixels of the window, while text is edited. The window needs it for
     /// input methods.
     pub fn caret(&self) -> Option<Rect2> {
-        let i = self.focus.and_then(|id| self.scene.find(id))?;
+        let writes = |seat: &Seat| {
+            let i = seat.focus.and_then(|id| self.scene.find(id))?;
+            (self.scene.nodes[i].is(is::EDIT) && (seat.focus_visible || seat.device != Device::Gamepad)).then_some(i)
+        };
+        let i = self.all_seats().find_map(writes)?;
         let node = &self.scene.nodes[i];
-        if !node.is(is::EDIT) || !self.focus_visible && self.device == Device::Gamepad {
-            return None;
-        }
         let field = self.edit_part(i)?;
         let edit = self.memory.get(&node.id)?.edit.as_ref()?;
         let at = self.edit_origin(field) + edit.place(edit.cursor) - edit.scroll;
@@ -878,14 +850,14 @@ impl Ui {
     /// Nobody uses the keys here now: no field waits for text and no focus is shown, until a key or a button of a gamepad
     /// comes. For a page beside something else that wants the keys.
     pub fn rest(&mut self) {
-        (self.focus, self.focus_parent) = (None, 0);
-        (self.focus_visible, self.focus_known) = (false, false);
-        self.history.clear();
-        self.device = Device::Mouse;
+        (self.seat.focus, self.seat.focus_parent) = (None, 0);
+        (self.seat.focus_visible, self.seat.focus_known) = (false, false);
+        self.seat.history.clear();
+        self.seat.device = Device::Mouse;
     }
     /// Show where the focus is, for somebody who goes on with keys or a gamepad.
     pub fn wake(&mut self, device: Device) {
-        self.device = device;
+        self.seat.device = device;
         self.show_focus();
     }
     /// Put the focus on a widget: `ui.focus("menu/play")`. The path is that of [`act`](Self::act), whose start can be left
@@ -939,13 +911,13 @@ impl Ui {
         std::mem::take(&mut self.refused)
     }
     pub fn cursor(&self) -> Cursor {
-        if self.carry.is_some() {
+        if self.all_seats().any(|seat| seat.carry.is_some()) {
             return Cursor::Grab;
         }
         let Some(i) = self.hovered.and_then(|id| self.scene.find(id)) else { return Cursor::Arrow };
         let node = &self.scene.nodes[i];
         match node {
-            _ if node.is(is::DISABLED) => Cursor::Arrow,
+            _ if node.is(is::DISABLED) || !self.is_for_pointer(node.who) => Cursor::Arrow,
             _ if node.is(is::EDIT) => Cursor::Text,
             _ => Cursor::Hand,
         }
@@ -1037,7 +1009,7 @@ impl Ui {
         let index = self.scene.nodes.len();
         let parent = self.parent();
         let above = &self.scene.nodes[parent];
-        node.parent = parent as u32;
+        (node.parent, node.who) = (parent as u32, self.seat.who);
         if node.scope == 0 {
             let names = above.is(is::NAMED) && !above.is(is::UNSCOPED);
             node.scope = if names { parent as u32 } else { above.scope };

@@ -4,3 +4,4 @@ mod common;
 mod input;
 mod pictures;
 mod robust;
+mod seats;

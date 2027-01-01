@@ -2,6 +2,7 @@
 use crate::{
     input::{Device, Dir},
     node::{Node, Role, is},
+    seats::Seat,
     ui::{Ask, Came, Cue, Press, Seek, Source, Told, Ui},
 };
 use agentengine_core::{Fault, Rect2, Result, Vec2};
@@ -10,18 +11,35 @@ use agentengine_core::{Fault, Rect2, Result, Vec2};
 const PATIENCE: f64 = 1.;
 
 impl Ui {
-    /// The topmost dialog or menu, or the page.
-    pub(crate) fn scope_node(&self) -> usize {
-        self.scene.layers.iter().rev().map(|i| *i as usize).find(|i| self.scene.nodes[*i].is(is::MODAL)).unwrap_or(0)
+    /// The topmost dialog or menu of a seat, or the page.
+    pub(crate) fn scope_node(&self, seat: &Seat) -> usize {
+        self.topmost_modal(|who| who == seat.who).map_or(0, |(_, i)| i)
     }
-    pub(crate) fn scope_is_modal(&self) -> bool {
-        self.scene.layers.iter().any(|i| self.scene.nodes[*i as usize].is(is::MODAL))
+    pub(crate) fn scope_is_modal(&self, seat: &Seat) -> bool {
+        self.topmost_modal(|who| who == seat.who).is_some()
     }
-    pub(crate) fn scope_nodes(&self) -> std::ops::Range<usize> {
-        if self.scene.nodes.is_empty() { 0..0 } else { self.scene.below(self.scope_node()) }
+    /// With its height among the layers.
+    fn topmost_modal(&self, whose: impl Fn(u8) -> bool) -> Option<(usize, usize)> {
+        let layers = self.scene.layers.iter().map(|i| *i as usize).enumerate().rev();
+        layers.into_iter().find(|(_, i)| self.scene.nodes[*i].is(is::MODAL) && whose(self.scene.nodes[*i].who))
     }
-    fn focusable(&self) -> impl Iterator<Item = usize> + '_ {
-        self.scope_nodes().filter(|i| self.scene.nodes[*i].takes_focus())
+    /// What is for anybody lies below a dialog of somebody, or the other way round. Two players do not stand in the way of
+    /// each other.
+    fn is_blocked(&self, seat: &Seat) -> bool {
+        let own = self.topmost_modal(|who| who == seat.who);
+        let over = self.topmost_modal(|who| (who == 0) != (seat.who == 0));
+        over.is_some_and(|(over, _)| own.is_none_or(|(own, _)| own < over))
+    }
+    pub(crate) fn scope_nodes(&self, seat: &Seat) -> impl Iterator<Item = usize> + '_ {
+        let who = seat.who;
+        let all = if self.scene.nodes.is_empty() { 0..0 } else { self.scene.below(self.scope_node(seat)) };
+        all.filter(move |i| self.scene.nodes[*i].who == who)
+    }
+    pub(crate) fn is_in_scope(&self, seat: &Seat, i: usize) -> bool {
+        self.scene.nodes[i].who == seat.who && self.scene.below(self.scope_node(seat)).contains(&i)
+    }
+    pub(crate) fn focusable(&self, seat: &Seat) -> impl Iterator<Item = usize> + '_ {
+        self.scope_nodes(seat).filter(|i| self.scene.nodes[*i].takes_focus())
     }
 
     pub(crate) fn set_focus(&mut self, i: usize, visible: bool) {
@@ -30,34 +48,35 @@ impl Ui {
             return;
         }
         let id = node.id;
-        (self.focus_rect, self.focus_parent) = (node.rect(), self.own_id(node.parent as usize));
-        (self.focus_visible, self.focus_known) = (visible, true);
-        if self.focus != Some(id) {
+        (self.seat.focus_rect, self.seat.focus_parent) = (node.rect(), self.own_id(node.parent as usize));
+        (self.seat.focus_visible, self.seat.focus_known) = (visible, true);
+        if self.seat.focus != Some(id) {
             if visible {
                 self.cue(Cue::Focus);
             }
-            self.focused_since = self.now;
-            self.history.retain(|other| *other != id);
-            self.history.push(id);
-            if self.history.len() > 64 {
-                self.history.remove(0);
+            self.seat.focused_since = self.now;
+            self.seat.history.retain(|other| *other != id);
+            self.seat.history.push(id);
+            if self.seat.history.len() > 64 {
+                self.seat.history.remove(0);
             }
             // Only one at a time listens for a key.
-            self.listens = None;
+            self.seat.listens = None;
             // Nobody holds a button any more that they have left with the keys.
-            self.press = self.press.filter(|press| press.id == id || matches!(press.source, Source::Button(_)));
+            self.seat.press =
+                self.seat.press.filter(|press| press.id == id || matches!(press.source, Source::Button(_)));
         }
-        self.focus = Some(id);
-        self.reveal = visible;
+        self.seat.focus = Some(id);
+        self.seat.reveal = visible;
     }
 
     /// `false` if the player cannot know where the focus is: then the first key or button only shows it.
     pub(crate) fn show_focus(&mut self) -> bool {
-        let known = self.focus_visible || self.focus_known;
-        if !self.focus_visible {
-            self.focus_visible = true;
-            self.focus_known = true;
-            self.reveal = true;
+        let known = self.seat.focus_visible || self.seat.focus_known;
+        if !self.seat.focus_visible {
+            self.seat.focus_visible = true;
+            self.seat.focus_known = true;
+            self.seat.reveal = true;
             self.again = true;
         }
         known
@@ -66,49 +85,54 @@ impl Ui {
     /// After every layout: a new dialog gets the focus, a closed one gives it back, and a widget that is gone
     /// leaves it to the nearest or to the one before.
     pub(crate) fn settle_focus(&mut self) {
-        let scope = self.scope_node();
+        self.seat.blocked = self.is_blocked(&self.seat);
+        if self.seat.blocked {
+            return;
+        }
+        let scope = self.scope_node(&self.seat);
         let id = self.own_id(scope);
         let mut fresh = false;
-        if id != self.scope {
-            if let Some(at) = self.returns.iter().position(|(open, _)| *open == id) {
+        if id != self.seat.scope {
+            if let Some(at) = self.seat.returns.iter().position(|(open, _)| *open == id) {
                 // Back in one that was there before.
-                self.focus = self.returns[at].1;
-                self.returns.truncate(at);
+                self.seat.focus = self.seat.returns[at].1;
+                self.seat.returns.truncate(at);
             } else {
-                self.returns.push((self.scope, self.focus));
-                self.focus = None;
+                self.seat.returns.push((self.seat.scope, self.seat.focus));
+                self.seat.focus = None;
                 fresh = true;
             }
             // What was near belongs to the other one, and what was held lies below it.
-            self.focus_parent = 0;
-            let inside = |press: &Press| self.scene.find(press.id).is_some_and(|i| self.scope_nodes().contains(&i));
-            self.press = self.press.filter(inside);
-            self.scope = id;
-            self.reveal = true;
-            self.focus_visible = self.device != Device::Mouse;
+            self.seat.focus_parent = 0;
+            let inside = |press: &Press| self.scene.find(press.id).is_some_and(|i| self.is_in_scope(&self.seat, i));
+            self.seat.press = self.seat.press.filter(inside);
+            self.seat.scope = id;
+            self.seat.reveal = true;
+            self.seat.focus_visible = self.seat.device != Device::Mouse;
         }
-        let here = self.focus.and_then(|focus| self.scene.find(focus));
-        let inside = self.scope_nodes();
-        if let Some(i) = here.filter(|i| inside.contains(i) && self.scene.nodes[*i].takes_focus()) {
+        let here = self.seat.focus.and_then(|focus| self.scene.find(focus));
+        let inside = |i: &usize| self.is_in_scope(&self.seat, *i);
+        if let Some(i) = here.filter(|i| inside(i) && self.scene.nodes[*i].takes_focus()) {
             let node = &self.scene.nodes[i];
-            (self.focus_rect, self.focus_parent) = (node.rect(), self.own_id(node.parent as usize));
+            (self.seat.focus_rect, self.seat.focus_parent) = (node.rect(), self.own_id(node.parent as usize));
             return;
         }
-        let near = self.scene.find(self.focus_parent).filter(|_| self.focus.is_some()).and_then(|parent| {
-            let far = |i: &usize| (self.scene.nodes[*i].rect().get_center() - self.focus_rect.get_center()).length();
+        let near = self.scene.find(self.seat.focus_parent).filter(|_| self.seat.focus.is_some()).and_then(|parent| {
+            let far =
+                |i: &usize| (self.scene.nodes[*i].rect().get_center() - self.seat.focus_rect.get_center()).length();
             // Only what was there before: then one of several is gone. Otherwise this is another page.
             let stayed = |i: &usize| {
                 let node = &self.scene.nodes[*i];
-                inside.contains(i) && node.takes_focus() && self.old.find(node.id).is_some()
+                inside(i) && node.takes_focus() && self.old.find(node.id).is_some()
             };
             self.scene.below(parent).filter(stayed).min_by(|a, b| far(a).total_cmp(&far(b)))
         });
-        let first = || self.focusable().find(|i| self.scene.nodes[*i].is(is::FIRST));
+        let first = || self.focusable(&self.seat).find(|i| self.scene.nodes[*i].is(is::FIRST));
         let before = || {
-            let known = self.history.iter().rev().filter_map(|id| self.scene.find(*id));
-            known.into_iter().find(|i| inside.contains(i) && self.scene.nodes[*i].takes_focus())
+            let known = self.seat.history.iter().rev().filter_map(|id| self.scene.find(*id));
+            known.into_iter().find(|i| inside(i) && self.scene.nodes[*i].takes_focus())
         };
-        let chosen = || self.focusable().find(|i| self.scene.nodes[*i].is(is::SELECTED));
+        let chosen = || self.focusable(&self.seat).find(|i| self.scene.nodes[*i].is(is::SELECTED));
         // A menu starts at what is chosen in it, not at what was used last time.
         let next = if self.scene.nodes[scope].role == Role::Menu {
             first().or_else(chosen)
@@ -117,16 +141,16 @@ impl Ui {
         } else {
             near.or_else(before).or_else(first)
         };
-        let Some(i) = next.or_else(|| self.focusable().next()) else {
-            self.focus = None;
+        let Some(i) = next.or_else(|| self.focusable(&self.seat).next()) else {
+            self.seat.focus = None;
             return;
         };
-        let (cues, visible) = (self.ringing.len(), self.device != Device::Mouse);
+        let (cues, visible) = (self.ringing.len(), self.seat.device != Device::Mouse);
         self.set_focus(i, visible);
         self.ringing.truncate(cues); // The program changed the page, not the player.
         // Enter takes what a dialog proposes, also after the mouse has opened it.
-        self.focus_known = visible || self.scene.nodes[i].is(is::FIRST);
-        self.reveal = true;
+        self.seat.focus_known = visible || self.scene.nodes[i].is(is::FIRST);
+        self.seat.reveal = true;
     }
 
     /// Put the focus where the program wants it, as soon as that is there. `true` if the description has to run again.
@@ -148,12 +172,16 @@ impl Ui {
                 return false;
             }
         };
-        let (cues, before) = (self.ringing.len(), self.focus);
-        self.set_focus(i, self.device != Device::Mouse);
+        let outer = self.seat.who;
+        self.sit(self.scene.nodes[i].who);
+        let (cues, before) = (self.ringing.len(), self.seat.focus);
+        self.set_focus(i, self.seat.device != Device::Mouse);
         self.ringing.truncate(cues); // The program has moved it, not the player.
-        self.reveal = true;
+        self.seat.reveal = true;
         // Whoever describes the page may want to know who has the focus.
-        self.focus != before
+        let other = self.seat.focus != before;
+        self.sit(outer);
+        other
     }
 
     /// `None` as long as it cannot take the focus.
@@ -175,12 +203,13 @@ impl Ui {
                 format!("`{path}` cannot have the focus: it is disabled, only shows something, or is part of a HUD");
             return Err(Fault::new(cause).fix("ask for a button, field or other control that can be used"));
         };
-        Ok(Some(i).filter(|i| self.scope_nodes().contains(i)))
+        let seat = self.seat_of(self.scene.nodes[i].who);
+        Ok(Some(i).filter(|i| !seat.blocked && self.is_in_scope(seat, *i)))
     }
 
     /// Scroll so that the widget with the focus can be seen.
     pub(crate) fn reveal_focus(&mut self) {
-        let Some(i) = self.focus.and_then(|id| self.scene.find(id)) else { return };
+        let Some(i) = self.seat.focus.and_then(|id| self.scene.find(id)) else { return };
         self.scroll_to(i, 0., false);
     }
 
@@ -222,43 +251,43 @@ impl Ui {
 
     /// Move the focus, or change the value of what has it.
     pub(crate) fn steer(&mut self, dir: Dir, repeat: bool) {
-        let Some(i) = self.focus.and_then(|id| self.scene.find(id)) else { return };
+        let Some(i) = self.seat.focus.and_then(|id| self.scene.find(id)) else { return };
         if !self.show_focus() {
             return;
         }
         let node = &self.scene.nodes[i];
         let sideways = dir.axis() == 0;
         let by = if dir.forward() { 1 } else { -1 };
-        if sideways && node.is(is::ADJUST) && self.carry.is_none() {
+        if sideways && node.is(is::ADJUST) && self.seat.carry.is_none() {
             return self.tell(node.id, Told::Adjust(by));
         }
         if sideways && node.is(is::OPEN) && node.is(is::UNFOLDED) != dir.forward() {
             return self.tell(node.id, Told::Adjust(by));
         }
         if node.role == Role::Radial {
-            if self.stick.is_some() {
+            if self.seat.stick.is_some() {
                 return; // The stick points at one.
             }
             return self.tell(node.id, Told::Adjust(if sideways { by } else { 2 * by }));
         }
         // Back the way it came leads to where it was, even if something else is as near.
         let id = node.id;
-        let back = self.came.filter(|came| came.at == id && came.back == dir);
-        let back = back.and_then(|came| self.focusable().find(|i| self.scene.nodes[*i].id == came.from));
-        let Some(next) = back.or_else(|| self.neighbour(i, dir, !repeat)) else {
+        let back = self.seat.came.filter(|came| came.at == id && came.back == dir);
+        let back = back.and_then(|came| self.focusable(&self.seat).find(|i| self.scene.nodes[*i].id == came.from));
+        let Some(next) = back.or_else(|| self.neighbour(&self.seat, i, dir, !repeat)) else {
             if !repeat {
                 self.cue(Cue::Refuse);
             }
             return;
         };
-        self.came = Some(Came { from: id, at: self.own_id(next), back: dir.opposite() });
+        self.seat.came = Some(Came { from: id, at: self.own_id(next), back: dir.opposite() });
         self.set_focus(next, true);
         // The rows beside a row of a list are not there yet, and the area has to scroll first.
         self.again = true;
     }
 
     /// The next widget in a direction in space.
-    pub(crate) fn neighbour(&self, from: usize, dir: Dir, wrap: bool) -> Option<usize> {
+    pub(crate) fn neighbour(&self, seat: &Seat, from: usize, dir: Dir, wrap: bool) -> Option<usize> {
         let start = self.scene.nodes[from].rect();
         let home = self.scroll_around(from);
         // Inside of the same scroll area everything counts, elsewhere only what can be seen.
@@ -270,7 +299,7 @@ impl Ui {
                 Some(node.visible()).filter(|r| r.has_area())
             }
         };
-        let candidates = || self.focusable().filter(|i| *i != from).filter_map(|i| Some((i, place(i)?)));
+        let candidates = || self.focusable(seat).filter(|i| *i != from).filter_map(|i| Some((i, place(i)?)));
         let best = |list: &mut dyn Iterator<Item = (usize, Rect2)>| {
             list.filter_map(|(i, rect)| Some((i, distance(start, rect, dir)?)))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -318,8 +347,8 @@ impl Ui {
 
     /// In the order of the description, around the end.
     pub(crate) fn tab(&mut self, forward: bool) {
-        let list: Vec<usize> = self.focusable().collect();
-        let Some(at) = list.iter().position(|i| Some(self.scene.nodes[*i].id) == self.focus) else { return };
+        let list: Vec<usize> = self.focusable(&self.seat).collect();
+        let Some(at) = list.iter().position(|i| Some(self.scene.nodes[*i].id) == self.seat.focus) else { return };
         if !self.show_focus() {
             return;
         }
@@ -330,7 +359,7 @@ impl Ui {
 
     /// The list around the focus with its rows, and the row of the focus.
     fn list_row(&self) -> Option<(&Node, u64)> {
-        let i = self.scene.find(self.focus?)?;
+        let i = self.scene.find(self.seat.focus?)?;
         let row = self.scene.around(i, is::ROW)?;
         let list = &self.scene.nodes[self.scene.nodes[row].parent as usize];
         Some((list, self.scene.nodes[row].number))
@@ -346,7 +375,9 @@ impl Ui {
             self.again = true;
             return;
         }
-        let Some(i) = self.focus.and_then(|id| self.scene.find(id)).and_then(|i| self.scroll_around(i)) else { return };
+        let Some(i) = self.seat.focus.and_then(|id| self.scene.find(id)).and_then(|i| self.scroll_around(i)) else {
+            return;
+        };
         let node = &self.scene.nodes[i];
         let (id, most, by) = (node.id, node.content[1] - node.size[1], node.size[1] * 0.85);
         let target = &mut self.recall(id).target[1];
@@ -363,8 +394,8 @@ impl Ui {
         }
     }
     fn use_keys(&mut self) {
-        self.device = Device::Keyboard;
-        self.focus_visible = true;
+        self.seat.device = Device::Keyboard;
+        self.seat.focus_visible = true;
     }
 
     /// The row that was looked for is there now. `true` if the description has to run again.
@@ -386,18 +417,21 @@ impl Ui {
             return false;
         };
         self.scroll_to(row, 0., true);
-        if let Some((path, act)) = seek.act {
+        if let Some((by, path, act)) = seek.act {
             self.rearrange();
             // The program sees it in its next pass.
             self.again = true;
-            self.act_in_turn(&path, act);
+            self.act_in_turn(by, &path, act);
             return true;
         }
         // What the program has asked for goes to the right widget of the row afterwards.
         if self.ask.is_none()
             && let Some(i) = self.scene.below(row).find(|i| self.scene.nodes[*i].takes_focus())
         {
+            let outer = self.seat.who;
+            self.sit(self.scene.nodes[i].who);
             self.set_focus(i, true);
+            self.sit(outer);
         }
         true
     }

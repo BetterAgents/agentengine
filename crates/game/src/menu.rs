@@ -1,7 +1,7 @@
 //! The interface of a game: menus, dialogs, text fields. It gets the input before the game does, and what comes of
 //! it are commands, so a recording holds everything.
 use crate::any::AnyGame;
-use crate::controls::{Device as Grips, Source};
+use crate::controls::{Controls, Device as Grips, Source};
 use crate::crash::guard;
 use crate::frame::fonts;
 use crate::game::{Place, Sound};
@@ -102,6 +102,9 @@ impl Menu {
         if self.device.replace(device) != Some(device) {
             ui.holds(if device == Grips::Pad { Device::Gamepad } else { Device::Keyboard });
         }
+        let on = |device| if device == Grips::Pad { Device::Gamepad } else { Device::Keyboard };
+        let seated: Vec<_> = session.controls.seated().into_iter().map(|(who, device)| (who, on(device))).collect();
+        ui.players(&seated);
         let game = &session.state.game;
         let describe = |ui: &mut Ui| {
             #[cfg(feature = "p2p")]
@@ -172,16 +175,16 @@ impl Menu {
         self.ui.as_mut().ok_or_else(|| Fault::new("the interface has never been described"))
     }
 
-    /// `true` if the interface has used it, so the game must not.
-    pub fn input(&mut self, event: Event) -> bool {
+    /// `true` if the interface has used it, so the game must not. It is of the player with this place, or 0.
+    pub fn input(&mut self, who: usize, event: Event) -> bool {
         if let Event::Button { button: Button::Left, down } = event {
             self.pressed = down;
         }
         let Some(ui) = &mut self.ui else { return false };
         self.waits = true;
         #[cfg(not(feature = "packaged"))]
-        let taken = self.notes.look(ui, &event);
-        let used = ui.input(event);
+        let taken = self.notes.look(ui, who, &event);
+        let used = ui.input_by(who, event);
         #[cfg(not(feature = "packaged"))]
         taken.filter(|_| used).into_iter().for_each(|taken| self.notes.used(taken));
         used
@@ -193,11 +196,14 @@ impl Menu {
     }
 
     /// The same for an event of the window.
-    pub fn window(&mut self, input: &Input) -> bool {
-        self.events(input).into_iter().fold(false, |_, event| self.input(event))
+    pub fn window(&mut self, controls: &Controls, input: &Input) -> bool {
+        let who = controls.who(input);
+        let is_theirs = |pad| controls.who(&Input::PadAxis { pad, axis: 0, value: 0. }) == who;
+        self.events(input, &is_theirs).into_iter().fold(false, |_, event| self.input(who, event))
     }
-    /// What an event of the window is for an interface. The last one counts.
-    pub fn events(&mut self, input: &Input) -> Vec<Event> {
+    /// What an event of the window is for an interface. The last one counts. Of all gamepads in the same hands the stick
+    /// counts that is pushed farthest.
+    pub fn events(&mut self, input: &Input, is_theirs: &dyn Fn(u8) -> bool) -> Vec<Event> {
         let command = if cfg!(target_os = "macos") { KEY_META } else { KEY_CTRL };
         let event = match input {
             Input::Key { code, label, down, repeat } => {
@@ -242,7 +248,8 @@ impl Menu {
                 }
                 // One that lies on the table does not hold back the one in the hands.
                 let far = |a: &Vec2, b: &Vec2| a.length().total_cmp(&b.length());
-                let stick = self.sticks.values().map(|sticks| sticks[side]).max_by(far).unwrap_or_default();
+                let own = self.sticks.iter().filter(|(pad, _)| is_theirs(**pad)).map(|(_, sticks)| sticks[side]);
+                let stick = own.max_by(far).unwrap_or_default();
                 if side == 0 { Event::Stick(stick) } else { Event::RightStick(stick) }
             }
             Input::PadAxis { axis, value, .. } => {
@@ -671,7 +678,7 @@ mod tests {
         host.session.step();
         host.describe_ui([1280, 720], true).unwrap();
         let mut seen = |event: Option<Event>, wanted| {
-            event.map(|event| host.menu.input(event));
+            event.map(|event| host.menu.input(0, event));
             host.describe_ui([1280, 720], true).unwrap();
             let canvas = CURSORS.draw(&host.menu, wanted).unwrap()?;
             canvas.commands.iter().find_map(|one| match one {

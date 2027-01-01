@@ -31,7 +31,7 @@ impl Ui {
         }
         let layer = self.begin_with(&own, Role::Dialog, title, flags, cover, Look::Surface(scrim));
         let id = self.own_id(layer);
-        if self.scene.nodes[layer].id != self.scope && self.old.find(id).is_none() {
+        if self.scene.nodes[layer].id != self.seat.scope && self.old.find(id).is_none() {
             self.cue(Cue::Open);
         }
         let layout = Layout {
@@ -72,20 +72,21 @@ impl Ui {
     /// Close the dialog or menu around this call.
     pub fn close(&mut self) {
         self.closes = true;
-        self.popup = None;
+        self.seat.popup = None;
     }
     /// Whether Escape or B was pressed and no dialog or menu wanted it: `if ui.button("Back").clicked() || ui.back()`.
     /// While a page asks for it, the game does not get these buttons.
     pub fn back(&mut self) -> bool {
-        self.asks_back = true;
-        self.next_told(0).is_some()
+        self.seat.asks_back = true;
+        self.next_told(self.seat.back_id()).is_some()
     }
 
     /// Whether this key was pressed, wherever the focus is, but not while somebody types or a menu is open. Good for the
     /// key that has opened a page and closes it too. While a page asks for it, nothing else gets it.
     pub fn pressed_key(&mut self, key: crate::Key) -> bool {
-        self.asks_keys.push(key);
-        let at = self.told.iter().position(|(_, told)| matches!(told, Told::Key(own) if *own == key));
+        self.seat.asks_keys.push(key);
+        let id = self.seat.key_id();
+        let at = self.told.iter().position(|(to, told)| *to == id && *told == Told::Key(key));
         at.map(|at| self.told.remove(at)).is_some()
     }
 
@@ -95,10 +96,10 @@ impl Ui {
         let Some(owner) = self.scene.nodes.iter().rposition(|node| node.id == response.id) else { return };
         self.scene.nodes[owner].flags |= is::MENU;
         if response.menu && !self.is_disabled(owner) {
-            let at = self.pointer.filter(|_| self.device == Device::Mouse);
+            let at = self.pointer.filter(|_| self.seat.device == Device::Mouse);
             self.open_popup(response.id, at.map(|at| at + Vec2::new(2., 2.)));
         }
-        let Some(popup) = self.popup.filter(|popup| popup.owner == response.id) else { return };
+        let Some(popup) = self.seat.popup.filter(|popup| popup.owner == response.id) else { return };
         let place = popup.at.map_or(Place::Beside(owner as u32), Place::Point);
         let menu = self.begin_menu(place, owner);
         let outer = std::mem::take(&mut self.closes);
@@ -137,12 +138,12 @@ impl Ui {
     }
     /// The widget that shows its explanation now.
     fn tip_of(&self) -> Option<u64> {
-        if self.press.is_some() || self.carry.is_some() || self.popup.is_some() {
+        if self.seat.press.is_some() || self.seat.carry.is_some() || self.seat.popup.is_some() {
             return None;
         }
-        let (id, since) = match self.device {
+        let (id, since) = match self.seat.device {
             Device::Mouse => (self.hovered?, self.hovered_since),
-            _ if self.focus_visible => (self.focus?, self.focused_since),
+            _ if self.seat.focus_visible => (self.seat.focus?, self.seat.focused_since),
             _ => return None,
         };
         (self.now - since >= f64::from(self.theme.motion.tooltip)).then_some(id)

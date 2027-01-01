@@ -105,11 +105,11 @@ impl Ui {
     /// The state of a widget that has just begun, without what it was told.
     pub(crate) fn state_of(&self, node: usize) -> Response {
         let id = self.own_id(node);
-        let press = self.press.filter(|press| press.id == id && !press.spent);
+        let press = self.seat.press.filter(|press| press.id == id && !press.spent);
         Response {
             id,
             hovered: self.hovered == Some(id),
-            focused: self.focus == Some(id),
+            focused: self.seat.focus == Some(id),
             held: press.map(|press| (self.now - press.since) as f32),
             rect: self.old.find(id).map(|i| self.old.nodes[i].rect()).unwrap_or_default(),
             ..Response::default()
@@ -118,7 +118,7 @@ impl Ui {
     /// Whether the pointer is over the row, column or panel that is being described, also between its widgets: for a line
     /// that explains itself, or a surface that lights up.
     pub fn pointed(&self) -> bool {
-        let at = self.pointer.filter(|_| self.device == crate::Device::Mouse);
+        let at = self.pointer.filter(|_| self.seat.device == crate::Device::Mouse);
         let Some((at, i)) = at.zip(self.old.find(self.own_id(self.parent()))) else { return false };
         let nodes = &self.old.nodes;
         let under = |i: usize| nodes[i].rect().has_point(at) && nodes[i].clip.has_point(at);

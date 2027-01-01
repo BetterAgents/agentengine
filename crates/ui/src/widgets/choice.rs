@@ -102,7 +102,7 @@ impl Ui {
         };
         let response = self.press_widget(Role::MenuItem, label.as_ref(), 0, layout, skin, text);
         if small && response.clicked() {
-            self.popup = None;
+            self.seat.popup = None;
         }
         response
     }
@@ -334,7 +334,7 @@ impl Ui {
         self.part(Look::Icon(Icon::Down, 18., Tone::Muted), side, [18.; 2]);
         self.end(field);
         debug_assert_eq!(field, place);
-        if self.popup.is_some_and(|popup| popup.owner == response.id) && !self.is_disabled(index) {
+        if self.seat.popup.is_some_and(|popup| popup.owner == response.id) && !self.is_disabled(index) {
             let menu = self.begin_menu(Place::Beside(field as u32), index);
             for (i, option) in options.iter().enumerate() {
                 let layout = Layout {
@@ -348,7 +348,7 @@ impl Ui {
                 let text = (self.theme.text.body, false, false);
                 if self.press_widget(Role::Option, option.as_ref(), flags, layout, Skin::Item, text).clicked() {
                     *chosen = i;
-                    self.popup = None;
+                    self.seat.popup = None;
                 }
             }
             self.end(menu);
@@ -409,8 +409,8 @@ impl Ui {
         if self.scene.nodes.len() > index + 1 {
             self.scene.nodes[index].flags |= is::DRAG;
         } else {
-            if self.carry.is_some_and(|carry| carry.id == id) {
-                self.carry = None;
+            if self.seat.carry.is_some_and(|carry| carry.id == id) {
+                self.seat.carry = None;
             }
             if let Some(icon) = hint {
                 let faint = Tone::Color(Color { a: 0.22, ..self.theme.colors.muted });

@@ -88,7 +88,8 @@ pub trait Pages {
     fn mods(&mut self) -> Vec<crate::mods::Listed>;
     /// What [`Step::keep`](crate::Step::keep) has kept, for a page that shows which levels are open.
     fn kept<T: Reflect>(&mut self, name: &str) -> Option<T>;
-    /// What the player holds and which keys they have, for a hint that shows the right ones. See [`Grip`].
+    /// What the player holds and which keys they have, for a hint that shows the right ones. See [`Grip`]. On
+    /// a page of one player, by [`Ui::for_player`], it is what they hold.
     fn grip(&self) -> Grip;
 }
 
@@ -301,13 +302,14 @@ impl Pages for Ui {
     }
     fn grip(&self) -> Grip {
         let lent = self.lent::<Lent>();
-        lent.map_or_else(Grip::default, |lent| Grip {
+        let grip = lent.map_or_else(Grip::default, |lent| Grip {
             device: lent.device,
             gamepad: lent.gamepad,
             players: lent.players.clone(),
             bindings: lent.now.clone(),
             labels: lent.labels.clone(),
-        })
+        });
+        if self.whose() > 0 { grip.player(self.whose()) } else { grip }
     }
 }
 

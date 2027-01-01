@@ -329,6 +329,41 @@ impl Controls {
         self.whose(name).1
     }
 
+    /// `press 'new pad south'` is a gamepad that nobody has used yet: what it is called from then on. Its first press gives
+    /// it the place of somebody who is away, or else an empty one, while a script that says `player 3` means that place.
+    pub(crate) fn newcomer(&mut self, name: &str) -> Result<Option<String>> {
+        let Some(button) = name.strip_prefix("new ").filter(|name| name.starts_with("pad ")) else { return Ok(None) };
+        if self.parsed.actions.contains_key(name) {
+            return Ok(None);
+        }
+        // No real one has this number, and no place.
+        const NEW: u8 = NAMED;
+        let source = match self.source_of(0, button)? {
+            Some(Source::Pad(_, button)) => Source::Pad(NEW, button),
+            Some(Source::Trigger(_, axis)) => Source::Trigger(NEW, axis),
+            _ => return Err(Fault::new(format!("`{button}` is no button of a gamepad")).fix("say `new pad south`")),
+        };
+        if !self.is_newcomer(source) {
+            let all = self.places.get();
+            let fix = match &all.open {
+                Some((action, count)) if self.free(&all, Hand::Pad(NEW), *count).is_some() => {
+                    format!("press a button of `{action}`, with which the game lets people in")
+                }
+                Some(_) => "let somebody go first: `release 'player 2'`, or what the game has for `input.leave`".into(),
+                None => "the game lets somebody in with `input.join`, and only while it calls that".into(),
+            };
+            return Err(Fault::new("nobody can come in with a new gamepad and this button now").fix(fix));
+        }
+        let mut all = self.places.get();
+        let count = all.open.as_ref().map_or(0, |(_, count)| *count);
+        let Some(who) = self.free(&all, Hand::Pad(NEW), count) else { return Ok(None) };
+        all.hands.remove(&who);
+        drop(all);
+        // Under this name somebody could have gone away.
+        self.pads.entry(named(who)).or_default().away = false;
+        Ok(Some(format!("player {who} {button}")))
+    }
+
     /// `release 'player 2'`: as if the battery of their gamepad had died. `hold 'player 2'` brings it back.
     pub(super) fn goes(&mut self, who: usize, there: bool) -> Result<()> {
         let hand = self.places.get().hands.get(&who).copied();
@@ -381,6 +416,35 @@ impl Controls {
     #[cfg(not(feature = "packaged"))]
     pub(super) fn gets_up(&self, hand: Hand) {
         self.places.get().hands.retain(|_, own| *own != hand);
+    }
+
+    /// The place of whoever did this in the window, or 0 if they have none.
+    pub(crate) fn who(&self, event: &Input) -> usize {
+        let pad = match event {
+            Input::PadButton { pad, .. } | Input::PadAxis { pad, .. } => Some(*pad),
+            _ => None,
+        };
+        self.place_of(pad.map_or(Hand::Keyboard, Hand::Pad))
+    }
+    /// The place of whoever a script speaks for with the name of a key or a button, or 0.
+    pub(crate) fn who_named(&self, name: &str) -> usize {
+        match self.whose(name) {
+            (0, plain) => self.place_of(Source::find(plain).map_or(Hand::Keyboard, Hand::of)),
+            (who, _) => who,
+        }
+    }
+    /// The place of whoever has the keyboard and the mouse, or 0.
+    pub(crate) fn who_types(&self) -> usize {
+        self.place_of(Hand::Keyboard)
+    }
+    fn place_of(&self, hand: Hand) -> usize {
+        self.places.get().of(hand).unwrap_or(0)
+    }
+    /// Who has a place and is there, and with what.
+    pub(crate) fn seated(&self) -> Vec<(usize, Device)> {
+        let places = self.places.get();
+        let here = places.hands.iter().filter(|(_, hand)| self.is_here(**hand));
+        here.map(|(who, hand)| (*who, if *hand == Hand::Keyboard { Device::Keyboard } else { Device::Pad })).collect()
     }
 
     /// What each player holds, for hints.

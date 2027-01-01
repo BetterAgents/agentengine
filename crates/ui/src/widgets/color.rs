@@ -63,7 +63,7 @@ impl Ui {
         let grow = Layout { size: [Length::Grow(1.), Length::Auto], ..Layout::default() };
         self.part(Look::Line(0..0, Ink { tone: Tone::Text, edge: false, ..ink }), grow, [0.; 2]);
         self.end(field);
-        if self.popup.is_some_and(|popup| popup.owner == response.id) && !self.is_disabled(index) {
+        if self.seat.popup.is_some_and(|popup| popup.owner == response.id) && !self.is_disabled(index) {
             let menu = self.begin_menu(Place::Beside(field as u32), index);
             self.scene.nodes[menu].layout.gap = [8.; 2];
             self.scene.nodes[menu].layout.pad = [10.; 4];

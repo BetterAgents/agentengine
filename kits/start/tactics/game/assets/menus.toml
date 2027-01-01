@@ -97,6 +97,7 @@ full = "Full screen"
 
 locked = "Locked"
 pieces = "With works by"
+whose = "Player {n} has the menu"
 
 # Questions before something is lost.
 again_title = "Begin again?"

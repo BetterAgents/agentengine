@@ -7,9 +7,10 @@ use crate::{
     layout::Area,
     node::*,
     route::{BAR, bar_of},
+    seats::Seat,
     text::{Measure, draw, hash},
     theme::{Plate, Theme, Tone},
-    ui::{KEY_PAD, Memory, Scene, Ui, flow_runs},
+    ui::{Carry, KEY_PAD, Memory, Press, Scene, Ui, flow_runs},
     widgets::ring_of,
 };
 use agentengine_canvas::{Canvas, Draw, Fonts, Image, StyleBox};
@@ -146,9 +147,12 @@ impl Ui {
         self.inks.resize(count, self.theme.colors.text);
         self.ground.clear();
         self.ground.resize(count, [BLACK, WHITE]);
-        let carried = self.carry.and_then(|carry| self.scene.find(carry.id));
-        let shows_focus = self.focus_visible.then_some(self.focus).flatten();
-        let press = self.press;
+        let carried: Vec<(Carry, usize, Option<u64>)> = self
+            .all_seats()
+            .filter_map(|seat| seat.carry.and_then(|carry| Some((carry, self.scene.find(carry.id)?, seat.focus))))
+            .collect();
+        let shown = |seat: &Seat| seat.focus.filter(|_| seat.focus_visible && !seat.blocked);
+        let hands: Vec<(Option<u64>, Option<Press>)> = self.all_seats().map(|seat| (shown(seat), seat.press)).collect();
         let mut painter = Painter {
             canvas,
             fonts,
@@ -189,7 +193,7 @@ impl Ui {
             if node.is(is::DISABLED) && !self.scene.nodes[parent].is(is::DISABLED) {
                 painter.group(node.end, self.theme.states.disabled);
             }
-            if carried == Some(i) {
+            if carried.iter().any(|(_, own, _)| *own == i) {
                 painter.group(node.end, 0.35);
             }
             if node.is(is::ENTERS) {
@@ -221,10 +225,17 @@ impl Ui {
                     let way = target - *from;
                     *from = if fresh || way.abs() <= rate { target } else { *from + rate * way.signum() };
                 };
-                let pressed = press.filter(|press| press.id == node.id);
-                to(&mut memory.hover, f32::from(u8::from(live && self.hovered == Some(node.id))), rate);
+                let pressed = hands.iter().find_map(|(_, press)| press.filter(|press| press.id == node.id));
+                let is_focus = hands.iter().any(|(focus, _)| *focus == Some(node.id));
+                to(
+                    &mut memory.hover,
+                    f32::from(u8::from(
+                        live && self.hovered == Some(node.id) && [0, self.pointer_by].contains(&node.who),
+                    )),
+                    rate,
+                );
                 to(&mut memory.press, f32::from(u8::from(live && pressed.is_some())), rate * 1.6);
-                to(&mut memory.focus, f32::from(u8::from(live && shows_focus == Some(node.id))), rate * 1.4);
+                to(&mut memory.focus, f32::from(u8::from(live && is_focus)), rate * 1.4);
                 let value = match node.holds {
                     Holds::Bool(on) => f32::from(u8::from(on)),
                     _ => 0.,
@@ -264,14 +275,14 @@ impl Ui {
             }
         }
         painter.leave(count, true)?;
-        if let Some((carry, i)) = self.carry.zip(carried) {
+        for (carry, i, focus) in carried {
             // What is dragged, over everything.
             let node = &self.scene.nodes[i];
             let center = node.rect().get_center();
             let to = if carry.pointer {
                 self.pointer.unwrap_or(center)
             } else {
-                let focus = self.focus.and_then(|id| self.scene.find(id)).unwrap_or(i);
+                let focus = focus.and_then(|id| self.scene.find(id)).unwrap_or(i);
                 self.scene.nodes[focus].rect().get_center() - Vec2::new(0., 10.)
             };
             painter.group(count as u32 + 1, 0.95);
@@ -290,11 +301,16 @@ impl Ui {
 
     /// `true` if the pointer is over something else than before.
     pub(crate) fn look_under_pointer(&mut self) -> bool {
-        let under = self.pointer.filter(|_| self.device == Device::Mouse).and_then(|at| self.hit(at));
+        let home = self.home_of_pointer();
+        let under = self.pointer.and_then(|at| self.hit(at));
+        // Over what is for anybody it counts who uses that.
+        let by = under.map_or(home, |i| self.seat_of(self.scene.nodes[i].who));
+        let under = under.filter(|_| by.device == Device::Mouse || home.device == Device::Mouse);
         let node = under.map(|i| &self.scene.nodes[i]).filter(|node| node.is(is::ACTIVE) || !node.tip.is_empty());
         let id = node.map(|node| node.id);
         // While something is held, nothing else reacts.
-        let id = id.filter(|id| self.press.is_none_or(|press| press.id == *id) || self.carry.is_some());
+        let held = by.press.or(home.press);
+        let id = id.filter(|id| held.is_none_or(|press| press.id == *id) || by.carry.is_some());
         let other = id != self.hovered;
         if other {
             self.hovered = id;

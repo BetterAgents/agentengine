@@ -850,7 +850,8 @@ impl<G: Game> Screen<G> {
         }
         // The panel for whoever makes the game comes first, then the interface. What the window is like concerns all.
         let used = (self.live.is_none() && self.host.panel_window(event))
-            || !(self.host.session.controls.comes(event) && !self.host.menu.writes()) && self.host.menu.window(event);
+            || !(self.host.session.controls.comes(event) && !self.host.menu.writes())
+                && self.host.menu.window(&self.host.session.controls, event);
         #[cfg(all(feature = "voice", feature = "p2p"))]
         if let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
             && chat.event(event, used)

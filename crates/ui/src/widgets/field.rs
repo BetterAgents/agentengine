@@ -193,7 +193,7 @@ impl Ui {
             response.note(&told);
             let to = match told {
                 Told::Click(_) => {
-                    self.listens = Some(response.id);
+                    self.seat.listens = Some(response.id);
                     continue;
                 }
                 Told::Bind(to) => to,
@@ -207,7 +207,7 @@ impl Ui {
             response.changed |= to != *binding;
             *binding = to;
         }
-        let waits = self.listens == Some(response.id);
+        let waits = self.seat.listens == Some(response.id);
         let own = self.scene.read(&next.hint);
         let shown = if own.is_empty() { binding.to_string() } else { own.to_owned() };
         let (text, tone) = match binding {

@@ -333,6 +333,69 @@ mod tests {
         play.check()
     }
 
+    /// A game for two, whose level has no file.
+    #[derive(Clone, Reflect)]
+    struct Two {
+        world: World,
+        menus: Menus,
+    }
+    impl Game for Two {
+        const NAME: &str = "menus-of-two";
+        type Command = menus::Command;
+        fn types(types: &mut Types) {
+            crate::kit::types(types);
+        }
+        fn settings(settings: &mut Settings) {
+            settings.bindings.action("jump", ["space", "pad south"]);
+            menus::settings(settings);
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            let mut menus = Menus::new(start);
+            menus.levels = vec![Level { name: "Arena".into(), ..Level::default() }];
+            Ok(Self { world: World::default(), menus })
+        }
+        fn step(&mut self, step: &mut Step<menus::Command>) {
+            step.commands.iter().for_each(|command| self.menus.obey(command, step));
+            self.menus.step(&mut self.world, step);
+        }
+        fn controls(&self, input: &Controls, send: &mut Vec<menus::Command>) {
+            if self.menus.controls(input, send, |command| command) {
+                input.join("jump", 2);
+            }
+        }
+        fn ui(&self, ui: &mut Ui, send: &mut Vec<menus::Command>) {
+            self.menus.ui(ui, send, |command| command);
+        }
+    }
+
+    /// Whoever has paused has the menu alone, and it never stays closed to all.
+    #[test]
+    fn the_pause_is_in_the_hands_of_whoever_wanted_it() -> Result<()> {
+        let mut play = Play::<Two>::new(1)?;
+        play.step(5).send(menus::Command::Play("Arena".into())).step(120);
+        play.press("player 1 pad south").step(1).press("player 2 pad south").step(1);
+        let now = |play: &Play<Two>| (play.game().menus.page, play.game().menus.by);
+        play.press("player 2 pad start").step(4);
+        assert_eq!(now(&play), (Page::Pause, 2));
+        assert!(play.shows("Player 2 has the menu")?);
+        for press in ["player 1 pad south", "player 1 pad east", "player 1 pad start"] {
+            play.press(press).step(4);
+            assert_eq!(now(&play), (Page::Pause, 2), "{press}");
+        }
+        play.click("pause/entries/settings")?.step(4);
+        assert_eq!(now(&play), (Page::Settings, 2));
+        play.press("player 1 pad east").step(4).press("player 2 pad east").step(4);
+        assert_eq!(now(&play), (Page::Pause, 2));
+        play.press("player 2 pad start").step(4);
+        assert_eq!(now(&play), (Page::Game, 0));
+        // Their gamepad goes, and the other one goes on.
+        play.press("player 2 pad start").step(4).release("player 2").step(4);
+        assert!(now(&play) == (Page::Pause, 2) && !play.shows("has the menu")?);
+        play.press("player 1 pad start").step(4);
+        assert_eq!(now(&play), (Page::Game, 0));
+        play.check()
+    }
+
     /// Where a level has begun and what it asks before something is lost.
     #[test]
     fn nothing_is_lost_without_a_question() -> Result<()> {
