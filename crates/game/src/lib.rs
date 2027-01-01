@@ -78,6 +78,7 @@ mod order;
 mod overlays;
 mod pace;
 mod pages;
+mod paint;
 #[cfg(test)]
 mod parts;
 mod picture;
@@ -141,6 +142,7 @@ pub use frame::{Flat, Frame, Marks, Painter2, fonts};
 pub use framing::{FrameSize, Framing, RigFrame, Thirds};
 pub use freeze::Freeze;
 pub use game::{Game, Mods, Mouse, Place, Settings, Sound, Spot, Start, Step, Voice};
+pub use paint::Page;
 /// Microphone sources, worker and delivery interfaces for shared games.
 #[cfg(feature = "voice")]
 pub mod voice {
@@ -227,7 +229,7 @@ pub mod prelude {
     pub use crate::physics::{Body2, Character2, Collider2, Filter2, Physics2};
     pub use crate::{
         Bindings, Bot, Camera, Controls, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden, Light, Look, Map,
-        MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Opening, Pages, PieceDetail, Play,
+        MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Opening, Page, Pages, PieceDetail, Play,
         Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Settings, Sky, SoundSource, Sounds, Start, Step,
         Trail, Tuning, View, WalkArea, WalkLink,
     };

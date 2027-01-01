@@ -89,7 +89,8 @@ impl<'a> Images<'a> {
                 return Err(Fault::new("A ray cutout uses a live render target with no stored alpha")
                     .fix("Use a cutout image with fixed pixels or leave out rays on the sky"));
             }
-            Texture::Black => return Ok(Sample { mean: [0., 0., 0., 1.], mask: Some([0, 1, 1]) }),
+            // A page is another one in a moment. All light takes it for a dark one without holes.
+            Texture::Black | Texture::Page(_) => return Ok(Sample { mean: [0., 0., 0., 1.], mask: Some([0, 1, 1]) }),
             _ => return Ok(Sample { mean: [1.; 4], mask: Some([0, 1, 1]) }),
         };
         let key = (Arc::as_ptr(p) as usize, cut);

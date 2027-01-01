@@ -86,7 +86,8 @@ pub enum Paints {
 #[reflect(default)]
 pub struct Decal {
     pub shape: Mark,
-    /// A file below `assets` in place of the shape. Its alpha says where there is something.
+    /// A file below `assets` in place of the shape, or `paint:name` for what `frame.paint("name", ..)` paints. Its alpha
+    /// says where there is something.
     pub picture: Option<String>,
     /// A file with bumps that belongs to the picture.
     pub normal: Option<String>,

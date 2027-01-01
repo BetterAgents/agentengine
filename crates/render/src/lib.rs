@@ -10,6 +10,7 @@ pub mod library;
 mod material;
 #[cfg(feature = "models")]
 pub mod models;
+pub mod page;
 mod pose;
 mod resources;
 mod scene;

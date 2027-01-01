@@ -49,7 +49,7 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 `describe` has all components, `describe assets` all built-in files, `describe Step` what code calls, `describe keys`.
 - `mesh`, `material`, `light`, `sky`, `camera`, flat `shape2`, `sprite`, `text2`, `tilemap`, `light2`, `camera2`. A
   model keeps its own materials. `material = "oak"` is `assets/materials/oak.toml`. More than 8 lamps: `sky.lamps`.
-  A component can be the mesh itself: `types.add_mesh::<Tower>()`, see the recipe `building-from-numbers`.
+  A component can be the mesh: `types.add_mesh::<Tower>()`, and `frame.paint("radar", ..)` makes `texture = "paint:radar"`.
 - [Surfaces](Surfaces.md): skies, colors, materials, `sway`, `water`. `describe land`: `terrain`, `grass`, `decal`.
 - `camera.lens = 35`, in millimetres, or `fov`. `focus = "player"` and `aperture = 2.8` blur the rest. `shot --frame NAME`
   finds a place for it. `rig = { kind = "behind", target = "player" }` follows and stays out of walls, `rig.frame =

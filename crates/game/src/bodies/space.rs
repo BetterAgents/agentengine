@@ -45,6 +45,8 @@ pub(crate) fn shape_of(mesh: &Mesh, moves: bool) -> Shape {
             let points = [[-x, -z], [-x, z], [x, z], [x, -z]].map(|[x, z]| Vec3::new(x, 0., z)).into();
             Shape::Mesh { points, triangles: vec![[0, 1, 2], [0, 2, 3]] }
         }
+        // So thin that whoever aims at it finds the place on its picture, and solid from both sides.
+        Mesh::Screen { size } => Shape::Box { size: Vec3::new(size.x, size.y, 0.02) },
         Mesh::Wedge { size } => {
             let h = *size * 0.5;
             let points =

@@ -2,7 +2,9 @@
 use crate::cursor::Cursors;
 use crate::game::Spot;
 use crate::grip::Grip;
+use crate::library::Library;
 use crate::look::{Camera, Sky};
+use crate::paint::Paint;
 use crate::places::Places;
 use crate::player::{Kept, Preferences};
 use crate::tuning::Tuning;
@@ -156,6 +158,9 @@ pub struct Frame<'a> {
     pub(crate) places: &'a Places,
     pub(crate) before: Option<&'a dyn Any>,
     pub(crate) images: Vec<String>,
+    /// For the things in the scene, see [`paint`](Self::paint).
+    pub(crate) paints: Vec<Paint>,
+    pub(crate) library: &'a Library,
     /// How the last flat world was shown, for the overlays.
     pub(crate) flat: Option<Flat>,
     /// How many commands belong to it. What comes later is in front of its particles.
@@ -317,11 +322,11 @@ impl Frame<'_> {
     }
 }
 
-fn rounded(canvas: &mut Canvas, rect: Rect2, radius: f32, color: Color) {
+pub(crate) fn rounded(canvas: &mut Canvas, rect: Rect2, radius: f32, color: Color) {
     canvas.draw_style_box(&StyleBox { fill: color, radius: [radius; 4], ..StyleBox::default() }, rect);
 }
 
-fn write(canvas: &mut Canvas, font: Font, text: &str, at: Vec2, size: f32, color: Color, align: Align) {
+pub(crate) fn write(canvas: &mut Canvas, font: Font, text: &str, at: Vec2, size: f32, color: Color, align: Align) {
     // Canvas text stands on its baseline, which lies this far below the upper edge in both fonts.
     let base = at + Vec2::new(0., size * 0.95);
     let wide = 4000.;
@@ -358,9 +363,9 @@ impl Flat {
 
 /// Draws in the units of a flat world.
 pub struct Painter2<'a> {
-    canvas: &'a mut Canvas,
-    images: &'a mut Vec<String>,
-    split: &'a mut usize,
+    pub(crate) canvas: &'a mut Canvas,
+    pub(crate) images: &'a mut Vec<String>,
+    pub(crate) split: &'a mut usize,
     pub flat: Flat,
 }
 

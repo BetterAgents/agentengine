@@ -350,6 +350,7 @@ impl Set {
         assemblies.sync(gpu, scene.scene, view.layers, &mut 0)?;
         let mut batch = Batch::collect(scene, &view, &Stream::default(), assemblies, None);
         batch.lamps.clear();
+        batch.kept = true;
         let mut excluded = false;
         batch.instances.retain(|one| {
             if capture.is_none() && scene.probe_mover(one.id) {

@@ -17,7 +17,7 @@ const PARTS: &[Part] = &[
     (
         "",
         sources![
-            "game.rs" "bot.rs" "frame.rs" "controls.rs" "controls/places.rs" "play.rs" "walking.rs" "walking/space.rs" "tuning.rs"
+            "game.rs" "bot.rs" "frame.rs" "paint.rs" "controls.rs" "controls/places.rs" "play.rs" "walking.rs" "walking/space.rs" "tuning.rs"
             "view.rs" "rig.rs" "sound/parts.rs" "look.rs" "player.rs" "pages.rs" "rumble.rs" "water.rs"
         ],
     ),
@@ -105,7 +105,7 @@ const PARTS: &[Part] = &[
 const FLAT: &[&str] = &["Physics2", "Filter2", "Hit2", "Event2", "Touch2"];
 
 /// What a game calls most, to begin with.
-pub const NAMES: &str = "Game, Settings, Bindings, Start, Step, Sound, Frame, View, Eye, Rig, Gaze, Controls, Ui, Pages, Preferences, Rumble, Play, Bot, World, Entity, Transform, \
+pub const NAMES: &str = "Game, Settings, Bindings, Start, Step, Sound, Frame, Page, View, Eye, Rig, Gaze, Controls, Ui, Pages, Preferences, Rumble, Play, Bot, World, Entity, Transform, \
                          Random, Physics, Filter, Hit, Navigation, NavMesh, Walker, Animator, Vec3, Quat, Color";
 
 /// The functions of a type, a trait or an enum with exactly this name, and its fields unless they are known.

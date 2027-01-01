@@ -66,6 +66,8 @@ struct Shelf {
     /// Land that was made, and the pictures of heights behind it.
     land: RefCell<agentengine_land::Store>,
     heights: RefCell<BTreeMap<String, crate::ground::Heights>>,
+    /// The pictures that the game paints itself.
+    papers: RefCell<crate::paint::Papers>,
     /// The meshes that components describe.
     made: RefCell<crate::made::Store>,
     /// See [`Library::solid`].
@@ -327,6 +329,10 @@ impl Source for Sheets {
     fn image(&self, path: &str) -> Result<Image> {
         match self.0.find::<Stored>(path) {
             Err(_) if path == "blocks" => Ok(crate::textures::blocks()),
+            Err(_) if path.starts_with(crate::paint::PREFIX) => Err(Fault::new(format!(
+                "`{path}` is painted for the things of a scene in space, and no sprite can show it"
+            ))
+            .fix("draw it at its place with `frame.over()` in `draw`")),
             found => found.and_then(|(path, stored)| crate::textures::image(&path, &stored)),
         }
     }
@@ -487,6 +493,7 @@ impl Library {
             began: Cell::new(0),
             land: RefCell::new(land),
             heights: RefCell::default(),
+            papers: RefCell::default(),
             made: RefCell::default(),
             #[cfg(all(feature = "mods", feature = "physics"))]
             solids: RefCell::default(),
@@ -712,6 +719,7 @@ impl Library {
 
     fn clear_local(&self) {
         self.0.textures.borrow_mut().clear();
+        self.0.papers.borrow_mut().clear();
         self.0.means.borrow_mut().clear();
         *self.0.art.borrow_mut() = None;
         self.0.fonts.borrow_mut().clear();
@@ -833,6 +841,9 @@ impl Library {
     /// `checker`, `grid`, `dots` or a file. A missing one is white.
     pub fn texture(&self, file: &str) -> Texture {
         self.sync_layers();
+        if let Some(name) = file.strip_prefix(crate::paint::PREFIX) {
+            return self.papers().texture(name);
+        }
         if file.starts_with(crate::saves::PREFIX) {
             let saved = self.0.saved.borrow().get(file).cloned();
             return saved
@@ -853,6 +864,10 @@ impl Library {
     /// The ground tints the grass every frame. Fetch and decode its last mip only once per file version.
     pub(crate) fn mean(&self, file: &str) -> Color {
         self.sync_layers();
+        // Another one in a moment, and this is for what lasts.
+        if file.starts_with(crate::paint::PREFIX) {
+            return Color::rgb(0.5, 0.5, 0.5);
+        }
         if let Some(&known) = self.0.means.borrow().get(file) {
             return known;
         }
@@ -873,8 +888,16 @@ impl Library {
         made
     }
 
+    pub(crate) fn papers(&self) -> std::cell::RefMut<'_, crate::paint::Papers> {
+        self.0.papers.borrow_mut()
+    }
+
     /// Why there is no such texture, if there is none. It is not remembered, for a look at files that nobody shows.
     pub(crate) fn lacks_texture(&self, file: &str) -> Option<Fault> {
+        // Only a picture of the game tells whether it paints this one.
+        if file.starts_with(crate::paint::PREFIX) {
+            return None;
+        }
         let name = crate::dye::read(file).map_or(file, |(name, _)| name);
         match own(name) {
             Some(own) => own.err(),

@@ -596,6 +596,11 @@ impl Renderer {
         let i = table.bind(gpu, image, wgpu::TextureViewDimension::D2)?;
         Ok(table.views[i].texture().clone())
     }
+    /// Show this texture wherever a material names the [`Texture::page`]. It is for as long as somebody has the page,
+    /// which stands for no other texture in that time.
+    pub fn adopt(&mut self, page: &Texture, texture: &wgpu::Texture) {
+        self.resources.textures.adopt(page, texture);
+    }
     fn view_quality(&self, view: &View) -> Quality {
         let mut quality = self.quality;
         if view.environment.mirror.is_some() {

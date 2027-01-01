@@ -41,7 +41,7 @@ fn identity(image: &Image) -> (std::mem::Discriminant<Image>, usize) {
     let address = match image {
         Image::White | Image::Black => 0,
         Image::Image(p) | Image::Mipmapped(p, _) => Arc::as_ptr(p) as usize,
-        Image::Target(p) => Arc::as_ptr(p) as usize,
+        Image::Target(p) | Image::Page(p) => Arc::as_ptr(p) as usize,
     };
     (std::mem::discriminant(image), address)
 }

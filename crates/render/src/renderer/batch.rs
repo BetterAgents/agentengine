@@ -121,6 +121,8 @@ pub struct Batch {
     pub sky: Option<usize>,
     pub post: Option<usize>,
     pub environment: Environment,
+    /// For light that is kept for other pictures, so that what a page shows only now is not in it.
+    pub kept: bool,
 }
 impl Batch {
     pub fn new(

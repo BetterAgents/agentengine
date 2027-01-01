@@ -22,7 +22,7 @@ const REST: f64 = 0.5;
 const ROOM: f64 = 160.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Reflect)]
-pub enum Page {
+pub enum Tab {
     Dials,
     Entities,
     Files,
@@ -33,7 +33,7 @@ pub enum Page {
 #[derive(Clone, Debug, Default, Reflect)]
 #[reflect(default)]
 pub struct Kept {
-    pub page: Option<Page>,
+    pub page: Option<Tab>,
     /// The side of the window, once somebody has chosen one.
     pub left: Option<bool>,
     pub entity: Option<String>,
@@ -56,13 +56,13 @@ impl Kept {
                 if !inside.is_empty() {
                     open(inside);
                 }
-                (self.page, self.entity) = (Some(Page::Entities), Some(name.clone()));
+                (self.page, self.entity) = (Some(Tab::Entities), Some(name.clone()));
             }
             Spot::File(file, inside) => {
                 open(inside);
-                (self.page, self.file) = (Some(Page::Files), Some(file.clone()));
+                (self.page, self.file) = (Some(Tab::Files), Some(file.clone()));
             }
-            Spot::State(_) => self.page = Some(Page::Changes),
+            Spot::State(_) => self.page = Some(Tab::Changes),
         }
     }
 }
@@ -75,7 +75,7 @@ pub struct View {
     /// Values that were not saved the last time.
     pub left: Vec<(String, Value)>,
     /// The page that was open before the one with the changes.
-    back: Option<Page>,
+    back: Option<Tab>,
     /// The next click on the picture chooses an entity.
     pub picks: bool,
     /// When an entity was chosen, by the clock of the interface.
@@ -212,12 +212,12 @@ impl Look<'_> {
         ui.anchor(if left { Anchor::TopLeft } else { Anchor::TopRight }).id("tune");
         ui.width(width).max_height(window.y - 20.).padding(10).panel(|ui| {
             self.head(ui, view, left);
-            let page = view.kept.page.unwrap_or(Page::Entities);
+            let page = view.kept.page.unwrap_or(Tab::Entities);
             ui.id("values").gap(2).scroll(|ui| match page {
-                Page::Dials => self.dial_page(ui, view),
-                Page::Entities => self.entity_page(ui, view),
-                Page::Files => self.file_page(ui, view),
-                Page::Changes => self.change_page(ui, view),
+                Tab::Dials => self.dial_page(ui, view),
+                Tab::Entities => self.entity_page(ui, view),
+                Tab::Files => self.file_page(ui, view),
+                Tab::Changes => self.change_page(ui, view),
             });
             if !low {
                 let hint = view.at.take().or_else(|| view.hint.take());
@@ -277,11 +277,11 @@ impl Look<'_> {
 
     fn head(&self, ui: &mut Ui, view: &mut View, left: bool) {
         ui.id("head").gap(4).align(Align::Center).row(|ui| {
-            let mut page = view.kept.page.unwrap_or(Page::Entities);
+            let mut page = view.kept.page.unwrap_or(Tab::Entities);
             let small = |ui: &mut Ui| {
                 ui.quiet().width(28).height(26);
             };
-            for (one, name) in [(Page::Dials, "Dials"), (Page::Entities, "Entities"), (Page::Files, "Files")] {
+            for (one, name) in [(Tab::Dials, "Dials"), (Tab::Entities, "Entities"), (Tab::Files, "Files")] {
                 ui.height(28).padding_xy(9, 0);
                 if page == one {
                     let color = ui.theme().colors.raised;
@@ -368,7 +368,7 @@ impl Look<'_> {
         let pad = if small { 6. } else { 9. };
         ui.id("foot").gap(if small { 2. } else { 4. }).align(Align::Center).row(|ui| {
             ui.height(28).padding_xy(pad, 0).id("changes");
-            let page = view.kept.page == Some(Page::Changes);
+            let page = view.kept.page == Some(Tab::Changes);
             if page {
                 ui.color(ui.theme().colors.raised);
             } else {
@@ -376,9 +376,9 @@ impl Look<'_> {
             }
             let text = if count == 0 { "No changes".into() } else { format!("{count} changed") };
             if ui.tip("All changes, and what was saved").button(text).clicked() {
-                let back = view.back.take().unwrap_or(Page::Entities);
+                let back = view.back.take().unwrap_or(Tab::Entities);
                 view.back = view.kept.page.filter(|_| !page);
-                view.kept.page = Some(if page { back } else { Page::Changes });
+                view.kept.page = Some(if page { back } else { Tab::Changes });
             }
             ui.spacer();
             for (icon, name, live, what) in [

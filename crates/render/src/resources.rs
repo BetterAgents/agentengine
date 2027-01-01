@@ -151,6 +151,8 @@ pub enum Texture {
     Image(Arc<Pixels>),
     Mipmapped(Arc<Pixels>, u32),
     Target(Arc<[u32; 2]>),
+    /// Of this size, drawn by who made it and given to the renderer with `Renderer::adopt`. No view draws on it.
+    Page(Arc<[u32; 2]>),
 }
 impl Texture {
     pub const WHITE: Self = Self::White;
@@ -160,6 +162,12 @@ impl Texture {
             return Err(Fault::new("Empty texture target"));
         }
         Ok(Self::Target(Arc::new([width, height])))
+    }
+    pub fn page(width: u32, height: u32) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(Fault::new("Empty page"));
+        }
+        Ok(Self::Page(Arc::new([width, height])))
     }
     pub fn rgba8(width: u32, height: u32, bytes: Vec<u8>) -> Result<Self> {
         Self::new(Pixels { size: [width, height, 1], kind: TextureKind::D2, format: Format::Rgba8, bytes })
@@ -173,7 +181,7 @@ impl Texture {
     }
     pub fn size(&self) -> [u32; 2] {
         match self {
-            Self::Target(size) => **size,
+            Self::Target(size) | Self::Page(size) => **size,
             Self::Image(p) | Self::Mipmapped(p, _) => [p.size[0], p.size[1]],
             _ => [1; 2],
         }
@@ -186,7 +194,7 @@ impl Texture {
     }
     pub fn same(&self, rhs: &Self) -> bool {
         match (self, rhs) {
-            (Self::Target(a), Self::Target(b)) => Arc::ptr_eq(a, b),
+            (Self::Target(a), Self::Target(b)) | (Self::Page(a), Self::Page(b)) => Arc::ptr_eq(a, b),
             (Self::Mipmapped(a, _), Self::Mipmapped(b, _)) | (Self::Image(a), Self::Image(b)) => Arc::ptr_eq(a, b),
             (Self::White, Self::White) | (Self::Black, Self::Black) => true,
             _ => false,

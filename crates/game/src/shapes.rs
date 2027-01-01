@@ -284,6 +284,17 @@ pub fn plane(size: Vec2, repeat: f64) -> Result<Mesh> {
     b.finish()
 }
 
+/// Upright, and seen from +Z. One texture covers all of it.
+pub fn screen(size: Vec2) -> Result<Mesh> {
+    let mut b = Builder::new(1.);
+    let (x, y) = (size.x * 0.5, size.y * 0.5);
+    b.face([Vec3::new(-x, -y, 0.), Vec3::new(x, -y, 0.), Vec3::new(x, y, 0.), Vec3::new(-x, y, 0.)]);
+    for uv in &mut b.surface.uv {
+        *uv = Vec2::new(f32::from(uv.x > 0.), f32::from(uv.y > 0.));
+    }
+    b.finish()
+}
+
 /// Rises towards -Z.
 pub fn wedge(size: Vec3, repeat: f64) -> Result<Mesh> {
     let mut b = Builder::new(repeat);

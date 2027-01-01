@@ -83,6 +83,7 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | A bag with things | A `ScriptableObject` for each thing, a grid of slots | A `Resource` for each thing | `assets/items/NAME.toml` and `bag = {}` of the piece `system/inventory` | `inventory` |
 | A merchant | By hand | By hand | `shop = {}` beside a `bag`, of the piece `system/shop` | `merchant` |
 | A small map | `RenderTexture`, second camera | `SubViewport` | Drawn by hand in `draw` | `minimap` |
+| A screen, a sign or a clock in the world | `RenderTexture`, `Texture2D.SetPixels` | `SubViewport`, `ImageTexture` | `frame.paint("radar", ..)` in `draw`, `texture = "paint:radar"` | `screen-in-the-world` |
 | Pause, slow motion | `Time.timeScale` | `get_tree().paused`, `Engine.time_scale` | A `bool` that `step` asks; `fn speed` | `slow-motion` |
 | Save | `JsonUtility`, a file | `FileAccess`, `ConfigFile` | `step.save("slot")`: the whole state, without code | `save-and-load` |
 | Keep settings and records | `PlayerPrefs` | `ConfigFile` | `step.keep("best", 3)`, `start.kept("best")` | `high-scores` |

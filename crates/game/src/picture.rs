@@ -11,6 +11,7 @@ use crate::library::Library;
 use crate::look::{Camera, Light, Sky, Smoothing};
 use crate::map_shaders::{Brings, Own, Reach};
 use crate::menu::{Menu, append};
+use crate::paint::{self, press};
 use crate::plane;
 use crate::portrait::{self, Second};
 use crate::probes;
@@ -53,7 +54,7 @@ pub(crate) use findings::{arrives, brightness};
 pub use measured::Measured;
 
 /// The format of every picture of the renderer.
-const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub(crate) const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// A rectangle of a picture that is `zoom` times as large as it would be, in the pixels of that large one.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -223,6 +224,8 @@ pub struct Composed {
     /// How many commands of the canvas belong to a flat world, which particles are in front of.
     pub split: usize,
     pub images: BTreeSet<String>,
+    /// What the game has painted for the things in the scene, as far as somebody shows it.
+    pub sheets: Vec<paint::Sheet>,
     /// Pictures of the same scene inside this one.
     pub seconds: Vec<Second>,
     pub faults: Vec<Fault>,
@@ -554,6 +557,8 @@ impl Composer {
             places: &session.places,
             before: session.previous.as_deref(),
             images: Vec::new(),
+            paints: Vec::new(),
+            library: &self.library,
             flat: look.map(|look| plane::on_canvas(&look, scale)),
             split: 0,
             fonts: std::cell::RefCell::new(fonts),
@@ -562,9 +567,21 @@ impl Composer {
         crate::crash::guard(|| session.state.game.draw(&mut frame))
             .map_err(|fault| Fault { cause: format!("{} while it drew", fault.cause), ..fault })?;
         let Frame {
-            mut canvas, eye, mut sky, background, mut marks, images, mut flat, mut split, cursors, cursor, ..
+            mut canvas,
+            eye,
+            mut sky,
+            background,
+            mut marks,
+            images,
+            paints,
+            mut flat,
+            mut split,
+            cursors,
+            cursor,
+            faults: told,
+            ..
         } = frame;
-        let told = frame.faults;
+        self.library.papers().lay(&paints);
         sky = sky.with_style();
         // Game::draw may have supplied another sky. The geometry and lights must use
         // the very same settings as the sky that appears in the picture.
@@ -866,7 +883,19 @@ impl Composer {
             Draw::Image { image, .. } => Some(image.path.to_string()),
             _ => None,
         });
-        let images = images.into_iter().chain(drawn).filter(|name: &String| !portrait::is_alive(name)).collect();
+        let images = images.into_iter().chain(drawn).filter(|name: &String| !portrait::is_alive(name));
+        let (on_canvas, mut images): (BTreeSet<_>, BTreeSet<_>) =
+            images.partition(|name| name.starts_with(paint::PREFIX));
+        let on_canvas = on_canvas.iter().map(|name| name[paint::PREFIX.len()..].to_owned()).collect();
+        images.extend(paint::files(&paints, &self.library, &on_canvas).into_iter().cloned());
+        // What stands alone has no game around it that could paint.
+        let stands = (game as &dyn std::any::Any).is::<crate::alone::Stand>();
+        if !stands {
+            let who = |name: &str, texture: &Texture| self.stage.who_shows(scene?, name, texture, &self.library);
+            faults.extend(paint::unpainted(&paints, &self.library, &on_canvas, who));
+        }
+        let plain = if stands { Color::rgb(0.5, 0.5, 0.5) } else { paint::MISSING };
+        let sheets = self.library.papers().sheets(paints, &on_canvas, plain);
         let mut seconds = Vec::new();
         if let (Some(world), Some(lit)) = (scene, &mut lit) {
             let asked = portrait::asked(&canvas);
@@ -1027,6 +1056,7 @@ impl Composer {
             weight: shot.weight,
             split,
             images,
+            sheets,
             seconds,
             faults,
         };
@@ -1244,6 +1274,7 @@ pub struct Painter {
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
+    press: press::Press,
     warned_astc: bool,
     library: u32,
     #[cfg(feature = "mods")]
@@ -1307,6 +1338,7 @@ impl Painter {
             pass: CanvasPass::new(&gpu, OUTPUT, 1)?,
             tessellator: Tessellator::default(),
             images: HashMap::new(),
+            press: press::Press::new(&gpu)?,
             warned_astc: false,
             library: 0,
             #[cfg(feature = "mods")]
@@ -1330,6 +1362,11 @@ impl Painter {
             passes: None,
             gpu,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn press(&self) -> &press::Press {
+        &self.press
     }
 
     /// Compile now what the first picture of such a world needs.
@@ -1383,7 +1420,7 @@ impl Painter {
         window: bool,
     ) -> Result<Painted> {
         let request = self.upscaling.choose(&picture, window)?;
-        self.register(&mut picture, &composer.library)?;
+        self.register(&mut picture, composer)?;
         let brought = composer.brought.as_ref();
         let reach = composer.map.as_ref().map(|map| &*map.reach).or(brought.map(|all| &all.reach));
         self.effects.expected = reach.is_some_and(|reach| reach.emitters);
@@ -1497,6 +1534,7 @@ impl Painter {
                     renderer.set_functions(functions.all().to_vec())?;
                     self.functions = Some(functions);
                 }
+                self.press.lend(renderer);
                 renderer.set_ray_overlay(false);
                 // For the overlay. What draws with rays prepares them by itself.
                 if picture.names_rays && view.environment.rays.is_some() {
@@ -1839,7 +1877,8 @@ impl Painter {
     }
 
     /// Give the canvas its pictures, and the pictures their size.
-    fn register(&mut self, picture: &mut Composed, library: &Library) -> Result<()> {
+    fn register(&mut self, picture: &mut Composed, composer: &mut Composer) -> Result<()> {
+        let library = &composer.library.clone();
         // Pictures of saved games come and go with their page.
         let gone = |file: &String| file.starts_with(saves::PREFIX) && !picture.images.contains(file);
         for (_, image) in self.images.extract_if(|file, _| gone(file)) {
@@ -1877,29 +1916,28 @@ impl Painter {
             };
             self.images.insert(file.clone(), known);
         }
-        for command in &mut picture.canvas.commands {
-            if let Draw::Image { image, rect, tint, .. } = command {
-                if portrait::is_alive(&image.path) {
-                    match picture.seconds.iter().find(|one| *one.name == *image.path) {
-                        Some(one) => image.size = one.size,
-                        // Nobody is there, or the game is flat. The fault was told.
-                        None => {
-                            let (rect, color) = (*rect, Color::new(0., 0., 0., 0.));
-                            *command = Draw::Rect { rect, color, filled: true, width: -1., antialiased: false };
-                        }
-                    }
-                    continue;
-                }
-                match self.images.get(&*image.path) {
-                    Some(Some(known)) => *image = known.clone(),
-                    // A missing file is a rectangle in a color that nobody chooses.
-                    _ => {
-                        let color = Color::rgb(1., 0., 0.8).with_alpha(f64::from(tint.a));
-                        *command = Draw::Rect { rect: *rect, color, filled: true, width: -1., antialiased: false };
-                    }
-                }
-            }
+        let images = &self.images;
+        let file = |path: &str| match images.get(path) {
+            Some(Some(known)) => press::Found::Image(known.clone()),
+            _ => press::Found::Missing,
+        };
+        if !picture.sheets.is_empty() || !self.press.is_empty() {
+            let tools =
+                &mut press::Tools { gpu: &self.gpu, canvas: &mut self.pass, fonts: composer.fonts()?, find: &file };
+            // They go now. Who still holds on to a page shows it, and that decides whether it is kept.
+            self.press.print(std::mem::take(&mut picture.sheets), tools)?;
         }
+        let Composed { canvas, seconds, .. } = picture;
+        let find = |path: &str| {
+            if portrait::is_alive(path) {
+                let one = seconds.iter().find(|one| one.name == path);
+                // Nobody is there, or the game is flat. The fault was told.
+                let Some([width, height]) = one.map(|one| one.size) else { return press::Found::Nothing };
+                return press::Found::Image(Image::new(path, width, height));
+            }
+            self.press.image(path).cloned().map_or_else(|| file(path), press::Found::Image)
+        };
+        press::resolve(canvas, &find);
         Ok(())
     }
 

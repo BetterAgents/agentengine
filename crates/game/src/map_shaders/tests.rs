@@ -2,7 +2,7 @@ use super::*;
 use crate::alone::Stand;
 use crate::host::Host;
 use crate::picture::Shot;
-use crate::prelude::{Transform, Vec3, World};
+use crate::prelude::{Color, Rect2, Transform, Vec2, Vec3, World};
 use crate::session::Session;
 use crate::{Game, Start, Step};
 use agentengine_scene::{Cell, Scenes};
@@ -141,6 +141,9 @@ impl Game for Field {
         Ok(Self { map: start.map("field")? })
     }
     fn step(&mut self, _: &mut Step<()>) {}
+    fn draw(&self, frame: &mut crate::Frame) {
+        frame.paint("sign", [32, 16], |page| page.rect(Rect2::new(Vec2::ZERO, page.size), Color::rgb(0., 1., 0.)));
+    }
     fn map(&self) -> Option<&Map> {
         Some(&self.map)
     }
@@ -219,6 +222,22 @@ fn a_figure_that_a_cell_brings_compiles_nothing() -> Result<()> {
     let root = tempfile::tempdir()?;
     let [ready, after] = arrive(&mut field(root.path(), MIXED)?)?;
     assert_eq!(ready, after);
+    Ok(())
+}
+
+#[test]
+fn a_painted_screen_that_a_cell_brings_compiles_nothing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), PLAIN)?;
+    let text = "[entities.next]\nat = [8, 1, 5]\nmesh.screen.size = [4, 3]\n\
+                material = { texture = 'paint:sign', finish = 'unshaded' }";
+    std::fs::write(root.path().join("assets/scenes/row/0_0.toml"), text)?;
+    host.session = Session::new(1, None, root.path().into())?;
+    let [ready, after] = arrive(&mut host)?;
+    assert_eq!(ready, after);
+    let picture = host.take(&Shot::new(SHOT))?;
+    let at = (48 * picture.width + 64) as usize * 4;
+    assert!(picture.rgba[at] < 60 && picture.rgba[at + 1] > 200, "{:?}", &picture.rgba[at..at + 4]);
     Ok(())
 }
 

@@ -1121,7 +1121,10 @@ impl Materials {
                     let mut images = vec![];
                     let mut set = vec![];
                     for s in &kind.slots {
-                        let tex = kind.image(&fields[m], &s.name);
+                        let tex = match kind.image(&fields[m], &s.name) {
+                            Image::Page(_) if scene.kept => &Image::Black,
+                            tex => tex,
+                        };
                         images.push(tex.clone());
                         set.push(textures.bind(gpu, tex, s.view)?);
                     }
@@ -1780,7 +1783,7 @@ fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureVie
     let plain;
     let (size, format, bytes) = match t {
         Image::White | Image::Black => ([1, 1, layers as u32], TextureFormat::Rgba8Unorm, fallback.as_slice()),
-        Image::Target(size) => {
+        Image::Target(size) | Image::Page(size) => {
             if view != TextureViewDimension::D2
                 || size.iter().any(|&n| n == 0 || n > gpu.device.limits().max_texture_dimension_2d)
             {

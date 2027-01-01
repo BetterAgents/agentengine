@@ -532,6 +532,22 @@ fn a_live_cutout_falls_back_in_the_same_picture_and_the_scene_can_recover() -> R
     Ok(())
 }
 
+#[cfg(feature = "models")]
+#[test]
+fn a_cutout_of_a_page_is_solid_to_rays_and_takes_them_from_nobody() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut scene = Scene::new();
+    let page = Texture::page(2, 2)?;
+    assert!(View::to(&page).is_err(), "no view draws on a page");
+    let cut = Material::new(models::CutLook { albedo_texture: page, alpha_cut: 0.5, ..Default::default() });
+    scene.add(Node::from(Mesh::single(panel())?).at(at(0., -2.)).material(cut));
+    let view = view();
+    let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+    stage.ask(&scene, &view, &[forward(0., 5.)])?[0].check(2., true);
+    assert!(stage.report().fault.is_none());
+    Ok(())
+}
+
 #[test]
 fn the_nearest_limit_follows_the_eye_even_if_all_copies_are_behind_it() -> Result<()> {
     let Some(gpu) = device()? else { return Ok(()) };

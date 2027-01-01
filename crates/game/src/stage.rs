@@ -114,6 +114,7 @@ enum Kind {
     Cone,
     Torus,
     Plane,
+    Screen,
     Wedge,
 }
 
@@ -226,6 +227,8 @@ struct Group {
     /// Orders the groups by the state alone: the first entity, and which part of it.
     first: (usize, usize),
     apart: u32,
+    /// A page of the game is on it. Their names come and go, so it does not wait for another user.
+    paged: bool,
 }
 
 /// Where the color of a [`Flash`] goes.
@@ -410,6 +413,8 @@ pub struct Stage {
     seen: Vec<Option<Seen>>,
     versions: [u64; 5],
     library: u32,
+    /// Of [`crate::paint::Papers`].
+    papers: u32,
     /// One for each way of bending a model, with its materials. `None` after a fault.
     suits: HashMap<(String, Bending), Option<(Suit, Vec<render::Material>)>>,
     /// The materials of a model in a [`Look`], by [`crate::dye::key`], and what the renderer has of those of a figure.
@@ -475,6 +480,7 @@ impl Default for Stage {
             seen: Vec::new(),
             versions: [u64::MAX; 5],
             library: 0,
+            papers: 0,
             suits: HashMap::new(),
             clothes: HashMap::new(),
             shared: BTreeMap::new(),
@@ -544,9 +550,10 @@ impl Stage {
         library: &Library,
         exact: bool,
     ) {
-        if self.library != library.version() {
+        let papers = library.papers().version();
+        if self.library != library.version() || self.papers != papers {
             self.forget();
-            self.library = library.version();
+            (self.library, self.papers) = (library.version(), papers);
         }
         let versions = [
             crate::made::version(world),
@@ -1149,7 +1156,34 @@ impl Stage {
         } else {
             Scene::new()
         };
-        *self = Self { faults, distant, scene, ..Self::default() };
+        // These were told for the picture that is made now.
+        let (unseen, thin, fading, tick) = (self.unseen, self.thin, self.fading, self.scenery.tick);
+        *self = Self { faults, distant, scene, unseen, thin, fading, ..Self::default() };
+        self.scenery.tick = tick;
+    }
+
+    /// The name of one entity that is seen with this painted picture on it.
+    pub(crate) fn who_shows(&self, world: &World, name: &str, texture: &Texture, library: &Library) -> Option<String> {
+        let seen = |group: &&Group| !group.owners.is_empty() && shows(&group.material, |own| own.same(texture));
+        if let Some(group) = self.groups.iter().find(seen) {
+            return Some(world.label(self.items.get(*group.owners.first()?)?.entity));
+        }
+        let worn = |one: &Dressed| {
+            let (whole, outfit) = one.worn(library);
+            whole.iter().chain(outfit.iter().flatten()).any(|own| shows(own, |own| own.same(texture)))
+        };
+        if let Some((entity, _)) = self.figures.iter().find(|(_, one)| worn(one)) {
+            return Some(world.label(*entity));
+        }
+        let name = format!("\"{}{name}\"", crate::paint::PREFIX);
+        let says = |entity: Entity, own: &dyn agentengine_reflect::Reflect| {
+            (!hidden(world, entity) && own.to_value().to_string().contains(&name)).then(|| world.label(entity))
+        };
+        let decal = world.all::<agentengine_land::Decal>().find_map(|(entity, own)| says(entity, own));
+        decal.or_else(|| {
+            let mut lands = world.all::<TerrainLook>();
+            lands.find_map(|(entity, own)| says(entity, &crate::materials::of_terrain(own, library)))
+        })
     }
 
     /// A file may be out of range for hours. Drop the copies and materials of its unused groups.
@@ -1585,7 +1619,7 @@ impl Stage {
             if group.users == 0 && (group.key.skin.rich.is_some() || group.key.skin.band.is_some()) {
                 self.spare.push(part.group);
             }
-            if group.users == 0 && matches!(group.key.form, Form::Made(..)) {
+            if group.users == 0 && (group.paged || matches!(group.key.form, Form::Made(..))) {
                 self.stale.push(part.group);
             }
         }
@@ -1724,7 +1758,12 @@ impl Stage {
         let repeat = self.repeat(own);
         let (textured, repeat) = (repeat.is_some(), repeat.unwrap_or(1.));
         let bounds = Aabb::new(-size * 0.5, size);
-        let unit = !textured && !matches!(kind, Kind::Rounded | Kind::Capsule | Kind::Torus);
+        let unit = match kind {
+            Kind::Rounded | Kind::Capsule | Kind::Torus => false,
+            // A texture covers it once at any size.
+            Kind::Screen => true,
+            _ => !textured,
+        };
         let (form, scale) = if unit {
             let scale = place.basis.get_scale().abs();
             let largest = f64::from(size.x.max(size.y).max(size.z) * scale.x.max(scale.y).max(scale.z));
@@ -1881,6 +1920,7 @@ impl Stage {
             inspected: mesh.is_paged().then(Box::default),
             mesh,
             levels,
+            paged: shows(&material, |own| matches!(own, render::Texture::Page(_))),
             material,
             shadow,
             unseen,
@@ -2368,6 +2408,11 @@ pub fn belongs(world: &World, entity: Entity, [whole, but]: [Entity; 2]) -> bool
     false
 }
 
+/// Whether a texture of a material is such a one.
+fn shows(material: &render::Material, is_it: impl Fn(&render::Texture) -> bool) -> bool {
+    material.fields().iter().any(|(_, one)| matches!(one, render::Uniform::Texture(own) if is_it(own)))
+}
+
 pub fn hidden(world: &World, entity: Entity) -> bool {
     marked::<Hidden>(world, entity)
 }
@@ -2446,6 +2491,7 @@ fn extent(mesh: &Mesh) -> (Kind, Vec3) {
         Mesh::Cone { radius, height } => (Kind::Cone, round(*radius, *height)),
         Mesh::Torus { radius, thickness } => (Kind::Torus, round(radius + thickness, thickness * 2.)),
         Mesh::Plane { size } => (Kind::Plane, Vec3::new(size.x, 0., size.y)),
+        Mesh::Screen { size } => (Kind::Screen, Vec3::new(size.x, size.y, 0.)),
         Mesh::Wedge { size } => (Kind::Wedge, *size),
         Mesh::Model { .. } => (Kind::Box, Vec3::ONE),
     }
@@ -2471,6 +2517,7 @@ fn make(kind: Kind, size: Vec3, [a, b]: [f32; 2], repeat: f64) -> agentengine_co
         Kind::Cone => shapes::cone(radius, height, repeat),
         Kind::Torus => shapes::torus(a.into(), b.into(), repeat),
         Kind::Plane => shapes::plane(Vec2::new(size.x, size.z), repeat),
+        Kind::Screen => shapes::screen(Vec2::new(size.x, size.y)),
         Kind::Wedge => shapes::wedge(size, repeat),
     }
 }
