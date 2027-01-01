@@ -12,7 +12,7 @@ use crate::view::Eye;
 use agentengine_core::{Aabb, Color, Fault, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_land::{Decal, Grass, Grounds, Scatter, Terrain, TerrainLook, Wind};
 use agentengine_render::{NodeId, Scene};
-use agentengine_world::{Entity, World};
+use agentengine_world::{Entity, Reading, World};
 use decals::Decals;
 use grass::{Meadow, Plants};
 use std::sync::Arc;
@@ -114,17 +114,28 @@ pub struct Scenery {
 
 /// Whether an entity is a figure, moves by itself or says so, or is attached to something that does.
 pub fn is_mover(world: &World, entity: Entity) -> bool {
-    let mut next = Some(entity);
-    while let Some(one) = next {
-        let says = world.has::<agentengine_animation::Animator>(one)
-            || world.has::<crate::Movable>(one)
-            || world.has::<crate::BlocksLight>(one);
-        if says || crate::ground::moves(world, one) {
-            return true;
-        }
-        next = world.parent(one);
+    Movers::of(world).has(entity)
+}
+
+/// For [`is_mover`] of many.
+#[derive(Clone, Copy)]
+pub struct Movers<'w> {
+    world: &'w World,
+    pub figures: Reading<'w, agentengine_animation::Animator>,
+    movable: Reading<'w, crate::Movable>,
+    blocks: Reading<'w, crate::BlocksLight>,
+    goes: crate::ground::Goes<'w>,
+}
+impl<'w> Movers<'w> {
+    pub fn of(world: &'w World) -> Self {
+        let goes = crate::ground::Goes::of(world);
+        Self { world, figures: world.reading(), movable: world.reading(), blocks: world.reading(), goes }
     }
-    false
+    pub fn has(&self, entity: Entity) -> bool {
+        std::iter::successors(Some(entity), |one| self.world.parent(*one)).any(|one| {
+            self.figures.has(one) || self.movable.has(one) || self.blocks.has(one) || self.goes.goes(one, true)
+        })
+    }
 }
 
 /// Whether anything of a world is drawn from here.

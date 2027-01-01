@@ -14,10 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// feet, because that is where a figure begins.
 pub fn fit(world: &mut World) {
     let mut news = Vec::new();
+    let (meshes, bodies, colliders) = (world.reading::<Mesh>(), world.reading::<Body>(), world.reading::<Collider>());
     for (entity, _) in world.all::<Solid>() {
-        let Some(mesh) = world.get::<Mesh>(entity) else { continue };
-        let wanted = shape_of(mesh, world.has::<Body>(entity));
-        let known = world.get::<Collider>(entity);
+        let Some(mesh) = meshes.get(entity) else { continue };
+        let wanted = shape_of(mesh, bodies.has(entity));
+        let known = colliders.get(entity);
         if known.is_none_or(|known| known.shape != wanted) {
             news.push((entity, Collider { shape: wanted, ..known.cloned().unwrap_or_default() }));
         }

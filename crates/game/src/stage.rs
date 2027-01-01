@@ -25,7 +25,7 @@ use agentengine_render::{
     self as render, Content, Figure, Function, Instance, LampShadow, MultiMesh, Node, NodeId, Scene, Shadow,
     Skin as Suit, Spot, Surface, Texture, models, params,
 };
-use agentengine_world::{Entity, World};
+use agentengine_world::{Entity, Reading, World};
 pub use rooms::Opening;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -634,6 +634,8 @@ impl Stage {
         let mut labels = BTreeMap::new();
         let described = std::mem::take(&mut self.described);
         let made = described.iter().map(|(entity, mesh)| (*entity, mesh));
+        let (mut globals, movers, fades) = (places.of(world, weight), scenery::Movers::of(world), world.reading());
+        let (lights, blocks) = (world.reading::<Light>(), world.reading::<crate::BlocksLight>());
         for (entity, mesh) in world.all::<Mesh>().chain(made) {
             if hides && hidden(world, entity) {
                 continue;
@@ -642,33 +644,36 @@ impl Stage {
             if self.seen.len() <= index {
                 self.seen.resize_with(index + 1, || None);
             }
-            let place = places.global(world, entity, weight);
+            let place = globals.global(entity);
+            let mover = std::cell::LazyCell::new(|| movers.has(entity));
             self.is_unseen = self.unseen.is_some_and(|ends| belongs(world, entity, ends));
             let thin = self.thin.filter(|(ends, _)| belongs(world, entity, *ends)).map(|(_, left)| left);
             let left = match thin {
                 _ if self.is_unseen => 1.,
                 Some(left) => left,
-                None => self.left((world, places, weight), (entity, place), mesh, &roofs, library),
+                None => {
+                    self.left((world, places, weight), (movers.figures, fades), (entity, place), mesh, &roofs, library)
+                }
             };
             let left = Left { part: left, sieve: thin.is_some() };
             self.is_fading = left.part < 0.995;
             self.is_unseen |= self.is_fading;
             let below = |one: &Entity| crate::portrait::is_below(world, entity, *one);
             let of = self.alone.iter().position(below).map_or(0, |at| at as u32 + 1);
-            self.apart = of << 1 | u32::from(painted && scenery::is_mover(world, entity));
+            self.apart = of << 1 | u32::from(painted && *mover);
             self.lamp_mask = lamp_mask(world, entity, channels);
             if selective && marked::<NoReflection>(world, entity) {
                 self.apart |= OMIT_REFLECTION;
             }
             let bank =
                 || if has_land { world.get::<TerrainLook>(entity).filter(|look| look.bank.is_some()) } else { None };
-            let contact = water.filter(|_| !scenery::is_mover(world, entity) && !world.has::<Sway>(entity));
+            let contact = water.filter(|_| !*mover && !world.has::<Sway>(entity));
             self.cell = map
                 .and_then(|map| map.owner(entity))
                 .map(|cell| labels.entry(cell).or_insert_with(|| scenery::cell(cell)).clone());
             let stationary = self.cell.is_some()
                 && matches!(mesh, Mesh::Model { .. })
-                && !scenery::is_mover(world, entity)
+                && !*mover
                 && !marked::<agentengine_nav::Walker>(world, entity)
                 && !marked::<agentengine_animation::Attached>(world, entity)
                 && !world.has::<crate::Water>(entity);
@@ -756,9 +761,9 @@ impl Stage {
             self.items.push(seen.item);
             let flash = if flashes { flash(world, entity) } else { None };
             // The mesh around a lamp stands for its light, which goes on and off.
-            let stands = probed && !world.has::<Light>(entity) && !scenery::is_mover(world, entity);
+            let stands = probed && !lights.has(entity) && !*mover;
             // A marked wall already casts and reflects as a box. Its unmarked children do not.
-            let moving = tracing && !stands && !world.has::<Light>(entity) && !world.has::<crate::BlocksLight>(entity);
+            let moving = tracing && !stands && !lights.has(entity) && !blocks.has(entity);
             for (nth, part) in seen.parts.iter().enumerate() {
                 let group = &mut self.groups[part.group];
                 let (color, custom) = flash.map_or((part.color, part.custom), |flash| lit(part, group.flash, flash));
@@ -845,10 +850,11 @@ impl Stage {
         }
         let described = std::mem::take(&mut self.described);
         let made = described.iter().map(|(entity, mesh)| (*entity, mesh));
+        let (mut globals, fades) = (places.of(world, weight), world.reading());
         for (entity, mesh) in world.all::<Mesh>().chain(made) {
-            let Some((holder, _)) = veil::holder(world, entity) else { continue };
+            let Some((holder, _)) = veil::holder(world, fades, entity) else { continue };
             let bounds = self.box_of(entity, mesh, library);
-            let one = self.around_of(entity, places.global(world, entity, weight), bounds);
+            let one = self.around_of(entity, globals.global(entity), bounds);
             if one.is_finite() {
                 all.entry(holder).and_modify(|all| *all = all.merge(one)).or_insert(one);
             }
@@ -875,6 +881,7 @@ impl Stage {
     fn left(
         &mut self,
         (world, places, weight): (&World, &Places, f64),
+        (figures, fades): (Reading<'_, Animator>, Reading<'_, Fades>),
         (entity, place): (Entity, Transform3D),
         mesh: &Mesh,
         roofs: &BTreeMap<Entity, Aabb>,
@@ -890,7 +897,7 @@ impl Stage {
             if one == target || one == camera {
                 return 1.;
             }
-            if world.has::<Animator>(one) {
+            if figures.has(one) {
                 somebody = Some(one);
             }
             above = world.parent(one);
@@ -901,7 +908,7 @@ impl Stage {
         let bounds = self.box_of(entity, mesh, library);
         let own = line.left(place, bounds, self.around_of(entity, place, bounds));
         if !roofs.is_empty()
-            && let Some((holder, how)) = veil::holder(world, entity)
+            && let Some((holder, how)) = veil::holder(world, fades, entity)
         {
             return roofs.get(&holder).map_or(1., |whole| {
                 let left = line.left_of(how, *whole);

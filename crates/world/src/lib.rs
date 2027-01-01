@@ -17,7 +17,7 @@ pub use entity::{Entity, Later, Names};
 pub use files::{Files, read_file};
 pub use maker::{Maker, Mistake, Part, Parts, Spot};
 pub use mesh::{MadeMesh, MeshBuilder, MeshPart, MeshSource, MeshType};
-pub use query::{AnyOf, Query, Without};
+pub use query::{AnyOf, Query, Reading, Without};
 pub use random::Random;
 pub use transform::{Transform, Transform2};
 pub use types::{Registration, Types};
@@ -444,6 +444,12 @@ impl World {
     }
     pub fn has<T: Component>(&self, entity: Entity) -> bool {
         self.get::<T>(entity).is_some()
+    }
+
+    /// For who asks thousands of entities for the same type: [`get`](Self::get) searches the type each time, and this
+    /// does it once.
+    pub fn reading<T: Component>(&self) -> Reading<'_, T> {
+        Reading { world: self, column: self.column::<T>() }
     }
 
     /// One component of every entity that has it.
