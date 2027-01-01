@@ -3,8 +3,12 @@
 <!-- world: space -->
 <!-- words: post process, post processing, post-processing, post effect, full screen shader, fullscreen shader, full-screen pass, screen space shader, screen shader, outline, outlines, ink, edge detection, sobel, toon, toon shader, cel shading, cel-shaded, comic, cartoon, halftone, dots, print, posterize, dither, CRT, scanlines, vignette, chromatic aberration, pixelate, Renderer Feature, CompositorEffect, hint_screen_texture, OnRenderImage, Blit, color blind filter -->
 
-Write `fn screen(at: Pixel) -> vec3f` in `shaders/ink.wgsl` and name it in `post_process` of one entity. It gets a pixel
-of the finished picture, may look at its neighbours, and gives back the color. Menus and texts lie over it.
+Two looks are finished: `agentengine kits screen` shows `screen/ink`, lines around everything with light in flat bands,
+and `screen/print`, a cheap print with halftone dots and plates that slip. `agentengine add` makes one yours.
+
+For one of your own write `fn screen(at: Pixel) -> vec3f` in `shaders/ink.wgsl` and name it in `post_process` of one
+entity. It gets a pixel of the finished picture, may look at its neighbours, and gives back the color. Menus and texts
+lie over it.
 
 ```text
 # In `shaders/ink.wgsl`:

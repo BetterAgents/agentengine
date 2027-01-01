@@ -1,10 +1,11 @@
-# The same kind of place as a cheap print. Only the last entity makes it one.
+# The same kind of place as a cheap print. Only the last entity makes it one. The dots are larger than usual, to be seen
+# in a small picture.
 [entities.sky]
 sky = { mood = "day", sun = [38, 130], sun_color = "#ffe9c4", fog = 90, glow = 0, smoothing = "best" }
 [entities.eye]
 at = [1.2, 2.3, 8.2]
 transform.rotation = [-8, 0, 0]
-camera.fov = 42
+camera.fov = 26
 [entities.meadow]
 at = [-9, 0, 3]
 [entities.meadow.island]
@@ -43,4 +44,4 @@ transform.rotation = [0, 75, 0]
 animator.state = "block"
 
 [entities.look]
-post_process.shader = "print"
+post_process = { shader = "print", numbers = { cell = 16, slip = 7 } }
