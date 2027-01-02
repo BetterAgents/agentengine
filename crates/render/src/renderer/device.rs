@@ -171,7 +171,7 @@ impl Slot {
             if old.hidden != next.hidden {
                 return Err(Rebuild::View("hidden cells"));
             }
-            if old.stamp.1 != next.stamp.1 {
+            if old.stamp.1 != next.stamp.1 && !old.same_surfaces(next) {
                 return Err(Rebuild::View("cell topology"));
             }
         }
@@ -190,6 +190,8 @@ impl Slot {
             self.pass.batch.rooms.clone_from(&scene.rooms);
             self.pass.batch.blockers.clone_from(&scene.blockers);
             self.pass.batch.moves(scene, view.layers, stream)?;
+            // The report needs matching lamp indices even if a later patch fails.
+            self.pass.world.move_lamps(&self.pass.batch);
             let _upload = Phase::Upload.start();
             let patched = self
                 .pass

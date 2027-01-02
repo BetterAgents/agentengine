@@ -760,3 +760,39 @@ fn a_rebuild_keeps_the_shadow_of_copies_that_have_finished_moving() -> Result<()
     assert_eq!(pair.kept.lamps()?.redrawn, 0);
     Ok(())
 }
+
+#[test]
+fn adding_a_plain_lamp_leaves_cell_lists_in_place() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut scene = Scene::new();
+    let view = View::default();
+    let lamp = || Node::from(Light::default()).at(at(0., 0., -1.));
+    let first = scene.add(lamp());
+    let tile = scene.add(mesh(&Material::new(Standard::default()))?);
+    scene.set_cell(tile, cell("one"));
+    scene.add(lamp().casts(crate::LampShadow::default()));
+    let mut pair = Pair::new(&gpu, &scene, &view, small(1))?;
+    let before = pair.agrees(&gpu, &scene, &view, "both lamps")?;
+    let count = pair.kept.rebuilds();
+    scene.remove(first);
+    pair.agrees(&gpu, &scene, &view, "single shadow")?;
+    assert_eq!(pair.kept.rebuilds(), count);
+    let fixture = scene.add(Node::default());
+    scene.set_cell(fixture, cell("one"));
+    let last = scene.child(fixture, lamp())?;
+    scene.set_cell(last, cell("one"));
+    assert!(before == pair.agrees(&gpu, &scene, &view, "lamp in cell")?);
+    scene[last].visible = false;
+    pair.agrees(&gpu, &scene, &view, "hidden lamp")?;
+    assert_eq!(pair.kept.rebuilds(), count);
+    scene[last].visible = true;
+    pair.agrees(&gpu, &scene, &view, "both again")?;
+    let old = pair.kept.last()?.batch.clone();
+    scene.remove(fixture);
+    let second = scene.add(mesh(&Material::new(Standard::default()))?);
+    scene.set_cell(second, cell("one"));
+    pair.agrees(&gpu, &scene, &view, "added surface")?;
+    let why = Rebuild::View("cell topology");
+    assert_eq!(why.detail(&old, &pair.kept.last()?.batch), format!("added {second:?}"));
+    Ok(())
+}
