@@ -321,6 +321,33 @@ fn a_new_gamepad_gets_the_place_of_whoever_is_away() {
 }
 
 #[test]
+fn a_script_lets_go_of_the_button_with_which_somebody_came() {
+    // `press 'new pad south'` of a script is this: down, a tick, up.
+    let mut play = Play::<Lounge>::new(1).unwrap();
+    play.step(1).hold("new pad south").step(1).hold("new pad south").step(1);
+    for who in [2, 1] {
+        let holds = |play: &Play<Lounge>| play.host.session.controls.player(who).held("jump");
+        assert!(holds(&play));
+        play.release("new pad south").step(1);
+        assert!(!holds(&play));
+    }
+    assert!(play.host.key("new pad south", false, None).is_err(), "nobody holds it any more");
+    assert_eq!(play.game().hits, ["1 jumps", "2 jumps"]);
+}
+
+#[test]
+fn a_key_with_a_player_says_who_has_the_keyboard() {
+    let mut play = Play::<Lounge>::new(1).unwrap();
+    let fault = |play: &mut Play<Lounge>, name| play.host.key(name, true, Some(1)).unwrap_err().to_string();
+    play.step(1);
+    assert!(fault(&mut play, "player 1 f7").contains("nobody is player 1 yet"));
+    play.press("space").step(1).press("player 2 pad south").step(1);
+    let said = fault(&mut play, "player 1 f7");
+    assert!(said.contains("player 1 has the keyboard") && said.contains("say `f7`"), "{said}");
+    assert!(fault(&mut play, "player 2 f7").contains("not on the gamepad of player 2"));
+}
+
+#[test]
 fn in_a_window_each_gamepad_has_its_page() {
     let play = Play::<Lounge>::new(1).unwrap();
     let args = crate::args::Args { mute: true, ..Default::default() };

@@ -75,6 +75,8 @@ pub(crate) struct Places {
     next: Option<(String, usize)>,
     /// The game is one for several people.
     used: bool,
+    /// Who came in with a button that a script still holds: `hold 'new pad south'`.
+    fresh: Vec<(String, usize)>,
 }
 impl Places {
     fn of(&self, hand: Hand) -> Option<usize> {
@@ -301,8 +303,21 @@ impl Controls {
             Some(Source::Pad(_, button)) if who > 0 => Some(Source::Pad(named(who), button)),
             Some(Source::Trigger(_, axis)) if who > 0 => Some(Source::Trigger(named(who), axis)),
             Some(_) if who > 0 => {
-                return Err(Fault::new(format!("`{name}` is not on the gamepad of player {who}"))
-                    .fix(format!("say an action or a button: `player {who} jump`, `player {who} pad south`")));
+                let (cause, fix) = match self.places.get().hands.get(&who) {
+                    Some(Hand::Keyboard) => (
+                        format!("player {who} has the keyboard, and its keys are called without a player"),
+                        format!("say `{name}`"),
+                    ),
+                    Some(Hand::Pad(_)) => (
+                        format!("`{name}` is not on the gamepad of player {who}"),
+                        format!("say an action or a button: `player {who} jump`, `player {who} pad south`"),
+                    ),
+                    None => (
+                        format!("nobody is player {who} yet, and `player {who} {name}` is no button of a gamepad"),
+                        format!("say `{name}` for somebody at the keyboard, or `player {who} pad south` for a gamepad"),
+                    ),
+                };
+                return Err(Fault::new(cause).fix(fix));
             }
             source => source,
         })
@@ -412,6 +427,21 @@ impl Controls {
         }
         self.pads.entry(pad).or_default().away = !there;
         Ok(())
+    }
+
+    /// A script holds this button of `new pad south`, for whoever came in with it.
+    pub(crate) fn hold_new(&self, name: &str) {
+        if let (who @ 1.., button) = self.whose(name) {
+            self.places.get().fresh.push((button.into(), who));
+        }
+    }
+    /// What `release 'new pad south'` lets go. The gamepad has a place since it was pressed, and is no longer a new one.
+    pub(crate) fn let_go_new(&self, name: &str) -> Option<String> {
+        let button = name.strip_prefix("new ").filter(|_| !self.parsed.actions.contains_key(name))?;
+        let fresh = &mut self.places.get().fresh;
+        let at = fresh.iter().rposition(|(held, _)| held == button)?;
+        let (button, who) = fresh.remove(at);
+        Some(format!("player {who} {button}"))
     }
 
     /// Everybody gets up, as when the game begins anew.
