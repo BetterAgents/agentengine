@@ -347,8 +347,11 @@ struct Dressed {
     look: Option<Look>,
     /// One for each surface, in place of those of the model.
     outfit: Vec<Option<render::Material>>,
-    /// The color of a flash and its strength, and what the node wears meanwhile.
-    flash: Option<([f32; 4], Vec<Option<render::Material>>)>,
+    /// One handle in the cache and one per figure wearing this look.
+    dyes: Option<Arc<Vec<render::Material>>>,
+    /// The color of a flash and its strength. A private outfit can stay after it ends.
+    flash: Option<[f32; 4]>,
+    private: Vec<Option<render::Material>>,
     /// How much of it is left before the eye, and what it wears then.
     thin: Option<(f32, Vec<Option<render::Material>>)>,
     figure: Figure,
@@ -361,10 +364,39 @@ struct Dressed {
 impl Dressed {
     /// What its node wears: one material for everything, or one for each surface.
     fn worn(&self, library: &Library) -> (Option<render::Material>, Vec<Option<render::Material>>) {
-        match (&self.thin, &self.flash) {
-            (Some((_, worn)), _) | (None, Some((_, worn))) => (None, worn.clone()),
-            (None, None) => (self.whole.as_ref().map(|own| whole(own, library)), self.outfit.clone()),
+        match &self.thin {
+            Some((_, worn)) => (None, worn.clone()),
+            None if !self.private.is_empty() => (None, self.private.clone()),
+            None => (self.whole.as_ref().map(|own| whole(own, library)), self.outfit.clone()),
         }
+    }
+
+    fn alone(&self) -> bool {
+        self.dyes.as_ref().is_some_and(|dyes| Arc::strong_count(dyes) == 2)
+    }
+
+    /// Restore every field exactly, including the blue light stored in tint.a.
+    /// Keep the order of materials: two surfaces that shared one must still share it.
+    fn restore(&self) -> bool {
+        if !self.alone() || self.outfit.len() != self.private.len() {
+            return false;
+        }
+        let mut rows = Vec::with_capacity(self.outfit.len());
+        for (i, (base, worn)) in self.outfit.iter().zip(&self.private).enumerate() {
+            let (Some(base), Some(worn)) = (base, worn) else { return false };
+            if base.shader() != worn.shader()
+                || base.next_pass.is_some()
+                || base.polish
+                || base.priority != 0
+                || base.reach != worn.reach
+                || self.outfit[..i].iter().flatten().any(|m| m.same(base))
+            {
+                return false;
+            }
+            let Some(params) = base.get::<Soft>() else { return false };
+            rows.push((worn, params));
+        }
+        rows.into_iter().all(|(worn, params)| worn.set(params).is_ok())
     }
 }
 
@@ -494,7 +526,7 @@ pub struct Stage {
     clothes: HashMap<String, Arc<agentengine_assets::Model>>,
     /// The colors of a look for several models that one of them has, and what is wrong with those that nobody has.
     shared: BTreeMap<String, (BTreeSet<String>, BTreeMap<String, Fault>)>,
-    outfits: HashMap<String, Vec<render::Material>>,
+    outfits: HashMap<String, Arc<Vec<render::Material>>>,
     figures: BTreeMap<Entity, Dressed>,
     /// The last is whether it stands still.
     pub(crate) lights: Vec<(Entity, NodeId, Option<(Light, bool)>)>,
@@ -1220,12 +1252,13 @@ impl Stage {
         let worn = look.filter(|_| material.is_none()).and_then(|look| self.wear(model, look, library));
         if let Some((key, worn)) = worn.as_ref().filter(|(key, _)| !self.outfits.contains_key(key)) {
             let made = soft_parts(worn, library).map_err(|fault| self.faults.push(fault)).unwrap_or_default();
-            self.outfits.insert(key.clone(), made);
+            self.outfits.insert(key.clone(), Arc::new(made));
         }
         let (suit, own) = self.suits.get(&key)?.as_ref()?;
         let figure = suit.figure();
         let mesh = figure.mesh();
-        let outfit = worn.and_then(|(key, _)| self.outfits.get(&key)).map(|outfit| {
+        let dyes = worn.and_then(|(key, _)| self.outfits.get(&key).cloned());
+        let outfit = dyes.as_ref().map(|outfit| {
             let other = |surface: &Surface| {
                 let known = surface.material.as_ref()?;
                 outfit.get(own.iter().position(|own| own.same(known))?).cloned()
@@ -1241,7 +1274,9 @@ impl Stage {
             whole,
             look: look.cloned(),
             outfit: outfit.unwrap_or_default(),
+            dyes,
             flash: None,
+            private: Vec::new(),
             thin: None,
             mesh,
             figure,
@@ -1290,18 +1325,22 @@ impl Stage {
 
     /// Let a figure shine, or not any more. It has materials of its own meanwhile.
     fn flash(&mut self, one: &mut Dressed, flash: Option<[f32; 4]>, library: &Library) {
-        if one.flash.as_ref().map(|(flash, _)| *flash) == flash {
+        if one.flash == flash {
             return;
         }
+        one.flash = flash;
         let Some(flash) = flash else {
-            one.flash = None;
+            if one.restore() {
+                return;
+            }
+            one.private.clear();
             if let Some(node) = one.node {
                 self.scene[node].surface_overrides.clone_from(&one.outfit);
                 self.scene[node].material_override = one.whole.as_ref().map(|own| whole(own, library));
             }
             return;
         };
-        let known = one.flash.take().map(|(_, worn)| worn).unwrap_or_default();
+        let known = &one.private;
         let whole = one.whole.as_ref().map(|own| whole(own, library));
         let worn = one.mesh.surfaces().iter().enumerate().map(|(i, surface)| {
             let base = whole.as_ref().or(one.outfit.get(i).and_then(Option::as_ref)).or(surface.material.as_ref())?;
@@ -1312,7 +1351,7 @@ impl Stage {
             self.scene[node].surface_overrides.clone_from(&worn);
             self.scene[node].material_override = None;
         }
-        one.flash = Some((flash, worn));
+        one.private = worn;
     }
 
     /// Take so much of a figure away that `left` stays, or give it all back. It has materials of its own meanwhile.
@@ -1462,6 +1501,13 @@ impl Stage {
             group.commit(&mut self.scene);
         }
         for (&entity, one) in &mut self.figures {
+            // Check after dressing everyone. Another figure may have joined this very tick.
+            if one.flash.is_none() && !one.private.is_empty() && !one.alone() {
+                one.private.clear();
+                if let Some(id) = one.node.filter(|_| one.thin.is_none()) {
+                    self.scene[id].surface_overrides.clone_from(&one.outfit);
+                }
+            }
             let casts = one.whole.as_ref().is_none_or(|own| own.shadow);
             let shadow = if !casts {
                 Shadow::Off
@@ -3045,6 +3091,57 @@ fn each_way_of_bending_a_model_has_a_skin_and_a_change_leaves_no_node() -> Resul
     };
     assert_eq!(joints(true), joints(false) + 24);
     Ok(())
+}
+
+#[test]
+fn flashes_keep_a_private_outfit_until_a_second_figure_wears_it() {
+    use agentengine_animation::Poses;
+    let library = Library::new(Default::default());
+    let mut world = World::new();
+    let a = world.spawn("a");
+    let dress = |world: &mut World, who| {
+        world.with(who, Animator::playing("mannequin", "run")).with(who, Look::new().tint(Color::RED));
+    };
+    dress(&mut world, a);
+    let mut kept = Stage::default();
+    let sync = |stage: &mut Stage, world: &World| {
+        let shown = Poses::current(world, &library.figures_of(world));
+        stage.sync((world, &crate::Sky::default()), &Places::default(), 1., &shown, &library, false);
+        assert!(stage.faults.is_empty(), "{:?}", stage.faults);
+        stage.scene[stage.figures[&a].node.unwrap()].surface_overrides.clone()
+    };
+    let same = |a: &[Option<render::Material>], b: &[Option<render::Material>]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.as_ref().unwrap().same(b.as_ref().unwrap()))
+    };
+    let fields = |row: &[Option<render::Material>]| {
+        row.iter().flatten().map(|m| format!("{:?}", m.fields())).collect::<Vec<_>>()
+    };
+    let on = Flash::new(Color::WHITE, 4);
+    world.with(a, on);
+    let first = sync(&mut kept, &world);
+    assert!(!first.is_empty());
+    let lit = fields(&first);
+    for shine in [false, true, false] {
+        if shine {
+            world.with(a, on);
+        } else {
+            world.remove::<Flash>(a);
+        }
+        let now = sync(&mut kept, &world);
+        assert!(same(&first, &now));
+        assert_eq!(fields(&now) == lit, shine);
+        assert_eq!(fields(&now), fields(&sync(&mut Stage::default(), &world)));
+    }
+    let b = world.spawn("b");
+    dress(&mut world, b);
+    let shared = sync(&mut kept, &world);
+    let other = kept.figures[&b].node.unwrap();
+    assert!(same(&shared, &kept.scene[other].surface_overrides));
+    assert!(!same(&first, &shared));
+    let before = fields(&shared);
+    world.with(a, on);
+    assert_eq!(fields(&sync(&mut kept, &world)), lit);
+    assert_eq!(fields(&kept.scene[other].surface_overrides), before);
 }
 
 #[cfg(test)]
