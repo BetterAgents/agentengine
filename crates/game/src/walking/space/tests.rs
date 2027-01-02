@@ -13,6 +13,12 @@ fn at(x: f32) -> Vec3 {
     Vec3::new(x, 0., 8.)
 }
 
+#[test]
+fn a_way_has_no_step_that_a_character_cannot_climb() {
+    let character = agentengine_physics::Character::default();
+    assert!(NavSettings::default().step <= character.step_height);
+}
+
 fn map() -> NavMap {
     let settings = NavSettings { cell: Some(0.25), ..NavSettings::default() };
     NavMap::new(settings, 32., [WEST, EAST]).unwrap()

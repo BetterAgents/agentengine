@@ -92,8 +92,8 @@ fn slopes_and_steps_have_a_limit() {
     assert_eq!(way(&hill(9.5), 9.5), Ok(()));
     assert_eq!(way(&hill(11.), 11.), Err(NoPath::Islands));
     let step = |y: f32| build([("low", floor(0., 0., 10., 6., 0.)), ("high", block(10., -1., 0., 30., y, 6.))]);
-    assert_eq!(way(&step(0.39), 0.39), Ok(()));
-    assert_eq!(way(&step(0.5), 0.5), Err(NoPath::Islands));
+    assert_eq!(way(&step(0.3), 0.3), Ok(()));
+    assert_eq!(way(&step(0.35), 0.35), Err(NoPath::Islands));
     // Stairs of 30 steps.
     let mut stairs =
         vec![("low".to_owned(), floor(0., 0., 10., 6., 0.)), ("top".to_owned(), floor(19., 0., 30., 6., 6.))];
@@ -544,7 +544,7 @@ fn a_mistake_is_told_with_its_name() {
     let far = Piece::triangles(&[v(0., 0., 0.), v(0., 0., 1e6), v(1e6, 0., 0.)], &[0, 1, 2]);
     assert!(fault(plain(), far).cause.contains("`level` reaches 1000000 metres away"));
     assert!(fault(NavSettings { step: 1.8, ..plain() }, floor(0., 0., 9., 9., 0.)).fix.contains("below 1.8"));
-    assert!(fault(NavSettings { cell: Some(1.), ..plain() }, floor(0., 0., 9., 9., 0.)).fix.contains("at most 0.4"));
+    assert!(fault(NavSettings { cell: Some(1.), ..plain() }, floor(0., 0., 9., 9., 0.)).fix.contains("at most 0.3"));
 }
 
 #[test]
