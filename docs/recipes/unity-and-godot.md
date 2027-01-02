@@ -32,6 +32,8 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | Keys that a player changes | `InputActionRebinding` | `InputMap.action_add_event` | `ui.keys()` | `settings-page` |
 | A walking character | `CharacterController` | `CharacterBody3D`, `move_and_slide` | `character = {}`, and `character.walk` in each step | `move-a-character` |
 | Walk without gravity, from above | `Rigidbody2D` with `gravityScale = 0` | `CharacterBody2D`, `Input.get_vector` | `character2` with `physics.gravity = Vec2::ZERO`, or the piece `move/flat-top-down` | `seen-from-above` |
+| Ladders, ledges, climbing, mantling | `OnTriggerStay`, Animator IK | `Area3D`, `RayCast3D`, a state machine | `agile = {}`, `ladder`, `climbable` | `climb-a-ladder`, `ledges-and-walls` |
+| Swim and dive | A trigger and drag | `Area3D` and your own code | `agile = {}` in a `water` | `swim-and-dive` |
 | Stands on the ground | `isGrounded` | `is_on_floor` | `character.on_ground` | `double-jump` |
 | A body | `Rigidbody` | `RigidBody3D` | `body = { mass = 20 }` with `solid = {}` | `explosion` |
 | Push it | `AddForce`, `AddExplosionForce` | `apply_force`, `apply_impulse` | `physics.push`, `physics.hit`, `physics.explode` | `explosion` |

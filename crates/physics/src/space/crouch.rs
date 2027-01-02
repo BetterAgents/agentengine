@@ -1,5 +1,5 @@
 //! Characters that make themselves lower, and stand up again where there is room.
-use super::{Character, Collider, Filter, Physics, Shape};
+use super::{Agile, Character, Collider, Filter, Mode, Physics, Shape};
 use agentengine_core::Vec3;
 use agentengine_world::{Entity, Transform, World};
 
@@ -26,32 +26,71 @@ fn narrow(mut shape: Shape, by: f32) -> Shape {
 }
 
 impl Physics {
-    /// Give those the height that they want, before the step looks at the colliders.
+    /// Give those the height that they want, before the step looks at the colliders. Somebody who dives gets small
+    /// around the middle, all others with their feet where they are.
     pub(super) fn duck(&self, world: &mut World) {
-        let mut news: Vec<(Entity, Collider, Option<[f32; 2]>)> = Vec::new();
+        let mut news: Vec<(Entity, Collider, Option<[f32; 2]>, f32)> = Vec::new();
         for (entity, character) in world.all::<Character>() {
-            if character.crouch.is_none() && character.tall.is_none() {
+            let dives = || world.get::<Agile>(entity).is_some_and(|agile| agile.mode == Mode::Dive);
+            if character.crouch.is_none() && character.tall.is_none() && !dives() {
                 continue;
             }
             let Some(mut collider) = world.get::<Collider>(entity).cloned() else { continue };
             let least = if let Shape::Capsule { radius, .. } = collider.shape { 2. * radius } else { 0.1 };
             let middle = collider.offset.y;
             let Some(now) = height(&mut collider.shape) else { continue };
-            let [tall, usual] = character.tall.unwrap_or([*now, middle]);
-            let wanted = character.crouch.map_or(tall, |low| low.max(least).min(tall));
-            if wanted == *now || !wanted.is_finite() {
+            let old = *now;
+            let [tall, usual] = character.tall.unwrap_or([old, middle]);
+            if dives() {
+                let wanted = least.max(0.35 * tall).min(tall);
+                if wanted != old || middle != usual {
+                    // Around its middle of now, or the feet of somebody who crouches would go through the ground.
+                    *now = wanted;
+                    collider.offset.y = usual;
+                    news.push((entity, collider, Some([tall, usual]), middle - usual));
+                }
                 continue;
             }
-            let rises = wanted > *now;
+            let wanted = character.crouch.map_or(tall, |low| low.max(least).min(tall));
+            // After a dive its middle is where that of somebody who stands is. The first place counts where there is room,
+            // and without one it goes on with its feet at the lower end.
+            if old < tall && middle == usual {
+                let apart = (tall - old) * 0.5;
+                let mut low = collider.clone();
+                height(&mut low.shape).into_iter().for_each(|height| *height = wanted);
+                low.offset.y = usual - (tall - wanted) * 0.5;
+                let fits = (0..=4).map(|part| apart * part as f32 / 4.).find(|rise| {
+                    let there = Collider { offset: low.offset + Vec3::UP * f64::from(*rise), ..low.clone() };
+                    self.has_room(world, entity, &there)
+                });
+                match fits {
+                    Some(rise) => news.push((entity, low, (wanted < tall).then_some([tall, usual]), rise)),
+                    None => {
+                        collider.offset.y = usual - apart;
+                        news.push((entity, collider, Some([tall, usual]), apart));
+                    }
+                }
+                continue;
+            }
+            if wanted == old || !wanted.is_finite() {
+                continue;
+            }
+            let rises = wanted > old;
             *now = wanted;
             collider.offset.y = usual - (tall - wanted) * 0.5;
             if !rises || self.has_room(world, entity, &collider) {
-                news.push((entity, collider, (wanted < tall).then_some([tall, usual])));
+                news.push((entity, collider, (wanted < tall).then_some([tall, usual]), 0.));
             }
         }
-        for (entity, collider, tall) in news {
+        for (entity, collider, tall, rise) in news {
             world.insert(entity, collider);
             world.get_mut::<Character>(entity).into_iter().for_each(|character| character.tall = tall);
+            if rise != 0.
+                && let Some(mut place) = world.get::<Transform>(entity).copied()
+            {
+                place.position += place.rotation * (Vec3::UP * f64::from(rise * place.scale.y));
+                world.insert(entity, place);
+            }
         }
     }
 

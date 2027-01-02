@@ -1,6 +1,6 @@
 //! Restore just one character on static scenery. The query uses the same casts, filters,
 //! crouch test and walking code as a normal step. No rigid-body pipeline or effects run here.
-use super::dim::{ColliderHandle, Place, Point, inward, outward};
+use super::dim::{Around, ColliderHandle, Place, Point, inward, outward};
 use super::walk::Walker;
 use super::{Body, Character, Collider, Joint, Physics};
 use crate::BodyKind;
@@ -181,7 +181,7 @@ impl Walking {
         physics.duck(world);
         physics.sync(world);
         physics.clear_away();
-        physics.walk(world);
+        physics.walk(world, &Around::default());
         *stood = physics.link(entity).and_then(|link| link.walker.ground);
         *stride = physics.stride(world, entity)?;
         Ok(())

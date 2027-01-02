@@ -9,7 +9,7 @@ use crate::animation::{
 use crate::physics::{Body, Character, Collider, Filter, Joint, JointKind, Physics};
 #[cfg(test)]
 use crate::{figures::load_doll as load, library::Library};
-use agentengine_core::{Fault, Quat, Result, Vec3};
+use agentengine_core::{Fault, Quat, Result, Tick, Vec3};
 use agentengine_world::{Entity, Transform, World};
 
 fn rules<'a>(figures: &'a animation::Library, animator: &Animator) -> Option<&'a Rules> {
@@ -581,7 +581,7 @@ fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::L
     }) {
         return None;
     }
-    super::space::step_with_suspended(world, physics, figures, &suspended);
+    super::space::step_with_suspended(world, physics, figures, &suspended, 0.);
     let asleep = physics.active_groups().next().is_none()
         || world.all::<Doll>().all(|(_, doll)| doll.limbs.iter().all(|&e| physics.is_asleep(e)));
     // A moving platform can pass below the hips without waking a single limb.
@@ -613,7 +613,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         remove_orphans(world)
     }
     if world.first::<Doll>().is_none() {
-        return super::step(world, physics, figures);
+        return super::step(world, physics, figures, Tick(tick).seconds());
     }
     let mut moving = Vec::new();
     let mut rising = Vec::new();
@@ -671,7 +671,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         moving.push((entity, carrier, character, doll));
     }
     if stepped.is_none() {
-        super::step(world, physics, figures);
+        super::step(world, physics, figures, Tick(tick).seconds());
     }
     let mut edited = false;
     let mut resting = Vec::new();

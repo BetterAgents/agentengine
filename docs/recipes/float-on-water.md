@@ -39,7 +39,8 @@ for it in floating {
 ```
 
 A larger thing gets the push at each of its corners, so that waves tilt it. The finished ships of `vehicle/ships` with
-`move/flight` stay above everything. How a figure swims is in the recipe `swimming`.
+`move/flight` stay above everything. How a figure swims is in `swim-and-dive`, and in
+the plane in `swimming`.
 
 ```sh
 agentengine run "send look yaw=180; step 240; shot; expect world/raft-*/transform/position/y > 0.1; expect world/raft-*/transform/position/y < 1.1"

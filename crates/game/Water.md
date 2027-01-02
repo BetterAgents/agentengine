@@ -87,7 +87,8 @@ that block the sky. The first camera and its shadows are unchanged. Screen hits 
 Give adjacent terrain a [bank](../land/Bank.md) and a model that keeps its own texture a
 [material.waterline](Surfaces.md#natural-surfaces). Match the same level and footprint on each.
 They shade the shore, even if you hide the water to inspect the bottom. They do not follow waves,
-cut holes in the ground or decide whether the player is swimming. Bounds are axis-aligned rectangles.
+cut holes in the ground. Who has an `agile` beside its character swims in each sheet, down to `water.depth` if it has
+one: `agentengine recipes swim-and-dive`. Bounds are axis-aligned rectangles.
 
 ## Contact with rocks and falls
 

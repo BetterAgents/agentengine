@@ -1,5 +1,7 @@
 //! All in one program: each more would link the crate once more.
 #[cfg(feature = "space")]
+mod agile;
+#[cfg(feature = "space")]
 mod bodies;
 #[cfg(feature = "space")]
 mod changes;

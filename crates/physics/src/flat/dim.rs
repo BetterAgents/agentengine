@@ -180,8 +180,30 @@ pub fn from_above(character: &Character2) -> bool {
 }
 /// Only in space a character is told of ground that is too steep for it, and can crouch.
 pub fn slides(_: &mut Character2, _: Option<Vector>) {}
+/// What a step has to know beside the world.
+#[derive(Clone, Copy, Default)]
+pub struct Around<'a> {
+    pub suspended: &'a [agentengine_world::Entity],
+}
+impl<'a> Around<'a> {
+    pub fn without(suspended: &'a [agentengine_world::Entity]) -> Self {
+        Self { suspended }
+    }
+}
 impl super::Physics {
     pub(super) fn duck(&self, _: &mut agentengine_world::World) {}
+    /// In the plane all that a character does is walking.
+    pub(super) fn traverse(
+        &self,
+        _: &mut agentengine_world::World,
+        _: &Around,
+        _: agentengine_world::Entity,
+        _: (RigidBodyHandle, ColliderHandle),
+        _: &mut Character2,
+        _: &mut super::walk::Walker,
+    ) -> Option<Pose> {
+        None
+    }
 }
 /// Turns X to an axis. A joint is about its X.
 pub fn facing(axis: Vector) -> Rotation {

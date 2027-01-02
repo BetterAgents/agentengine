@@ -2,7 +2,7 @@
 use super::{Solid, Toward, Turns};
 use crate::library::Library;
 use crate::look::Mesh;
-use crate::physics::{Body, BodyKind, Character, Collider, Physics, Shape};
+use crate::physics::{Agile, Body, BodyKind, Character, Collider, Physics, Pool, Shape, Surroundings};
 use agentengine_animation::{Animator, Attached, Doll, Feet, Parameter, Wish};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Tick, Transform3D, Vec3};
@@ -157,8 +157,8 @@ pub fn carriers(world: &World, figures: &agentengine_animation::Library) -> BTre
 /// Let one step pass. A figure in a state with `walk = 0` stands meanwhile, one that is down lies, and one that stands
 /// frozen after a hit goes on afterwards as if nothing had been, with the push of the blow. Below a figure that a
 /// recording leads, the character goes as fast as the last step of the recording and not as it is asked to.
-pub fn step(world: &mut World, physics: &mut Physics, figures: &agentengine_animation::Library) {
-    step_with_suspended(world, physics, figures, &[]);
+pub fn step(world: &mut World, physics: &mut Physics, figures: &agentengine_animation::Library, time: f64) {
+    step_with_suspended(world, physics, figures, &[], time);
 }
 
 pub(super) fn step_with_suspended(
@@ -166,7 +166,9 @@ pub(super) fn step_with_suspended(
     physics: &mut Physics,
     figures: &agentengine_animation::Library,
     suspended: &[Entity],
+    time: f64,
 ) {
+    let mut still = Vec::new();
     let mut before = Vec::new();
     let recorded = figures.motion_sets().next().is_some();
     for (entity, animator) in world.all::<Animator>() {
@@ -174,7 +176,10 @@ pub(super) fn step_with_suspended(
             continue;
         }
         let part = figures.walk(animator);
-        let led = if recorded { figures.led(world, entity) } else { None };
+        let busy = |entity: Entity| world.get::<Agile>(entity).is_some_and(|agile| agile.holds() || agile.swims());
+        let is_busy = busy(entity) || world.parent(entity).is_some_and(busy);
+        // No recording was made in water or on a wall.
+        let led = if recorded && !is_busy { figures.led(world, entity) } else { None };
         if part >= 1. && led.is_none() {
             continue;
         }
@@ -183,7 +188,11 @@ pub(super) fn step_with_suspended(
             // What still fades out below the recording goes as it is asked to.
             let fades = 1. - animator.current().map_or(1., |playing| playing.weight);
             let led = led.map(|led| led + character.walk * fades);
-            before.push((entity, character.clone(), part, led, animator.paused > 0));
+            let frozen = animator.paused > 0;
+            if frozen && is_busy {
+                still.push(entity);
+            }
+            before.push((entity, character.clone(), part, led, frozen));
         }
     }
     for (entity, _, part, led, frozen) in &before {
@@ -197,11 +206,15 @@ pub(super) fn step_with_suspended(
         if *part == 0. {
             character.jump = 0.;
         }
-        if *frozen {
+        // Whoever swims or holds on to something stays there, and does not begin to fly.
+        if *frozen && !still.contains(entity) {
             (character.velocity, character.gravity_scale) = (Vec3::ZERO, 0.);
         }
     }
-    physics.step_with_suspended(world, suspended);
+    let has_water = world.first::<Agile>().is_some() && world.first::<crate::Water>().is_some();
+    let water = |world: &World, at: Vec3| crate::water::pool(world, at, time);
+    let water = has_water.then_some(&water as &dyn Fn(&World, Vec3) -> Option<Pool>);
+    physics.step_in(world, &Surroundings { water, still: &still, suspended });
     for (entity, character, _, _, frozen) in before {
         match world.get_mut::<Character>(entity) {
             Some(now) if frozen => *now = character,
@@ -448,7 +461,14 @@ pub fn turn(world: &mut World, figures: &agentengine_animation::Library) {
         if figure.is_some_and(|figure| figure.down || figure.paused > 0) {
             continue;
         }
+        // Who climbs or hangs looks at what it holds.
+        let held = world.get::<Agile>(entity).filter(|agile| agile.holds()).map(|agile| -agile.away);
         let (to, free) = match turns.at {
+            _ if held.is_some() => {
+                let above = world.parent(entity).map(|parent| world.global(parent).basis);
+                let to = held.unwrap_or_default();
+                (above.map_or(to, |above| above.inverse() * to), 1.)
+            }
             Toward::Walk => {
                 let Some(character) = walks(world, entity) else { continue };
                 (character.walk, figure.map_or(1., |figure| figures.walk(figure)))
@@ -531,4 +551,39 @@ fn only_a_corner_within_a_second_makes_a_path() {
     // It stays at its goal.
     let path = ahead([route[0]].into_iter(), from, 6.).unwrap();
     assert!(path.iter().all(|(way, angle)| way.distance_to(Vec3::FORWARD) < 1e-5 && *angle == 0.), "{path:?}");
+}
+
+#[test]
+fn who_climbs_looks_at_the_wall_and_a_freeze_holds_it_there() {
+    let figures = agentengine_animation::Library::with_mannequin();
+    let (mut world, mut physics) = (World::new(), Physics::new());
+    let ladder = crate::physics::Ladder { size: agentengine_core::Vec2::new(0.5, 9.) };
+    let (rail, hero) = (world.spawn("ladder"), world.spawn("hero"));
+    world
+        .with(rail, ladder)
+        .with(hero, Transform::at(Vec3::new(0., 1., 0.4)))
+        .with(hero, Character { walk: Vec3::new(0., 0., -3.), ..Character::default() })
+        .with(hero, Collider::capsule(0.3, 1.8).at(Vec3::new(0., 0.9, 0.)))
+        .with(hero, Turns { at: Toward::Point(Vec3::new(9., 1., 0.4)), ..Turns::default() })
+        .with(hero, Agile::default())
+        .with(hero, Animator { model: "mannequin".into(), ..Animator::default() });
+    let high = |world: &World| world.get::<Transform>(hero).unwrap().position.y;
+    let mut go = |world: &mut World, steps: usize| {
+        for _ in 0..steps {
+            step(world, &mut physics, &figures, 0.);
+            turn(world, &figures);
+        }
+    };
+    go(&mut world, 60);
+    let before = high(&world);
+    assert!(before > 1.5, "{before}");
+    let front = world.global(hero).basis * Vec3::FORWARD;
+    assert!(front.z < -0.999, "it looks at the ladder and not at the point: {front:?}");
+    let agile = world.get::<Agile>(hero).unwrap().clone();
+    world.get_mut::<Animator>(hero).unwrap().paused = 1000;
+    go(&mut world, 30);
+    assert_eq!((high(&world), world.get::<Agile>(hero).unwrap()), (before, &agile));
+    world.get_mut::<Animator>(hero).unwrap().paused = 0;
+    go(&mut world, 30);
+    assert!(high(&world) > before + 0.5);
 }
