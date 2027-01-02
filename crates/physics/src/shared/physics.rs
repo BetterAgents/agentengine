@@ -300,7 +300,7 @@ impl Physics {
         self.step_with_suspended(world, &[]);
     }
 
-    fn step_world(&mut self, world: &mut World) -> bool {
+    fn step_world(&mut self, world: &mut World, around: &Around) -> bool {
         self.duck(world);
         let same = self.update(world, &PreparedColliders::default());
         self.clear_away();
@@ -309,7 +309,7 @@ impl Physics {
         self.drive(world);
         let crowd = self.part_crowds();
         self.limit_extra(crowd);
-        self.walk(world);
+        self.walk(world, around);
         self.steer();
         let listener = self.solve();
         self.end_pushes();

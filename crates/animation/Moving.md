@@ -77,6 +77,17 @@ with the ground between the front feet and the hind feet, comes down as far as t
 stands on its own piece of ground. `agentengine motion` looks at all four. Do not mix a walk with a trot or a gallop,
 because the legs move in another order: give each a state of its own and let transitions change them.
 
+## In water, on ladders and at ledges
+
+Who swims, climbs, hangs, pulls itself up or vaults needs no clip for it. `animator.traversal` says what it holds and how
+far it has got, and arms and legs are bent to where its hands and feet are: on the rungs, at the edge, in the stroke. A game
+with [`agile`](../physics/README.md) characters gets that by itself, every other one writes
+`Traversal::next(animator.traversal.as_deref(), now, seconds).map(Box::new)` into it. It needs a figure with the bones of a person, of any size and `build`, and lies above all states of the
+graph, below looks, `reach` and grips. Rungs are 0.3 m apart, the first one 0.3 m above the foot of the ladder.
+
+A state or a clip with the name `swim`, `dive`, `ladder`, `climb`, `hang`, `pull_up` or `vault` takes its place. `ladder` and
+`climb` go on with the way, 1.2 m in each second of the clip, and stop with it, the others by the clock.
+
 ## A fight
 
 ```toml

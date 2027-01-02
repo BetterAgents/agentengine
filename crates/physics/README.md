@@ -51,7 +51,7 @@ physics.step(&mut world);
 | `Body` | `dynamic()`, `kinematic()` or `fixed()`; velocity, mass or density, damping, locked axes |
 | `Collider` | `cuboid`, `rect`, `ball`, `capsule`, `hull`, `line`, `model`, or any `Shape`: also cylinder, cone, mesh, heights, compound. `.sensor()`, `.one_way()`, `.on(layer)`, `.hitting(layers)` |
 | `Joint` | Fixed, hinge, slider, ball, spring, rope, limb; limits, motors, a strength at which it breaks. Both bodies of a `Limb` stop with their neighbours at a wall instead of alone, also after the joint is gone |
-| `Character` | Walks, jumps, crouches, slopes, steps, corners, lifts, a pull of its own; pushes bodies |
+| `Character` | Walks, jumps, crouches, slopes, steps, corners, lifts, a pull of its own; pushes bodies. In space with `Agile` beside it: swims, dives (`step_in` tells of the water), climbs each `Ladder` and what is `Climbable`, hangs from ledges, pulls itself up, vaults |
 
 - Use `ray`, `ray_all`, `cast`, `overlap`, `closest` for shapes and `events`, `entered`, `left`, `contacts`, `touching` for contacts.
   Also `is_asleep`, `mass`, `depths`, `joint_position`, `joint_force`, `joint_anchors`. For sound, `wall` checks a ray, `sound_walls` visits obstacles in a box and `buried` names the scenery that a place is in or under.

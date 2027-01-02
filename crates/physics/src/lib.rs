@@ -20,14 +20,17 @@ pub use flat::{
 };
 #[cfg(feature = "space")]
 pub use space::{
-    Axis, Body, Character, Collider, ColliderResolver, Event, Filter, Heights, Hit, Joint, JointKind, Line,
-    ModelShapes, Physics, Piece, Post, PreparedColliders, Scenery, Shape, Show, Stride, Surface, Tile, Touch, Walking,
+    Agile, Axis, Body, Character, Climbable, Collider, ColliderResolver, Event, Filter, Heights, Hit, Joint, JointKind,
+    Ladder, Line, Mode, ModelShapes, Physics, Piece, Pool, Post, PreparedColliders, Scenery, Shape, Show, Stride,
+    Surface, Surroundings, Tile, Touch, Walking,
 };
 
 /// Register the components, so that scenes and agents can name them.
 pub fn types(types: &mut Types) {
     #[cfg(feature = "space")]
     types.add::<Body>().add::<Collider>().add::<Joint>().add::<Character>();
+    #[cfg(feature = "space")]
+    types.offer::<Agile>().offer::<Ladder>().offer::<Climbable>();
     #[cfg(feature = "flat")]
     types.add::<Body2>().add::<Collider2>().add::<Joint2>().add::<Character2>();
 }

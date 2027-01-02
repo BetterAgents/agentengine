@@ -106,8 +106,13 @@ impl Physics {
     /// Their own colliders remain in the simulation as sensors. The components
     /// are restored before returning, and queries see the shapes used for the step.
     pub fn step_with_suspended(&mut self, world: &mut World, suspended: &[Entity]) {
+        self.step_among(world, &Around::without(suspended));
+    }
+
+    pub(in super::super) fn step_among(&mut self, world: &mut World, around: &Around) {
+        let suspended = around.suspended;
         if suspended.is_empty() && (FLAT || self.most_extra == 0) {
-            self.step_world(world);
+            self.step_world(world, around);
             return;
         }
         if !FLAT
@@ -156,7 +161,7 @@ impl Physics {
             }
             held.push((entity, character, solid));
         }
-        let same = self.step_world(world);
+        let same = self.step_world(world, around);
         for (entity, character, solid) in held {
             if solid && let Some(collider) = world.get_mut::<Collider>(entity) {
                 collider.sensor = false;

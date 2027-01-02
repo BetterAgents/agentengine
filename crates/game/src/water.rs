@@ -79,6 +79,10 @@ pub struct Water {
     /// Overrides `sky.water_contact`. Leaves the velocity sampled by the game alone.
     #[reflect(added)]
     pub contact: Option<bool>,
+    /// How far down it goes, in metres, for those who swim: below that it is dry, as in a tunnel under a lake. `null` has
+    /// no end.
+    #[reflect(added, min = 0)]
+    pub depth: Option<f32>,
 }
 
 impl Default for Water {
@@ -96,6 +100,7 @@ impl Default for Water {
             bend: 1.,
             mirror: false,
             contact: None,
+            depth: None,
         }
     }
 }
@@ -195,6 +200,31 @@ pub(crate) fn sheet(water: &Water, place: Transform3D) -> (Transform3D, Vec2) {
 /// The water at a place, of several the one whose surface is closest.
 pub fn point(world: &World, at: Vec3, time: f64) -> Option<WaterPoint> {
     let mut best: Option<WaterPoint> = None;
+    let away = |point: &WaterPoint| (point.height - f64::from(at.y)).abs();
+    each(world, at, time, |_, found| {
+        if best.as_ref().is_none_or(|best| away(&found) < away(best)) {
+            best = Some(found);
+        }
+    });
+    best
+}
+
+/// The water that a place is in, for the physics.
+#[cfg(feature = "physics")]
+pub(crate) fn pool(world: &World, at: Vec3, time: f64) -> Option<agentengine_physics::Pool> {
+    let mut best: Option<WaterPoint> = None;
+    each(world, at, time, |water, found| {
+        let below = found.height - f64::from(at.y);
+        let is_in = below >= 0. && water.depth.is_none_or(|depth| below <= f64::from(depth));
+        if is_in && best.as_ref().is_none_or(|best| found.height < best.height) {
+            best = Some(found);
+        }
+    });
+    best.map(|found| agentengine_physics::Pool { height: found.height as f32, flow: found.flow })
+}
+
+/// What all the sheets have at a place, above or below it.
+fn each(world: &World, at: Vec3, time: f64, mut look: impl FnMut(&Water, WaterPoint)) {
     for (entity, water) in world.all::<Water>() {
         let (place, half) = sheet(water, world.global(entity));
         let from = at - place.origin;
@@ -206,17 +236,12 @@ pub fn point(world: &World, at: Vec3, time: f64) -> Option<WaterPoint> {
         }
         let (up, [x, z]) = water.wave(at, time);
         let height = f64::from(place.origin.y) + up;
-        let away = |point: &WaterPoint| (point.height - f64::from(at.y)).abs();
         let normal = Vec3::new(-x as f32, 1., -z as f32).normalized();
         let [east, south] = water.towards();
         let flow = Vec3::new(east as f32, 0., south as f32) * f64::from(water.flow[0]);
         let flow = world.get::<WaterFlow>(entity).map_or(flow, |local| local.sample(place, at, flow));
-        let found = WaterPoint { entity, height, normal, flow };
-        if best.as_ref().is_none_or(|best| away(&found) < away(best)) {
-            best = Some(found);
-        }
+        look(water, WaterPoint { entity, height, normal, flow });
     }
-    best
 }
 
 params! {
@@ -593,6 +618,21 @@ mod tests {
         (world, one)
     }
 
+    #[test]
+    #[cfg(feature = "physics")]
+    fn only_the_water_around_a_place_carries_somebody() {
+        let mut world = World::new();
+        for (name, height, depth) in [("lake", 0., Some(4.)), ("tank", 6., Some(1.)), ("well", -10., None)] {
+            let water = Water { depth, waves: Some(0.), ..Water::default() };
+            let sheet = world.spawn(name);
+            world.with(sheet, Transform::at(Vec3::new(0., height, 0.))).with(sheet, water);
+        }
+        let height = |y: f32| pool(&world, Vec3::new(1., y, 1.), 0.).map(|pool| pool.height);
+        // `point` takes the nearest surface, also that of a tank above the head.
+        assert_eq!([-3.9, -4.5, 0.5, 5.5, 6.1].map(height), [Some(0.), None, None, Some(6.), None]);
+        assert_eq!(height(-500.), Some(-10.));
+        assert_eq!(pool(&world, Vec3::new(11., -1., 0.), 0.), None);
+    }
     #[test]
     fn the_rules_find_the_surface_that_is_closest() {
         let small = Water { size: Vec2::new(8., 2.), ..Water::default() };

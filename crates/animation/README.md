@@ -72,7 +72,7 @@ scale = 0.01                                  # And `turn = 180`.
 - `Feet` with `plant_feet(&mut world, &library, seconds, ground)` puts feet on slopes and stairs.
 - `attach_to_bone(&mut world, sword, player, "hand.r")?` lets a figure carry something. Without a dynamic
   `Body`: that would go on falling, faster and faster, while `animate` puts it back.
-- [People that share their clips, walk everywhere and fight](Moving.md): `clips_from` for one file of clips for all,
+- [People that share their clips, walk everywhere, climb, swim and fight](Moving.md): `clips_from` for one file of clips for all,
   `pace` with two names, `feet.stay`, windows in which a blow hits, pauses, death, aiming, both hands, `build`,
   `twist`, `skin` and `[correct]` for limbs that get thin.
 - [Walks from recordings](Matching.md): `match = "walks"`. [Falls](Dolls.md): `[doll]`. [Small files](Tidy.md).
@@ -91,7 +91,7 @@ An agent reads and writes the same by path: `player/animator/state` to `"run"`,
 - What fades keeps running below what is new. Clips on foot (`walk`, `run`, ...) share one phase.
 - A wrong name never stops a figure: `problem` says what is wrong, and the rest goes on.
 - Events come from the newest state alone, each exactly once, however long a step is.
-- Order in a pose: states, layers, `[figure]`, `build`, aim, blows, feet, looks, long chains, then what
+- Order in a pose: states, layers, `[figure]`, `build`, aim, blows, feet, `traversal`, looks, long chains, then what
   reaches, and the second hand on a thing.
 - Call `animate`, then `plant_feet`, then `Poses::update`. A game adds the components with `types(&mut types)`.
 

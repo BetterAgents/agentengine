@@ -1,4 +1,5 @@
 //! Physics in space.
+mod agile;
 #[path = "../shared/ask.rs"]
 mod ask;
 mod crouch;
@@ -16,6 +17,7 @@ mod joints;
 mod limb;
 #[path = "../shared/look.rs"]
 mod look;
+mod moves;
 #[path = "../shared/overlay.rs"]
 mod overlay;
 mod parts;
@@ -47,6 +49,7 @@ pub use ask::{Filter, Hit};
 pub use dim::Place;
 pub use events::{Event, Touch};
 pub use heights::Heights;
+pub use moves::{Agile, Climbable, Ladder, Mode, Pool, Surroundings};
 pub use overlay::{Line, Show};
 pub use parts::{Axis, Body, Character, Collider, Joint, JointKind, Piece, Shape};
 pub use physics::Physics;

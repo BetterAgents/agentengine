@@ -6,10 +6,10 @@ use crate::animation::{
     self, Animator, Blow, Doll, DollPhase, DollPlan, Limb, LimbPlan,
     doll::{DollStart, Rules},
 };
-use crate::physics::{Body, Character, Collider, Filter, Joint, JointKind, Physics};
+use crate::physics::{Agile, Body, Character, Collider, Filter, Joint, JointKind, Physics};
 #[cfg(test)]
 use crate::{figures::load_doll as load, library::Library};
-use agentengine_core::{Fault, Quat, Result, Vec3};
+use agentengine_core::{Fault, Quat, Result, Tick, Vec3};
 use agentengine_world::{Entity, Transform, World};
 
 fn rules<'a>(figures: &'a animation::Library, animator: &Animator) -> Option<&'a Rules> {
@@ -539,7 +539,7 @@ fn fire(world: &mut World, entity: Entity, doll: &mut Doll, animated: bool, name
 /// A set of resting figures with their own carriers needs no motor or pose
 /// edits. A wake still goes through the usual admission below.
 /// Return whether all remained asleep, or None if the solver has yet to run.
-fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::Library) -> Option<bool> {
+fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::Library, tick: u64) -> Option<bool> {
     let mut suspended = Vec::new();
     let mut count = 0;
     for (entity, doll) in world.all::<Doll>() {
@@ -581,7 +581,7 @@ fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::L
     }) {
         return None;
     }
-    super::space::step_with_suspended(world, physics, figures, &suspended);
+    super::space::step_with_suspended(world, physics, figures, &suspended, Tick(tick).seconds());
     let asleep = physics.active_groups().next().is_none()
         || world.all::<Doll>().all(|(_, doll)| doll.limbs.iter().all(|&e| physics.is_asleep(e)));
     // A moving platform can pass below the hips without waking a single limb.
@@ -601,7 +601,7 @@ fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::L
 
 fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, animated: bool, tick: u64) {
     let stepped = if world.first::<Doll>().is_some_and(|(_, d)| d.phase == DollPhase::Lying) {
-        step_resting(world, physics, figures)
+        step_resting(world, physics, figures, tick)
     } else {
         None
     };
@@ -613,7 +613,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         remove_orphans(world)
     }
     if world.first::<Doll>().is_none() {
-        return super::step(world, physics, figures);
+        return super::step(world, physics, figures, Tick(tick).seconds());
     }
     let mut moving = Vec::new();
     let mut rising = Vec::new();
@@ -650,6 +650,11 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
             discard(world, physics, entity);
             continue;
         }
+        if fresh {
+            // Its limbs have the pose of the climb by now. It gets up without that.
+            world.get_mut::<Agile>(carrier).into_iter().for_each(Agile::let_go);
+            world.get_mut::<Animator>(entity).into_iter().for_each(|animator| animator.traversal = None);
+        }
         let Some(doll) = world.get_mut::<Doll>(entity).filter(|d| d.physical()) else {
             continue;
         };
@@ -671,7 +676,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         moving.push((entity, carrier, character, doll));
     }
     if stepped.is_none() {
-        super::step(world, physics, figures);
+        super::step(world, physics, figures, Tick(tick).seconds());
     }
     let mut edited = false;
     let mut resting = Vec::new();

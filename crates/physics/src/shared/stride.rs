@@ -1,6 +1,6 @@
 //! Restore just one character on static scenery. The query uses the same casts, filters,
 //! crouch test and walking code as a normal step. No rigid-body pipeline or effects run here.
-use super::dim::{ColliderHandle, Place, Point, inward, outward};
+use super::dim::{Around, ColliderHandle, Place, Point, inward, outward};
 use super::walk::Walker;
 use super::{Body, Character, Collider, Joint, Physics};
 use crate::BodyKind;
@@ -70,6 +70,10 @@ impl Physics {
             return Err(Fault::new(format!("{} can move with another body", world.label(entity)))
                 .fix("use a root character that hits only scenery, or interpolate this pose"));
         }
+        if super::dim::is_busy(world, entity) {
+            return Err(Fault::new(format!("{} swims or holds on to something", world.label(entity)))
+                .fix("interpolate this pose until it walks again"));
+        }
         let name = |handle: ColliderHandle| -> Result<String> {
             let solid = self.state.colliders.get(handle).ok_or_else(absent)?;
             let e = Entity::from_bits(solid.user_data as u64);
@@ -92,6 +96,7 @@ impl Physics {
     /// Recreate it if the game changes the units, layers or gravity, and use [`Walking::scene`] for other scenery.
     pub fn walking(&self, world: &World, entity: Entity) -> Result<Walking> {
         let mut world = scenery(world, entity)?;
+        super::dim::walks_only(&mut world, entity);
         let mut physics = Self::with_unit(self.unit);
         physics.gravity = self.gravity;
         physics.state.models = self.state.models.clone();
@@ -150,6 +155,7 @@ impl Walking {
     /// Take the scenery of this world from now on. Only what is new there costs time.
     pub fn renew(&mut self, world: &World) -> Result {
         self.world = scenery(world, self.entity)?;
+        super::dim::walks_only(&mut self.world, self.entity);
         self.physics.sync(&mut self.world);
         Ok(())
     }
@@ -181,7 +187,7 @@ impl Walking {
         physics.duck(world);
         physics.sync(world);
         physics.clear_away();
-        physics.walk(world);
+        physics.walk(world, &Around::default());
         *stood = physics.link(entity).and_then(|link| link.walker.ground);
         *stride = physics.stride(world, entity)?;
         Ok(())

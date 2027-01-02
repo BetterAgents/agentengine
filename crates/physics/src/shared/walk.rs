@@ -31,11 +31,11 @@ pub(super) struct Walker {
 }
 
 /// What a cast has hit, after which part of the way.
-struct Stop {
-    time: f32,
-    solid: ColliderHandle,
-    point: Vector,
-    normal: Vector,
+pub(super) struct Stop {
+    pub(super) time: f32,
+    pub(super) solid: ColliderHandle,
+    pub(super) point: Vector,
+    pub(super) normal: Vector,
 }
 
 impl Stop {
@@ -47,28 +47,28 @@ impl Stop {
 
 /// One character on its way through one step.
 #[derive(Clone, Copy)]
-struct Way<'a> {
-    state: &'a State,
-    body: RigidBodyHandle,
+pub(super) struct Way<'a> {
+    pub(super) state: &'a State,
+    pub(super) body: RigidBodyHandle,
     /// All that is in a box which it hardly leaves in this step, so that it has to be looked for only once.
-    around: &'a (Aabb, Vec<(ColliderHandle, Aabb)>),
-    form: &'a dyn Form,
+    pub(super) around: &'a (Aabb, Vec<(ColliderHandle, Aabb)>),
+    pub(super) form: &'a dyn Form,
     /// Whether that is a ball or a capsule.
-    is_round: bool,
-    groups: InteractionGroups,
+    pub(super) is_round: bool,
+    pub(super) groups: InteractionGroups,
     /// From the body to the collider.
-    offset: Pose,
-    pose: Pose,
-    up: Vector,
+    pub(super) offset: Pose,
+    pub(super) pose: Pose,
+    pub(super) up: Vector,
     /// The least upward part of a normal to stand on.
-    flat: f32,
-    gap: f32,
-    unit: f32,
-    step_height: f32,
-    through: Option<ColliderHandle>,
-    crowded: bool,
+    pub(super) flat: f32,
+    pub(super) gap: f32,
+    pub(super) unit: f32,
+    pub(super) step_height: f32,
+    pub(super) through: Option<ColliderHandle>,
+    pub(super) crowded: bool,
     /// The casts have failed in this step, so `look_closely` instead.
-    careful: bool,
+    pub(super) careful: bool,
 }
 
 /// How often a way can turn at what it meets, first as usual and then once more as often with care.
@@ -90,7 +90,7 @@ fn along(motion: Vector, normal: Vector, up: Vector) -> Vector {
 }
 
 /// The simple shapes of a thing that come near the box, which is seen from there.
-fn each_part(at: &Pose, form: &dyn Form, near: &Aabb, look: &mut dyn FnMut(&Pose, &dyn Form)) {
+pub(super) fn each_part(at: &Pose, form: &dyn Form, near: &Aabb, look: &mut dyn FnMut(&Pose, &dyn Form)) {
     if let Some(field) = form.as_heightfield() {
         return each_field_part(field, near, &mut |part| look(at, part));
     }
@@ -104,7 +104,7 @@ fn each_part(at: &Pose, form: &dyn Form, near: &Aabb, look: &mut dyn FnMut(&Pose
 }
 
 impl Way<'_> {
-    fn solid(&self, handle: ColliderHandle) -> Option<&Solid> {
+    pub(super) fn solid(&self, handle: ColliderHandle) -> Option<&Solid> {
         self.state.colliders.get(handle)
     }
     /// So large that a cast can be wrong about it. The parts of `Heights` are small.
@@ -123,7 +123,11 @@ impl Way<'_> {
         let dispatcher = self.state.narrow.query_dispatcher();
         dispatcher.distance(&seen, self.form, solid.shape()).is_ok_and(|found| found.distance < distance)
     }
-    fn ask<R>(&self, fits: &dyn Fn(ColliderHandle, &Solid) -> bool, ask: impl FnOnce(QueryPipeline) -> R) -> R {
+    pub(super) fn ask<R>(
+        &self,
+        fits: &dyn Fn(ColliderHandle, &Solid) -> bool,
+        ask: impl FnOnce(QueryPipeline) -> R,
+    ) -> R {
         let State { bodies, colliders, broad, narrow, .. } = self.state;
         let query = QueryFilter::new().exclude_sensors().exclude_rigid_body(self.body).groups(self.groups);
         // Somebody in a crowd goes through all others in it. No other character sees that one either: a cast that begins
@@ -136,7 +140,7 @@ impl Way<'_> {
         ask(broad.as_query_pipeline(narrow.query_dispatcher(), bodies, colliders, query.predicate(&fits)))
     }
     /// Let `look` see everything in a box. Nobody may depend on the order.
-    fn each_near(
+    pub(super) fn each_near(
         &self,
         bounds: Aabb,
         fits: &dyn Fn(ColliderHandle, &Solid) -> bool,
@@ -175,12 +179,12 @@ impl Way<'_> {
         (all, found)
     }
     /// The box around it where it is now.
-    fn bounds(&self) -> Aabb {
+    pub(super) fn bounds(&self) -> Aabb {
         self.form.compute_aabb(&(self.pose * self.offset))
     }
 
     /// Go until something is in the way.
-    fn go(&mut self, motion: Vector, without: Option<RigidBodyHandle>) -> Option<Stop> {
+    pub(super) fn go(&mut self, motion: Vector, without: Option<RigidBodyHandle>) -> Option<Stop> {
         let start = self.pose;
         let stop = self.try_to_go(motion, without);
         if self.careful || !self.is_wrong(&stop, motion, without) {
@@ -359,7 +363,7 @@ impl Way<'_> {
 
     /// How far it is from a simple shape, if not farther than this. Of a large box it only looks at the part around it,
     /// because Rapier is wrong by centimetres beside one of a kilometre.
-    fn nearest(&self, at: &Pose, form: &dyn Form, from: &Pose, within: f32) -> Option<Near> {
+    pub(super) fn nearest(&self, at: &Pose, form: &dyn Form, from: &Pose, within: f32) -> Option<Near> {
         let dispatcher = self.state.narrow.query_dispatcher();
         let contact = |at: &Pose, form: &dyn Form| {
             let contact = dispatcher.contact(&at.inv_mul(from), form, self.form, within).ok()??;
@@ -383,7 +387,7 @@ impl Way<'_> {
         })?
     }
     /// How far it is from something, and in which direction that is away from it.
-    fn distance(&self, solid: ColliderHandle, within: f32) -> Option<(f32, Vector)> {
+    pub(super) fn distance(&self, solid: ColliderHandle, within: f32) -> Option<(f32, Vector)> {
         let (solid, from) = (self.solid(solid)?, self.pose * self.offset);
         let bounds = self.form.compute_aabb(&solid.position().inv_mul(&from)).loosened(within);
         let mut found: Option<(f32, Vector)> = None;
@@ -420,7 +424,7 @@ impl Way<'_> {
     }
 
     /// The height of its lowest place.
-    fn feet(&self) -> f32 {
+    pub(super) fn feet(&self) -> f32 {
         let down = -self.up;
         let low = |pose: Pose, form: &dyn Form| {
             let lowest = form.as_support_map().map(|form| form.support_point(&pose, down).dot(self.up));
@@ -435,7 +439,7 @@ impl Way<'_> {
 
     /// Whether it can stand there. At the edge of a step the normal of the cast is oblique, so
     /// look at the face behind the edge.
-    fn stands(&self, stop: &Stop, feet: f32) -> bool {
+    pub(super) fn stands(&self, stop: &Stop, feet: f32) -> bool {
         let steep = stop.normal.dot(self.up);
         if steep >= self.flat {
             return true;
@@ -452,7 +456,7 @@ impl Way<'_> {
     }
 
     /// Out of everything that has moved into it. Bodies that can give way do so by themselves.
-    fn free(&mut self, ground: Option<ColliderHandle>) {
+    pub(super) fn free(&mut self, ground: Option<ColliderHandle>) {
         for _ in 0..4 {
             let seen = self.pose * self.offset;
             let fits = |handle: ColliderHandle, solid: &Solid| {
@@ -519,7 +523,7 @@ impl Way<'_> {
     }
 
     /// Over a step of at most this height: up, on and down again. Without success it stays where it is.
-    fn climb(&mut self, left: Vector, height: f32) -> Option<Vector> {
+    pub(super) fn climb(&mut self, left: Vector, height: f32) -> Option<Vector> {
         let (start, feet, length) = (self.pose, self.feet(), left.length());
         let ahead = left - self.up * left.dot(self.up);
         let ahead = ahead.normalize_or_zero() * length.max(2. * self.gap);
@@ -542,7 +546,7 @@ impl Way<'_> {
 }
 
 impl Physics {
-    pub(super) fn walk(&mut self, world: &mut World) {
+    pub(super) fn walk(&mut self, world: &mut World, around: &Around) {
         for index in 0..self.state.links.len() {
             let Some(link) = self.state.links[index].as_ref().filter(|link| link.walks) else { continue };
             let entity = Entity::from_bits(link.entity);
@@ -564,7 +568,11 @@ impl Physics {
                 }
                 continue;
             };
-            let (pose, pushes) = self.go_on(body, handle, &mut character, &mut walker);
+            let agile = self.traverse(world, around, entity, (body, handle), &mut character, &mut walker);
+            let (pose, pushes) = match agile {
+                Some(pose) => (pose, Vec::new()),
+                None => self.go_on(body, handle, &mut character, &mut walker),
+            };
 
             let parameters = self.parameters();
             let state = &mut *self.state;
@@ -603,6 +611,41 @@ impl Physics {
         }
     }
 
+    /// Somebody at the beginning of a step.
+    pub(super) fn way<'a>(
+        &'a self,
+        body: RigidBodyHandle,
+        handle: ColliderHandle,
+        character: &Character,
+        walker: &Walker,
+        around: &'a (Aabb, Vec<(ColliderHandle, Aabb)>),
+    ) -> Way<'a> {
+        let (state, unit) = (&*self.state, self.unit);
+        let solid = &state.colliders[handle];
+        let up = if character.up.is_finite() { inward(character.up) } else { Vector::ZERO };
+        let up = up.try_normalize().unwrap_or(inward(UP));
+        // Without an up all that follows is about its sides, and so the same in every direction.
+        let up = if from_above(character) { Vector::ZERO } else { up };
+        Way {
+            state,
+            body,
+            around,
+            form: solid.shape(),
+            is_round: Round::new(&Pose::IDENTITY, solid.shape()).is_some(),
+            groups: solid.collision_groups(),
+            offset: solid.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY),
+            pose: *state.bodies[body].position(),
+            up,
+            flat: real::sincosf(character.max_slope.clamp(0., 89.).to_radians()).1 - 1e-3,
+            gap: 0.01 * unit,
+            unit,
+            step_height: character.step_height.max(0.),
+            through: walker.through,
+            crowded: is_crowded(solid),
+            careful: false,
+        }
+    }
+
     /// Where a character gets to in one step, and what it pushes.
     fn go_on(
         &self,
@@ -612,32 +655,12 @@ impl Physics {
         walker: &mut Walker,
     ) -> (Pose, Vec<Blow>) {
         let (state, unit, dt) = (&*self.state, self.unit, Self::SECONDS);
-        let solid = &state.colliders[handle];
         let finite = |point: Point| if point.is_finite() { inward(point) } else { Vector::ZERO };
         let above = from_above(character);
-        let up = finite(character.up).try_normalize().unwrap_or(inward(UP));
-        // Without an up all that follows is about its sides, and so the same in every direction.
-        let up = if above { Vector::ZERO } else { up };
         let slope = character.max_slope.clamp(0., 89.);
         let nothing = (Aabb::new_invalid(), Vec::new());
-        let mut way = Way {
-            state,
-            body,
-            around: &nothing,
-            form: solid.shape(),
-            is_round: Round::new(&Pose::IDENTITY, solid.shape()).is_some(),
-            groups: solid.collision_groups(),
-            offset: solid.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY),
-            pose: *state.bodies[body].position(),
-            up,
-            flat: real::sincosf(slope.to_radians()).1 - 1e-3,
-            gap: 0.01 * unit,
-            unit,
-            step_height: character.step_height.max(0.),
-            through: walker.through,
-            crowded: is_crowded(solid),
-            careful: false,
-        };
+        let mut way = self.way(body, handle, character, walker, &nothing);
+        let up = way.up;
         let around = way.look_around(character);
         way.around = &around;
         let mut blows = Vec::new();

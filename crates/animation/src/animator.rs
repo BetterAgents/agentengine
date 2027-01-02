@@ -69,6 +69,9 @@ pub struct Animator {
     /// How high its collider was at most. For a graph that wants to be told whether it is `crouched`.
     #[reflect(added, memory)]
     pub tallest: Option<f64>,
+    /// What it does in water, on a ladder, a wall or a ledge. Written by what moves it, over all states of the graph.
+    #[reflect(added, memory)]
+    pub traversal: Option<Box<crate::Traversal>>,
     /// Why it does not do what it should, or empty.
     #[reflect(transient)]
     pub problem: String,
@@ -216,6 +219,7 @@ impl Default for Animator {
             grips: BTreeMap::new(),
             heading: None,
             tallest: None,
+            traversal: None,
             problem: String::new(),
         }
     }
@@ -485,7 +489,7 @@ impl Playing {
         }
     }
 
-    fn target(&self, machine: &Machine, state: &Ready, given: &BTreeMap<String, Parameter>) -> [f64; 2] {
+    pub(crate) fn target(&self, machine: &Machine, state: &Ready, given: &BTreeMap<String, Parameter>) -> [f64; 2] {
         [&state.blend, &state.blend_y].map(|name| name.as_ref().map_or(0.0, |name| machine.parameter(name, given)))
     }
 }

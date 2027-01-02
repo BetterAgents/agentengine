@@ -269,7 +269,7 @@ pub mod prelude {
     #[cfg(feature = "physics")]
     pub use crate::{
         Navigation,
-        physics::{Body, Character, Collider, Filter, Physics, Shape},
+        physics::{Agile, Body, Character, Climbable, Collider, Filter, Ladder, Physics, Shape},
     };
     pub use agentengine_animation::{Animator, Attached, Blow, Doll, Face, Parameter};
     pub use agentengine_core::{Color, Fault, Quat, Rect2, Result, Tick, Vec2, Vec3, math, vec2, vec3};

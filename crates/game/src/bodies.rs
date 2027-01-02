@@ -13,7 +13,7 @@ pub(crate) use flat::is_convex;
 #[cfg(all(feature = "physics", feature = "mods"))]
 pub(crate) use space::shape_of;
 #[cfg(feature = "physics")]
-pub use space::{carriers, fit, give_models, hold, step, tell, triangles, turn, walks, wish, wishes};
+pub use space::{carriers, fit, give_models, hold, step, tell, traverse, triangles, turn, walks, wish, wishes};
 #[cfg(feature = "physics")]
 use {agentengine_core::Vec3, agentengine_world::Entity};
 

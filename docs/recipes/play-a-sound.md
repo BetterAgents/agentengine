@@ -1,7 +1,7 @@
 # How do I play a sound, and let it come from a place?
 
 <!-- world: space -->
-<!-- words: sound, OnCollisionEnter2D, collision sound, impact, sounds, audio, AudioSource, PlayOneShot, AudioClip, AudioStreamPlayer, AudioStreamPlayer3D, PlaySound, PlaySoundAtLocation, sfx, sound effect, 3D sound, spatial, footsteps, volume, pitch, wav, ogg, loop, mute, play a sound when -->
+<!-- words: sound, OnCollisionEnter2D, collision sound, impact, sounds, audio, AudioSource, PlayOneShot, AudioClip, AudioStreamPlayer, AudioStreamPlayer3D, PlaySound, PlaySoundAtLocation, sfx, sound effect, 3D sound, spatial, footsteps, volume, pitch, wav, ogg, loop, mute, play a sound when, pickup sound, coin sound -->
 
 A sound that happens is one line in the step, with a place or `()` for everywhere. One that goes on belongs to an entity
 in the scene. A name without an ending is one of the engine, or your file `assets/thud.ogg`, or `thud-1.ogg`,
