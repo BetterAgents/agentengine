@@ -10,7 +10,8 @@ use std::sync::Arc;
 fn ground_without_a_map_keeps_its_hash_and_height_bits() {
     let heights = (0..41 * 41).map(|i| (i % 41 + i / 41) as f32 * 0.125 - 5.).collect();
     let floor = Piece::heights(Transform3D::IDENTITY, Vec2::splat(40.), 41, heights);
-    let mut mesh = NavMesh::build(NavSettings::default(), [("bank", floor)]).unwrap();
+    let settings = NavSettings { step: 0.4, ..NavSettings::default() };
+    let mut mesh = NavMesh::build(settings, [("bank", floor)]).unwrap();
     let a = Vec3::new(-12.45, -2., -6.);
     let b = Vec3::new(15., 2., 2.);
     mesh.put_link("jump", Link::new(a, b).cost(3.)).unwrap();

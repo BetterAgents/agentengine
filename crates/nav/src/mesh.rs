@@ -43,7 +43,7 @@ pub struct NavSettings {
     /// The steepest ground, in degrees.
     #[reflect(min = 0, max = 85)]
     pub slope: f32,
-    /// The highest step, less than `height`. The `step_height` of the walkers has to be as high.
+    /// The highest step, less than `height`. The `step_height` of the walkers has to be as high, and is 0.3 at first too.
     pub step: f32,
     /// How exact walls are. `null` is half the radius. A quarter of the size takes about ten times as long.
     pub cell: Option<f32>,
@@ -56,7 +56,7 @@ pub struct NavSettings {
 
 impl Default for NavSettings {
     fn default() -> Self {
-        Self { radius: 0.4, height: 1.8, slope: 45., step: 0.4, cell: None, smallest: 1., areas: BTreeMap::new() }
+        Self { radius: 0.4, height: 1.8, slope: 45., step: 0.3, cell: None, smallest: 1., areas: BTreeMap::new() }
     }
 }
 
