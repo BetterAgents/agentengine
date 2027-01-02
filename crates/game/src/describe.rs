@@ -23,6 +23,7 @@ const EFFECTS: &str = "\
 Particles: `assets/effects/dust.toml` is the effect `dust` of an `emitter` and of `step.effect`.
 
     duration = 0.2
+    loop = false                                          # Else it begins again after each `duration`.
     [emitters.puff]
     burst = 12
     lifetime = [0.3, 0.6]                                 # A range: each particle has its own.
