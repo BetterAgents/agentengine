@@ -191,6 +191,12 @@ const ROWS: &[Row] = &[
     // On whom it stands.
     counted("character").links(),
     counted("character2").links(),
+    // What it holds on to.
+    counted("agile").links(),
+    #[cfg(feature = "physics")]
+    named("ladder", WAYS).stands::<crate::physics::Ladder>(),
+    #[cfg(feature = "physics")]
+    named("climbable", WAYS).stands::<crate::physics::Climbable>(),
     counted("walker").links(),
     // Whoever has it as their goal goes where it says, wherever it is itself.
     named("group", "It can send others where they walk together").links(),

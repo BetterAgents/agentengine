@@ -590,7 +590,7 @@ your game. The others need more:
 | `camera`, `camera2`, `rig`, `hidden`, `opening`, `spans`, `build` | A right that names it, such as `write:world/*/camera/**` |
 | `sky`, `ambient2`, `air`, `probes`, `movable`, `mirror_room`, `wind`, `post_process` | The same: it changes the whole scene or picture |
 | `terrain`, `terrain_look`, `terrain_tile`, `stamp`, `clearing`, `water`, `water_flow` | The same: others stand on it and swim in it |
-| `obstacle`, `area`, `link`, and in the state the `links` and `areas` of a mesh and a navigation `Grid` | The same: others walk there |
+| `obstacle`, `area`, `link`, `ladder`, `climbable`, and in the state the `links` and `areas` of a mesh and a navigation `Grid` | The same: others walk there |
 | `parent`, `group`, and `gravity`, `unit` and `iterations` of the physics | The same: it moves others |
 | `music`, `hearing` | The same, and `play` |
 | `sound`, `sounds`, `room` | The right for its path, and `play` |
