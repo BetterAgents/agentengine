@@ -467,7 +467,7 @@ fn a_piece_compiles_however_a_game_has_the_engine() {
         copy(&here.join(part), &engine.join(part));
     }
     let _ = fs::remove_dir_all(engine.join("kits/assets"));
-    for file in ["Cargo.toml", "LICENSE-APACHE", "LICENSE-MIT"] {
+    for file in ["Cargo.toml", "LICENSE"] {
         fs::copy(here.join(file), engine.join(file)).unwrap();
     }
     let rev = commit(&engine);

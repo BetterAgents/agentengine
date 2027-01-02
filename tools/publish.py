@@ -49,11 +49,9 @@ def packages(engine):
 
 
 def carry(engine, package):
-    """A package has only the files of its own folder. Copy what its code includes from elsewhere, and the licences."""
+    """A package has only the files of its own folder. Copy what its code includes from elsewhere. Cargo itself adds the
+    `license-file`."""
     folder = Path(package["manifest_path"]).parent
-    if package["license"] == "MIT OR Apache-2.0":
-        for name in ["LICENSE-MIT", "LICENSE-APACHE"]:
-            shutil.copy(engine / name, folder / name)
     for source in sorted((folder / "src").rglob("*.rs")):
         def here(found):
             file = (source.parent / found[1]).resolve()

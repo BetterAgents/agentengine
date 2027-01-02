@@ -29,4 +29,7 @@ copies with separate rows and pay for their upload just once. If many
 lists change with a stationary camera, look for scenery that the game
 removes and adds again every tick. Move its parent instead.
 
+Set `AGENTENGINE_LISTS=1` when starting the game to see why the renderer
+rebuilt each draw list. Look in stderr for the node and the check that failed.
+
 See [slow-frame](slow-frame.md) to separate drawing time from the step.

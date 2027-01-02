@@ -95,5 +95,7 @@ Unless you state otherwise, what you submit for inclusion is licensed as below, 
 
 ## Licence
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you prefer. Parts are adapted from Godot Engine
-and other projects under their own terms, see [THIRD-PARTY.md](THIRD-PARTY.md).
+[MIT + No Capture 1.1](LICENSE) (`LicenseRef-MITNC-1.1`), a source-available license that is not OSI open source. It gives
+the rights of MIT, also for commercial use, to everybody but the AI companies that its section 2 excludes. Version 0.1.0
+on crates.io stays under MIT or Apache 2.0. Parts are adapted from Godot Engine and other projects under their own terms,
+see [THIRD-PARTY.md](THIRD-PARTY.md).

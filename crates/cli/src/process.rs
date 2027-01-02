@@ -64,7 +64,8 @@ pub fn behind_command(program: &Path, args: &[&str], folder: &Path) -> Command {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW);
     }
-    command.args(args).current_dir(folder);
+    // Nobody waits for it, so its time is nobody's.
+    command.args(args).current_dir(folder).env("AGENTENGINE_ROUNDS", "off");
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     command
 }

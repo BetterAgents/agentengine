@@ -2,7 +2,7 @@
 name = "recipes"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish = false
 description = "Builds every recipe into a new game, and plays what it promises. No crate and no game depends on it"
 
