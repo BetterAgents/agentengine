@@ -13,7 +13,10 @@ use agentengine_core::{Color, Rect2, Transform2D, Vec2};
 pub use geometry::{Batch, Geometry, Tessellator, Texture, Vertex};
 pub use raster::{Pixels, rasterize};
 use std::{ops::Range, sync::Arc};
-pub use text::{ATLAS_SIDE, Atlas, FontBook, Fonts, Glyph, GlyphBitmap, Line, TextOptions, UNTRUSTED_PAGES, is_silent};
+pub use text::{
+    ATLAS_SIDE, Atlas, Directions, FontBook, Fonts, Glyph, GlyphBitmap, Line, TextOptions, UNTRUSTED_PAGES, has_rtl,
+    is_silent,
+};
 
 pub const WHITE: Color = Color::ONE;
 pub const DEFAULT_FONT_SIZE: u16 = 16;
@@ -347,6 +350,21 @@ impl Canvas {
         color: Color,
     ) {
         self.label(font, position, text, align, width, size, color, 0, TextMode::Line)
+    }
+    /// Draw one styled span at its left edge, using the direction from [Directions::visual_runs].
+    pub fn draw_run(
+        &mut self,
+        font: Font,
+        position: Vec2,
+        text: &str,
+        size: u16,
+        color: Color,
+        outline: u16,
+        rtl: bool,
+    ) {
+        let previous = self.text_options.run_rtl.replace(rtl);
+        self.label(font, position, text, Align::Left, -1., size, color, outline, TextMode::Line);
+        self.text_options.run_rtl = previous;
     }
     pub fn draw_string_outline(
         &mut self,

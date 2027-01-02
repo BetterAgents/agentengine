@@ -64,7 +64,9 @@ mod host;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 mod hot;
 mod inspect;
+mod languages;
 mod last;
+pub use languages::{Decimal, Languages, Message, Messages};
 mod letters;
 mod library;
 mod look;
@@ -256,10 +258,11 @@ pub mod prelude {
     #[cfg(feature = "physics-flat")]
     pub use crate::physics::{Body2, Character2, Collider2, Filter2, Physics2};
     pub use crate::{
-        Bindings, Block, Blocks, Bot, Camera, Controls, Cutscene, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden,
-        Light, Look, Map, MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Opening, Page, Pages,
-        PieceDetail, Play, PostProcess, Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Sequence, Settings,
-        Sky, Sound, SoundSource, Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
+        Bindings, Block, Blocks, Bot, Camera, Controls, Cutscene, Decimal, Eye, Fades, Finish, Flash, Frame, Game,
+        Gaze, Hidden, Languages, Light, Look, Map, MapCell, MapEvent, Material, Mesh, Messages, Mood, Mouse, Music,
+        Navigation2, Opening, Page, Pages, PieceDetail, Play, PostProcess, Preference, Preferences, Rig, RigKind, Room,
+        RumbleCurve, Sequence, Settings, Sky, Sound, SoundSource, Sounds, Start, Step, Trail, Tuning, View, WalkArea,
+        WalkLink,
     };
     #[cfg(feature = "multiplayer")]
     pub use crate::{Hears, Multiplayer, net};

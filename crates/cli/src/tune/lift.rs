@@ -10,6 +10,7 @@ use syn::spanned::Spanned;
 
 mod patch;
 mod source;
+pub(crate) mod texts;
 
 const TABLE: &str = "lifted.toml";
 const MODULE: &str = "src/lifted.rs";
@@ -55,18 +56,8 @@ pub(super) fn run(context: &mut Context, words: Vec<Word>) -> Result<()> {
     let root = &context.folder;
     let (value, changes) = plan(root, &lift)?;
     let check = || {
-        let built = compile::build(context, &lift.target)?;
-        let path = built.exe.with_extension("d");
-        let deps = fs::read_to_string(&path).map_err(|e| Problem::file(&path, &e))?;
-        let inputs = crate::eager::rule(&built.root, deps.trim_end())
-            .ok_or_else(|| Problem::no("cannot read the program inputs").fix("build the game in its own folder"))?;
-        for name in changes.keys().map(String::as_str).chain([MAIN]).filter(|&file| file != TABLE && file != MODULE) {
-            if !inputs.contains(&built.root.join(name)) {
-                return Err(Problem::no(format!("{} does not build {name}", built.name))
-                    .fix("select the game's --bin and a file compiled into it"));
-            }
-        }
-        Ok(())
+        let names = changes.keys().map(String::as_str).chain([MAIN]).filter(|&file| file != TABLE && file != MODULE);
+        check_sources(context, &lift.target, names)
     };
     check()?;
     let undo = patch::apply(root, &changes, &lift.name, check)?;
@@ -83,6 +74,21 @@ pub(super) fn run(context: &mut Context, words: Vec<Word>) -> Result<()> {
         &json!({"path":path,"type":lift.kind,"value":value,"unit":lift.unit,"files":files,"undo":undo}),
         "`--all`",
     );
+    Ok(())
+}
+
+fn check_sources<'a>(context: &Context, target: &[String], names: impl Iterator<Item = &'a str>) -> Result<()> {
+    let built = compile::build(context, target)?;
+    let path = built.exe.with_extension("d");
+    let deps = fs::read_to_string(&path).map_err(|e| Problem::file(&path, &e))?;
+    let inputs = crate::eager::rule(&built.root, deps.trim_end())
+        .ok_or_else(|| Problem::no("cannot read the program inputs").fix("build the game in its own folder"))?;
+    for name in names {
+        if !inputs.contains(&built.root.join(name)) {
+            return Err(Problem::no(format!("{} does not build {name}", built.name))
+                .fix("select the game's --bin and a file compiled into it"));
+        }
+    }
     Ok(())
 }
 

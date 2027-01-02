@@ -21,6 +21,9 @@ pub struct Cutscene {
     pub elapsed: u32,
     /// Speaker and line, also visible to an agent.
     pub line: String,
+    /// The entity name stays the same in every language.
+    #[reflect(default)]
+    pub speaker: String,
     pub fade: f32,
     from: f32,
     #[reflect(memory)]
@@ -183,12 +186,13 @@ impl Cutscene {
                 if let Some(to) = beat.fade {
                     self.fade = self.from + (to - self.from) * weight as f32;
                 }
+                self.speaker.clone_from(&beat.speaker);
                 self.line = if beat.speaker.is_empty() || beat.say.is_empty() {
                     beat.say.clone()
                 } else {
                     format!("{}: {}", beat.speaker, beat.say)
                 };
-                step.told.scene_caption = Some((self.label.clone(), self.line.clone()));
+                step.told.scene_caption = Some((self.label.clone(), self.speaker.clone(), self.line.clone()));
                 step.told.scene_dark = self.fade > 0.6;
                 if !end {
                     return;
@@ -233,24 +237,19 @@ impl Cutscene {
             frame.rect(Rect2::new(Vec2::ZERO, frame.size), Color::BLACK.with_alpha(f64::from(self.fade)));
         }
         if !self.line.is_empty() {
+            let translated = frame.languages.map(|(texts, lang)| texts.subtitle(lang, &self.speaker, &self.line));
+            let line = translated.as_deref().unwrap_or(&self.line);
             let width = (frame.size.x - 48.).max(1.);
             let align = Align::Center;
             let flags = TextOptions::default().breaks;
-            let size = if frame.text_width(&self.line, 30.) > width * 2. { 24 } else { 30 };
-            let lines = frame.fonts.borrow_mut().get_multiline_string_size(
-                fonts::TEXT,
-                &self.line,
-                align,
-                width,
-                size,
-                -1,
-                flags,
-            );
+            let size = if frame.text_width(line, 30.) > width * 2. { 24 } else { 30 };
+            let lines =
+                frame.fonts.borrow_mut().get_multiline_string_size(fonts::TEXT, line, align, width, size, -1, flags);
             let height = lines.map_or(40., |v| v.y) + 24.;
             let y = frame.size.y - height - 22.;
             frame.rect(Rect2::new(Vec2::new(0., y), Vec2::new(frame.size.x, height)), Color::BLACK.with_alpha(0.8));
             let baseline = Vec2::new(24., y + 12. + f32::from(size));
-            frame.canvas.draw_multiline_string(fonts::TEXT, baseline, &self.line, align, width, size, -1, Color::WHITE);
+            frame.canvas.draw_multiline_string(fonts::TEXT, baseline, line, align, width, size, -1, Color::WHITE);
         }
     }
 }

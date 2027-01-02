@@ -677,6 +677,7 @@ impl Composer {
             post_process: screen,
             background: session.settings.background,
             preferences: wanted,
+            languages: session.settings.languages.map(|texts| (texts, session.state.game.language())),
             kept: &session.state.kept,
             grip: if matches!(who, 1..=8) { session.grip().player(who.into()) } else { session.grip() },
             cursors: session.settings.cursors,

@@ -93,7 +93,7 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | Keep settings and records | `PlayerPrefs` | `ConfigFile` | `step.keep("best", 3)`, `start.kept("best")` | `high-scores` |
 | Chance | `Random.Range` | `randf_range`, `RandomNumberGenerator` | `Random` in the state, the same game for the same seed | `random` |
 | Noise for a land | `Mathf.PerlinNoise` | `FastNoiseLite` | `terrain.seed`, `Random`, or the piece `level/plan` | `procedural-level` |
-| Languages | Localization, String Table | `tr()`, CSV | A table in a file of your own | `localised-texts` |
+| Languages | Localization, String Table | `tr()`, CSV | `Languages`, `assets/texts/*.toml`, `texts --lift` | `localised-texts` |
 | Print something | `Debug.Log` | `print` | `step.log(json!({"hits": 3}))`, read by `agentengine log` | `see-what-the-code-thinks` |
 | Find out why a key does nothing | Input Debugger, breakpoints | `print` in `_input` | `agentengine trace "press space; step 30"` | `key-does-nothing` |
 | Draw to find a mistake | `Gizmos`, `Debug.DrawLine` | Visible Collision Shapes | `step.line`, `shot --overlay physics` | `see-what-the-code-thinks` |

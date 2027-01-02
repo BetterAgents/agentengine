@@ -86,7 +86,7 @@ const COMMANDS: &[&str] = &[
     "ask", // Searches the rest of this list as well as the source.
     "new", "run", "restart", "do", "try", "check", "cook", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
-    "hook", "help", "echo", "voice", "mod", "motions", "mouths", "notes", "rounds", "promises",
+    "hook", "help", "echo", "voice", "mod", "motions", "mouths", "notes", "rounds", "promises", "texts",
 ];
 
 fn main() -> ExitCode {
@@ -446,6 +446,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             args.end()?;
             if setup { setup::run(context) } else { Err(Problem::usage("the server runs in a process of its own")) }
         }
+        "texts" => tune::texts::run(context, &mut args),
         "tune" => tune::run(context, args.left()),
         "notes" => notes::run(context, &mut args),
         name if step::NAMES.contains(&name) => {

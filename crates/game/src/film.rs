@@ -186,7 +186,7 @@ impl<G: Game> Film<G> {
     fn keep(&mut self, host: &mut Host<G>) -> Result<()> {
         // A one-tick line may fall between samples, and a new line can leave the bare picture unchanged.
         let caption = &host.session.state.told.scene_caption;
-        let label = caption.as_ref().map(|(name, _)| name);
+        let label = caption.as_ref().map(|(name, ..)| name);
         let begins = label.is_some() && self.label.as_ref() != label;
         if label != self.label.as_ref() {
             self.label = label.cloned();
@@ -196,7 +196,13 @@ impl<G: Game> Film<G> {
         if !reserve && !self.wants(host.session.tick.0) {
             return Ok(());
         }
-        let caption = caption.clone();
+        let caption = caption.as_ref().map(|(name, speaker, line)| {
+            let line = match host.session.settings.languages {
+                Some(texts) => texts.subtitle(Game::language(&host.session.state.game), speaker, line),
+                None => line.clone(),
+            };
+            (name.clone(), line)
+        });
         let dark = host.session.state.told.scene_dark;
         let session = host.session.copy()?;
         let (small, view, who) = host.look_only(|host| look(host, &self.wish, self.zoom, true))?;
@@ -499,13 +505,17 @@ fn together(
         let at = Vec2::new(x as f32 + 4., (y + h) as f32 + 19.);
         let width = w.saturating_sub(8) as f32;
         canvas.clip(Some(Rect2::new(Vec2::new(x as f32, (y + h) as f32), Vec2::new(w as f32, height_below as f32))));
+        // Film metadata begins with a signed time. Keep it in reading order even
+        // when the caption underneath belongs to a right-to-left interface.
+        let isolated = fonts.rtl().then(|| format!("\u{2066}{label}\u{2069}"));
+        let label = isolated.as_deref().unwrap_or(label);
         canvas.draw_string(OWN.body, at, label, Align::Left, width, 17, Color::rgb(0.92, 0.93, 0.95));
         if !line.is_empty() {
             canvas.draw_multiline_string(
                 OWN.body,
                 at + Vec2::new(0., 20.),
                 line,
-                Align::Left,
+                if fonts.rtl() { Align::Right } else { Align::Left },
                 width,
                 15,
                 2,

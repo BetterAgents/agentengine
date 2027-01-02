@@ -236,7 +236,11 @@ impl Ui {
             for axis in 0..2 {
                 // Some room beside it shows that there is more.
                 let edge = 28_f32.min((view.size[axis] - rect.size[axis]).max(0.) * 0.5);
-                let start = rect.position[axis] - view.position[axis] + offset[axis];
+                let start = if axis == 0 && self.area.rtl {
+                    view.end().x - rect.end().x
+                } else {
+                    rect.position[axis] - view.position[axis]
+                } + offset[axis];
                 let least = start + rect.size[axis] + edge - view.size[axis];
                 let to = memory.target[axis]
                     .max(least)
@@ -247,7 +251,10 @@ impl Ui {
                     memory.offset[axis] = to;
                 }
             }
-            let moved = Vec2::from(self.scene.nodes[k].offset) - Vec2::from(memory.offset);
+            let mut moved = Vec2::from(self.scene.nodes[k].offset) - Vec2::from(memory.offset);
+            if self.area.rtl {
+                moved.x = -moved.x;
+            }
             self.scene.nodes[k].offset = memory.offset;
             rect.position += moved;
             rect = Rect2 { position: rect.position.clamp(view.position, view.end()), ..rect };
@@ -264,10 +271,11 @@ impl Ui {
         let sideways = dir.axis() == 0;
         let by = if dir.forward() { 1 } else { -1 };
         if sideways && node.is(is::ADJUST) && self.seat.carry.is_none() {
-            return self.tell(node.id, Told::Adjust(by));
+            let reversed = self.area.rtl && node.role != Role::Canvas;
+            return self.tell(node.id, Told::Adjust(if reversed { -by } else { by }));
         }
-        if sideways && node.is(is::OPEN) && node.is(is::UNFOLDED) != dir.forward() {
-            return self.tell(node.id, Told::Adjust(by));
+        if sideways && node.is(is::OPEN) && node.is(is::UNFOLDED) != (dir.forward() != self.area.rtl) {
+            return self.tell(node.id, Told::Adjust(if self.area.rtl { -by } else { by }));
         }
         if node.role == Role::Radial {
             if self.seat.stick.is_some() {

@@ -30,8 +30,7 @@ let mut page = |ui: &mut Ui| {
     });
 };
 // For every event of the window. `true`: the interface used it, so the game must not.
-ui.input(Event::key(Key::Down));
-// Once per frame. Then tessellate `canvas` with `ui.view()`.
+ui.input(Event::key(Key::Down)); // After the frame, tessellate `canvas` with `ui.view()`.
 ui.frame(&Screen::new(1280, 720, 0.0), &mut fonts, &mut canvas, &mut page)?;
 
 // An agent plays without a picture.
@@ -77,7 +76,8 @@ assert!(ui.problems().is_empty());
 
 - The picture of a frame shows what the input before it caused: `frame` runs the description again when something was
   used. So describe from state, and change state only when a response says so. Time is `Screen::time`.
-- A widget is known by the names around it and its label. Give `id` to one whose label changes.
+- A widget is known by the names around it and its label. Give `id` to one whose label changes. `default_id` keeps any explicit ID.
+- `fonts.set_language("ar")` mirrors layout and controls. `ui.mirror(false)` keeps physical placement.
 - A page or dialog with something to use always has a focus. A dialog gives it back. What opened last lies on top.
   `hud` and widgets with `no_focus()` never take keys. `autofocus()` says where a page starts. `ui.focus("shop/buy")`
   moves the focus from code: once, also when it is called in every frame, and it waits for a widget that is not there.

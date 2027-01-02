@@ -3,9 +3,13 @@
 mod outlines;
 mod rules;
 
-use super::{ATLAS_SIDE, text::Shaped};
+use super::{
+    ATLAS_SIDE,
+    text::{Shaped, Writing},
+};
 use agentengine_core::{Fault, Result, Vec2};
 use harfrust as hr;
+use icu_properties::{CodePointMapData, props::BidiMirroringGlyph};
 use outlines::Outlines;
 use rules::{Meter, Rules};
 use skrifa::{
@@ -370,28 +374,45 @@ impl Face {
         let linear = (i64::from(units) * self.scale(size) + 32) >> 6;
         ((linear + 512) >> 10).clamp(0, i32::MAX.into()) as i32
     }
-    pub fn shape(&mut self, text: &str, size: u16, out: &mut Vec<Shaped>) {
+    pub fn shape(&mut self, text: &str, size: u16, writing: Writing, out: &mut Vec<Shaped>) {
         out.clear();
-        if self.meter.is_some() && self.shape_by_rules(text, size, out).is_none() {
+        if self.meter.is_some() && self.shape_by_rules(text, size, writing, out).is_none() {
             // The rules of the font do too much. Its letters can still stand side by side.
             self.meter = None;
             out.clear();
         }
         if self.meter.is_none() {
             out.extend(text.char_indices().map(|(cluster, ch)| {
-                let id = self.index(ch).unwrap_or(0);
+                if is_silent(ch) {
+                    return Shaped { id: 0, cluster, advance: 0, nominal: 0, x: 0, y: 0 };
+                }
+                // The exhausted shaper no longer applies Unicode rule L4.
+                let mirror = if writing.rtl {
+                    CodePointMapData::<BidiMirroringGlyph>::new()
+                        .get(ch)
+                        .mirroring_glyph
+                        .and_then(|other| self.index(other))
+                } else {
+                    None
+                };
+                let id = mirror.or_else(|| self.index(ch)).unwrap_or(0);
                 Shaped { id, cluster, advance: self.advance(id, size), nominal: self.advance(id, size), x: 0, y: 0 }
             }));
+            if writing.rtl {
+                out.reverse();
+            }
         }
     }
     /// `None` if that takes more than the budget of the font.
-    fn shape_by_rules(&mut self, text: &str, size: u16, out: &mut Vec<Shaped>) -> Option<()> {
+    fn shape_by_rules(&mut self, text: &str, size: u16, writing: Writing, out: &mut Vec<Shaped>) -> Option<()> {
         let meter = self.meter.clone()?;
         let count = text.chars().count();
         self.rules = self.rules.saturating_add(RUN + CHARACTER * count as i64).min(RULES + CHARACTER * count as i64);
         self.buffer.clear();
         self.buffer.push_str(text);
         self.buffer.set_language(self.language.clone());
+        self.buffer.set_direction(if writing.rtl { hr::Direction::RightToLeft } else { hr::Direction::LeftToRight });
+        self.buffer.set_script(writing.script);
         self.buffer.guess_segment_properties();
         let (script, direction) = (self.buffer.script(), self.buffer.direction());
         let key = hr::ShapePlanKey::new(&self.font, script, direction).language(self.language.as_ref());

@@ -59,6 +59,7 @@ Steps, alone as commands or in a SCRIPT:
   save [NAME], load [NAME], back 5s     keep the whole state, go back to it, or by 5 seconds
   bot 10s [--skill NAME]             a bot plays on from here and tells what happened: film { bot 10s }
   tune [PATH]                        a panel with sliders in the window, for a person who tries out values
+  texts [--lift]                     missing and unused translations, or lift UI strings from Rust
   tune --lift FILE:LINE NAME:TYPE        move a Rust number to a live table (help tune)
   tune PATH VALUE, --save, --changes     the same without a hand; it writes files, and `set` does not
   player [PATH VALUE]                volume, keys and progress of the player, which are in no saved game
@@ -721,6 +722,20 @@ ask WORDS [--bytes N] | ask --page FILE.md[#section]
     ("save", "\
 save [NAME] | load [NAME]
   The whole state in .x/saves/NAME.state (`quick` without a name), or in a file when NAME is a path."),
+    ("texts", "\
+texts                         report missing and unused keys in assets/texts/*.toml
+  Reads literal keys of text, format, plural and render calls in src and $key in line calls, sequences and dialogues.
+  $key starts with a letter or _, then letters, digits, _-. A literal dollar is $$. Optional speaker.NAME
+  is used when that speaker appears. The search sees Rust expressions in format! and similar macros.
+  A computed key or one inside custom macro syntax may look unused. This command removes nothing.
+texts --lift [--bin NAME]     start localization (i18n) with an English table and a reversible source edit
+  In src/state.rs or src/main.rs, move literal widget labels in Game::ui and plain text in Game::draw
+  to assets/texts/en.toml. Keep widget paths and any Game::language. The table must be new.
+  Includes same-file methods on the game taking &mut Ui or &mut Frame. Reports lines left by hand,
+  including format!, rich text, units, table headers and tab, radial and dropdown options.
+  Lists Ui and Frame helpers in other src files for review without changing them.
+  The game builds before and after the change.
+  Add other languages beside en and register their tables in TEXTS. See agentengine recipes localised-texts."),
     ("tune", "\
 tune --lift src/state.rs:97 gravity:f32 [--unit m/s²]      move a Rust number to lifted.toml (standalone)
   Add :COLUMN if several numbers share a line. Repeat --lift for equal values. Use a private const or

@@ -21,6 +21,13 @@ impl Ui {
         self.next.name = Some(start..self.scene.text.len() as u32);
         self
     }
+    /// Keep a widget's path when translating its label, unless it already has an explicit [id](Self::id).
+    pub fn default_id(&mut self, name: impl Display) -> &mut Self {
+        if self.next.name.is_none() {
+            self.id(name);
+        }
+        self
+    }
     /// Whatever is usual for the widget: a [`modal`](Self::modal) is 340 to 560 wide only as long as nobody says more.
     pub fn width(&mut self, width: impl Into<Length>) -> &mut Self {
         self.next.size[0] = Some(width.into());

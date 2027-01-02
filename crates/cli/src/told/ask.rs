@@ -54,6 +54,7 @@ impl Search {
             "res" if time => Some("Step tick"),
             "timeline" if raw.to_lowercase().contains("unity") => Some("cut-scene"),
             "sequencer" | "animationplayer" => Some("cut-scene"),
+            "i18n" | "localization" | "localisation" => Some("localised-texts"),
             "label" if raw.to_lowercase().contains("godot") => Some("Ui label"),
             "prefab" if raw.to_lowercase().contains("unity") => Some("prefab"),
             "rigidbody.addforce" => Some("Physics push"),

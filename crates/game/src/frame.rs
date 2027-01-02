@@ -151,6 +151,7 @@ pub struct Frame<'a> {
     pub background: Color,
     /// How the player wants it, with what the game says itself: `frame.preferences.shake` for a shake of your own.
     pub preferences: Preferences,
+    pub(crate) languages: Option<(&'static crate::Languages, &'a str)>,
     pub(crate) kept: &'a Kept,
     pub(crate) grip: Grip,
     /// Those of the [`settings`](crate::Settings::cursors), or others for this picture, such as larger ones for a player

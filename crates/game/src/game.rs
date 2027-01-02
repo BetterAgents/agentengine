@@ -146,7 +146,7 @@ pub trait Game: Reflect + Clone + 'static {
     /// writes in its own way, and this chooses the shape. It also chooses the fonts of `[fonts.languages.ja]` in the
     /// [theme](Settings::theme), and the font of the computer for letters that none of the game has. The first such letter
     /// takes as long as a picture, and `agentengine critic` names them. It is for everything over the picture: a `text2`
-    /// in the world has its own `font`. It translates nothing.
+    /// in the world has its own `font`. Use [crate::Languages] for translations.
     /// Empty: whatever the fonts have by themselves, and for other letters what the computer of the player prefers.
     fn language(&self) -> &str {
         ""
@@ -378,6 +378,8 @@ pub struct Settings {
     pub bindings: Bindings,
     /// They are read again when their files change. Paths count from the folder of the game.
     pub tables: Vec<&'static dyn Reload>,
+    /// Set by [crate::Languages::register] for cutscene subtitles and film.
+    pub languages: Option<&'static crate::Languages>,
     /// Behind a flat game.
     pub background: Color,
     /// The names that the game asks for with [`Frame::overlay`], so that agents can find them.
@@ -439,6 +441,7 @@ impl Settings {
             canvas: [1600., 900.],
             bindings: Bindings::default(),
             tables: Vec::new(),
+            languages: None,
             background: Color::rgb(0.09, 0.1, 0.12),
             overlays: Vec::new(),
             fine: true,
@@ -820,7 +823,7 @@ pub(crate) struct Told {
     pub log: Vec<Value>,
     pub marks: Marks,
     /// Beat label and line for the film strip.
-    pub scene_caption: Option<(String, String)>,
+    pub scene_caption: Option<(String, String, String)>,
     pub scene_dark: bool,
     /// The figures have moved in this tick already.
     pub animated: bool,

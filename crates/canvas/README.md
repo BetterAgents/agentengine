@@ -63,10 +63,10 @@ HarfBuzz preserves kerning and ligatures. Nominal advances use FreeType's
 16.16 to 26.6 rounding. The vendored FreeType 2.14.3 builds the HarfBuzz
 auto-hinter bridge. Gray outlines use light hinting and no embedded bitmaps.
 Use `glyph_bitmap` for coverage, offset and advance. Shaping, measuring and
-breaking share a 2,048-entry LRU. Strings over 4,096 bytes bypass it, or over
-16,384 in a font of a mod.
-The layout targets horizontal Latin and Greek. It preserves RTL cluster
-ranges but lacks full bidi layout, vertical writing and justification.
+breaking share a 2,048-entry LRU (4,096 bytes a key, 16,384 for mods).
+Horizontal text follows Unicode bidi per line. The language sets the paragraph
+direction. Without a language, the first strong character decides.
+`shape` returns glyphs from left to right with byte offsets and `rtl` per cluster.
 
 Call `warm(font, sizes, characters, scale, budget)` until fewer than budget
 entries were added. This includes four horizontal variants up to 16 px and
