@@ -365,51 +365,56 @@ pub fn tell(world: &mut World, figures: &agentengine_animation::Library) {
 /// Let figures swim, climb and hang as the character does that they belong to. Everything about it is in [`Agile`], so the
 /// picture says nothing that the physics does not know.
 pub fn traverse(world: &mut World) {
-    if world.first::<Agile>().is_none() {
-        return;
-    }
+    let some = world.first::<Agile>().is_some();
     let mut news = Vec::new();
     for (entity, animator) in world.all::<Animator>() {
-        let Some(body) = [Some(entity), world.parent(entity)].into_iter().flatten().find(|e| world.has::<Agile>(*e))
-        else {
-            continue;
-        };
-        let (Some(agile), Some(character)) = (world.get::<Agile>(body), world.get::<Character>(body)) else { continue };
-        if animator.paused > 0 || agile.mode == Mode::Free && animator.traversal.is_none() {
+        let old = animator.traversal.as_deref();
+        let was = old.is_some_and(|old| old.by_physics);
+        if animator.paused > 0 || !some && !was {
             continue;
         }
-        let on = agile.on.filter(|on| world.contains(*on)).map(|on| world.global(on));
-        let (mut gone, mut above) = (agile.gone, 0.);
-        if let (Mode::Ladder, Some(on)) = (agile.mode, &on) {
-            // The rungs belong to the ladder, so its foot counts.
-            let size = on.basis.column(1).length() as f32;
-            gone.x = agile.hold.y * size;
-            above = agile.on.and_then(|on| world.get::<Ladder>(on)).map_or(0., |ladder| ladder.size.y * size - gone.x);
+        // It may have lost what it needs for that. What the game itself has written stays.
+        let Some(now) = moment(world, entity).or_else(|| was.then(Moment::default)) else { continue };
+        if now.motion != Motion::Free || old.is_some() {
+            news.push((entity, Traversal::next(old, now, Tick::DT)));
         }
-        let now = Moment {
-            motion: match agile.mode {
-                Mode::Free => Motion::Free,
-                Mode::Swim => Motion::Swim,
-                Mode::Dive => Motion::Dive,
-                Mode::Ladder => Motion::Ladder,
-                Mode::Wall => Motion::Climb,
-                Mode::Hang => Motion::Hang,
-                Mode::PullUp => Motion::PullUp,
-                Mode::Vault => Motion::Vault,
-            },
-            hold: on.map_or(agile.hold, |on| on * agile.hold),
-            away: agile.away,
-            gone,
-            above,
-            velocity: character.velocity,
-        };
-        news.push((entity, Traversal::next(animator.traversal, now, Tick::DT)));
     }
     for (entity, traversal) in news {
         if let Some(animator) = world.get_mut::<Animator>(entity) {
-            animator.traversal = traversal;
+            animator.traversal = traversal.map(|traversal| Box::new(Traversal { by_physics: true, ..traversal }));
         }
     }
+}
+
+/// What the character of a figure does, if it can do more than walk.
+pub fn moment(world: &World, figure: Entity) -> Option<Moment> {
+    let body = [Some(figure), world.parent(figure)].into_iter().flatten().find(|e| world.has::<Agile>(*e))?;
+    let (agile, character) = (world.get::<Agile>(body)?, world.get::<Character>(body)?);
+    let on = agile.on.filter(|on| world.contains(*on)).map(|on| world.global(on));
+    let (mut gone, mut above) = (agile.gone, 0.);
+    if let (Mode::Ladder, Some(on)) = (agile.mode, &on) {
+        // The rungs belong to the ladder, so its foot counts.
+        let size = on.basis.column(1).length() as f32;
+        gone.x = agile.hold.y * size;
+        above = agile.on.and_then(|on| world.get::<Ladder>(on)).map_or(0., |ladder| ladder.size.y * size - gone.x);
+    }
+    Some(Moment {
+        motion: match agile.mode {
+            Mode::Free => Motion::Free,
+            Mode::Swim => Motion::Swim,
+            Mode::Dive => Motion::Dive,
+            Mode::Ladder => Motion::Ladder,
+            Mode::Wall => Motion::Climb,
+            Mode::Hang => Motion::Hang,
+            Mode::PullUp => Motion::PullUp,
+            Mode::Vault => Motion::Vault,
+        },
+        hold: on.map_or(agile.hold, |on| on * agile.hold),
+        away: agile.away,
+        gone,
+        above,
+        velocity: character.velocity,
+    })
 }
 
 /// What each figure on a character wants, for the states that go by recordings: the way it is asked to walk, and how
@@ -639,6 +644,23 @@ fn who_climbs_looks_at_the_wall_and_a_freeze_holds_it_there() {
     world.get_mut::<Animator>(hero).unwrap().paused = 0;
     go(&mut world, 30);
     assert!(high(&world) > before + 0.5);
+}
+
+#[test]
+fn who_is_not_agile_any_more_lets_its_figure_go() {
+    let mut world = World::new();
+    let (hero, other) = (world.spawn("hero"), world.spawn("other"));
+    let agile = Agile { mode: Mode::Swim, ..Agile::default() };
+    world.with(hero, Character::default()).with(hero, agile).with(hero, Animator::default());
+    // A game can have its own way to climb.
+    let own = Traversal { now: Moment { motion: Motion::Hang, ..Moment::default() }, ..Traversal::default() };
+    world.with(other, Animator { traversal: Some(Box::new(own)), ..Animator::default() });
+    (0..30).for_each(|_| traverse(&mut world));
+    let shows = |world: &World, who| world.get::<Animator>(who).unwrap().traversal.as_deref().copied();
+    assert_eq!(shows(&world, hero).unwrap().now.motion, Motion::Swim);
+    world.remove::<Agile>(hero);
+    (0..30).for_each(|_| traverse(&mut world));
+    assert_eq!((shows(&world, hero), shows(&world, other)), (None, Some(own)));
 }
 
 #[test]

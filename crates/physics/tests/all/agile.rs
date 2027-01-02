@@ -46,6 +46,13 @@ fn until(scene: &mut Scene, hero: Entity, wanted: Mode, most: usize) {
     }
     panic!("never {wanted:?} but {seen:?}, at {:?}", scene.place(hero));
 }
+/// Until it is that far ahead.
+fn until_near(scene: &mut Scene, hero: Entity, z: f32) {
+    (0..90).find(|_| {
+        scene.run(1);
+        scene.place(hero).z <= z
+    });
+}
 /// Deep water with its surface at 0 for z below 0, down to `bed`.
 fn lake(bed: f32, flow: Vec3) -> impl Fn(&World, Vec3) -> Option<Pool> {
     move |_, at| (at.z < 0. && at.y <= 0. && at.y >= bed).then_some(Pool { height: 0., flow })
@@ -560,8 +567,10 @@ fn a_ladder_is_not_climbed_through_a_wall_and_needs_no_ledges() {
         // And from above.
         *behind.world.get_mut(hero).unwrap() = at(0., 4., -3.);
         walk(&mut behind, hero, -AHEAD);
-        behind.run(120);
-        assert_eq!(mode(&behind, hero), Mode::Free, "{z}");
+        for _ in 0..120 {
+            behind.run(1);
+            assert_eq!(mode(&behind, hero), Mode::Free, "{z}");
+        }
     }
     let (mut free, hero) = scene(None);
     until(&mut free, hero, Mode::Ladder, 60);
@@ -569,6 +578,50 @@ fn a_ladder_is_not_climbed_through_a_wall_and_needs_no_ledges() {
     until(&mut free, hero, Mode::Free, 120);
     free.run(10);
     near(free.place(hero).y, 4., 0.03);
+}
+
+#[test]
+fn who_pulls_itself_up_lets_go_of_what_is_forbidden_meanwhile() {
+    let mut scene = Scene::with_floor();
+    let shelf = shelf(&mut scene);
+    let hero = hero(&mut scene, 0., 0., -1.);
+    hang(&mut scene, hero);
+    walk(&mut scene, hero, AHEAD);
+    until(&mut scene, hero, Mode::PullUp, 60);
+    scene.world.insert(shelf, Climbable { wall: false, ledge: false });
+    scene.run(1);
+    assert_eq!(mode(&scene, hero), Mode::Free);
+}
+
+#[test]
+fn a_board_is_vaulted_and_held_like_everything_else() {
+    for thick in [0.3, 0.05, 0.02] {
+        for from in 0..12 {
+            let mut scene = Scene::with_floor();
+            block(&mut scene, "fence", [0., 0.5, -3. - thick * 0.5], [4., 1., thick]);
+            let hero = hero(&mut scene, 0., 0., -1.7 - 0.01 * from as f32);
+            walk(&mut scene, hero, AHEAD);
+            scene.run(3);
+            until_near(&mut scene, hero, -2.5);
+            jump(&mut scene, hero);
+            until(&mut scene, hero, Mode::Vault, 3);
+            until(&mut scene, hero, Mode::Free, 60);
+            assert!(scene.place(hero).z < -3.2, "{thick} {from}: {:?}", scene.place(hero));
+        }
+    }
+}
+
+#[test]
+fn who_wades_climbs_a_wall() {
+    let mut scene = Scene::new();
+    block(&mut scene, "bed", [0., -0.6, 0.], [20., 1., 20.]);
+    let cliff = block(&mut scene, "cliff", [0., 5., -4.], [6., 12., 4.]);
+    scene.world.insert(cliff, Climbable::default());
+    let hero = hero(&mut scene, 0., -0.1, -1.);
+    let water = lake(-5., Vec3::ZERO);
+    walk(&mut scene, hero, AHEAD);
+    swim(&mut scene, &water, 90);
+    assert_eq!(mode(&scene, hero), Mode::Wall);
 }
 
 #[test]
@@ -650,6 +703,16 @@ fn numbers_out_of_the_world_stay_numbers() {
         swim(&mut scene, &water, 30);
         let agile = scene.world.get::<Agile>(hero).unwrap();
         assert!(agile.gone.is_finite() && agile.depth.is_finite(), "{agile:?}");
+        assert!(scene.place(hero).is_finite());
+
+        let mut scene = Scene::with_floor();
+        let ladder = scene.world.spawn("ladder");
+        scene.world.with(ladder, at(0., 0., -1.)).with(ladder, Ladder::default());
+        let hero = self::hero(&mut scene, 0., 0., -0.5);
+        scene.world.get_mut::<Agile>(hero).unwrap().climb_speed = huge;
+        walk(&mut scene, hero, AHEAD);
+        until(&mut scene, hero, Mode::Ladder, 10);
+        scene.run(20);
         assert!(scene.place(hero).is_finite());
     }
     let (physics, _) = load_with::<Physics>(b"{\"unit\": -1}", Reader::tolerant()).unwrap();

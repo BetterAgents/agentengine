@@ -71,7 +71,7 @@ pub struct Animator {
     pub tallest: Option<f64>,
     /// What it does in water, on a ladder, a wall or a ledge. Written by what moves it, over all states of the graph.
     #[reflect(added, memory)]
-    pub traversal: Option<crate::Traversal>,
+    pub traversal: Option<Box<crate::Traversal>>,
     /// Why it does not do what it should, or empty.
     #[reflect(transient)]
     pub problem: String,

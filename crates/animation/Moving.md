@@ -81,8 +81,8 @@ because the legs move in another order: give each a state of its own and let tra
 
 Who swims, climbs, hangs, pulls itself up or vaults needs no clip for it. `animator.traversal` says what it holds and how
 far it has got, and arms and legs are bent to where its hands and feet are: on the rungs, at the edge, in the stroke. A game
-with [`agile`](../physics/README.md) characters gets that by itself, every other one writes `Traversal::next(old, now,
-seconds)` into it. It needs a figure with the bones of a person, of any size and `build`, and lies above all states of the
+with [`agile`](../physics/README.md) characters gets that by itself, every other one writes
+`Traversal::next(animator.traversal.as_deref(), now, seconds).map(Box::new)` into it. It needs a figure with the bones of a person, of any size and `build`, and lies above all states of the
 graph, below looks, `reach` and grips. Rungs are 0.3 m apart, the first one 0.3 m above the foot of the ladder.
 
 A state or a clip with the name `swim`, `dive`, `ladder`, `climb`, `hang`, `pull_up` or `vault` takes its place. `ladder` and

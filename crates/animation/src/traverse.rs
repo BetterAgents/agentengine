@@ -70,10 +70,14 @@ pub struct Traversal {
     pub now: Moment,
     /// What fades away.
     pub before: Moment,
+    /// Seconds that it had taken when the change came.
+    pub lasted: f64,
     /// Seconds since the change.
     pub since: f64,
     /// Seconds in all, for strokes and breath. Nothing of that goes on while the figure stands frozen.
     pub time: f64,
+    /// `step.physics` has written it, so it ends when the character is no longer `agile`.
+    pub by_physics: bool,
 }
 
 /// Seconds from one motion to the next.
@@ -81,14 +85,14 @@ const CHANGE: f64 = 0.22;
 
 impl Traversal {
     /// Take the moment of a new step. Gives `None` when there is nothing to see any more.
-    pub fn next(old: Option<Self>, now: Moment, seconds: f64) -> Option<Self> {
-        let Some(mut own) = old else {
+    pub fn next(old: Option<&Self>, now: Moment, seconds: f64) -> Option<Self> {
+        let Some(mut own) = old.copied() else {
             return (now.motion != Motion::Free).then_some(Self { now, ..Self::default() });
         };
         own.since += seconds;
         own.time += seconds;
         if own.now.motion != now.motion {
-            (own.before, own.since) = (own.now, 0.);
+            (own.before, own.lasted, own.since) = (own.now, own.since, 0.);
         }
         own.now = now;
         (now.motion != Motion::Free || own.since < CHANGE).then_some(own)
@@ -245,11 +249,11 @@ pub(crate) fn apply(
     fit(&mut rest);
     let rest = &rest;
     let time = traversal.time;
-    let shape = |moment: &Moment| -> Option<Pose> {
+    let shape = |moment: &Moment, since: f64| -> Option<Pose> {
         if moment.motion == Motion::Free {
             return None;
         }
-        if let Some(mut pose) = clip(machine, moment, traversal.since, parameters) {
+        if let Some(mut pose) = clip(machine, moment, since, parameters) {
             fit(&mut pose);
             return Some(pose);
         }
@@ -277,8 +281,8 @@ pub(crate) fn apply(
         }
         Some(pose)
     };
-    let from = shape(&traversal.before);
-    let to = shape(&traversal.now);
+    let from = shape(&traversal.before, traversal.lasted + traversal.since);
+    let to = shape(&traversal.now, traversal.since);
     let part = ease((traversal.since / CHANGE) as f32);
     match (from, to) {
         (None, None) => {}
@@ -527,7 +531,7 @@ mod tests {
         let mut world = World::new();
         let hero = world.spawn("hero");
         let traversal = Traversal { now: moment, since: 1., ..Traversal::default() };
-        let animator = Animator { traversal: Some(traversal), ..Animator::playing("mannequin", "idle") };
+        let animator = Animator { traversal: Some(traversal.into()), ..Animator::playing("mannequin", "idle") };
         world.with(hero, Transform::default()).with(hero, animator);
         let library = Library::with_mannequin();
         animate(&mut world, &library, 1. / 60.);
@@ -576,12 +580,12 @@ mod tests {
         assert_eq!(Traversal::next(None, Moment::default(), 0.1), None);
         let mut own = Traversal::next(None, up, 0.1);
         assert_eq!(own.unwrap().since, 0.);
-        own = Traversal::next(own, Moment::default(), 0.1);
+        own = Traversal::next(own.as_ref(), Moment::default(), 0.1);
         assert_eq!(own.unwrap().before.motion, Motion::Climb);
-        own = Traversal::next(own, Moment::default(), 0.1);
-        own = Traversal::next(own, Moment::default(), 0.1);
+        own = Traversal::next(own.as_ref(), Moment::default(), 0.1);
+        own = Traversal::next(own.as_ref(), Moment::default(), 0.1);
         assert!(own.is_some());
-        assert_eq!(Traversal::next(own, Moment::default(), 0.1), None);
+        assert_eq!(Traversal::next(own.as_ref(), Moment::default(), 0.1), None);
     }
 
     #[test]
@@ -595,6 +599,24 @@ mod tests {
         library.add("mannequin", &model);
         let own = library.bone(&world, hero, "hand.r").unwrap().origin;
         assert!((own - plain).length() > 0.05, "{own:?} {plain:?}");
+    }
+
+    #[test]
+    fn a_clip_that_has_ended_fades_from_its_end() {
+        let mut model = mannequin().clone();
+        model.animations.iter_mut().find(|clip| clip.name == "walk").unwrap().name = "pull_up".into();
+        let up = Moment { motion: Motion::PullUp, ..Moment::default() };
+        let (mut library, mut world, hero) = scene(up);
+        library.add("mannequin", &model);
+        let mut foot = |traversal: Traversal| {
+            world.get_mut::<Animator>(hero).unwrap().traversal = Some(traversal.into());
+            library.bone(&world, hero, "foot.l").unwrap().origin
+        };
+        let last = Traversal { now: up, since: 0.4, ..Traversal::default() };
+        let next = Traversal::next(Some(&last), Moment::default(), 1. / 60.).unwrap();
+        let (last, next, first) = (foot(last), foot(next), foot(Traversal { now: up, ..Traversal::default() }));
+        assert!(last.distance_to(first) > 0.1, "{last:?} {first:?}");
+        assert!(last.distance_to(next) < 0.06, "{last:?} {next:?}");
     }
 
     #[test]
