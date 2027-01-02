@@ -15,6 +15,8 @@ pub struct Context {
     pub most: usize,
     /// Which game is meant, by its name or its process.
     pub game: Option<String>,
+    /// Who calls, if that is not a shell: several clients of `mcp` can work at the same game.
+    pub by: String,
     /// Where to look for games, and what to build.
     pub folder: PathBuf,
     /// When the call has to come to an end.
@@ -65,6 +67,7 @@ impl Context {
             json: false,
             most: LINES,
             game: None,
+            by: String::new(),
             folder,
             until: Instant::now() + timeout.unwrap_or(patience),
             timeout,
@@ -86,6 +89,7 @@ impl Context {
         part.waits = self.waits;
         part.works = self.works;
         part.game.clone_from(&self.game);
+        part.by.clone_from(&self.by);
         part
     }
 

@@ -472,6 +472,9 @@ impl Hold {
 pub(crate) struct Asks {
     pub unknown: BTreeSet<String>,
     pub rebind: Vec<(String, Vec<String>)>,
+    /// Keys that it has asked for by what they are, without an action.
+    #[cfg(not(feature = "packaged"))]
+    pub direct: Vec<Source>,
     /// Somebody wants to know what the game looks at in this state.
     pub heard: Option<Heard>,
 }
@@ -559,6 +562,11 @@ pub struct Controls {
     /// Of a split screen. Then the eye and the flat world are those of the first view.
     pub(crate) views: Vec<crate::picture::split::Window>,
     pub(crate) asks: Shared<Asks>,
+    /// The commands of this tick lie beside these hands, as those of a recording. So nobody asks what the hands send.
+    pub(crate) given: bool,
+    /// The game asks for these without an action.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) direct: BTreeSet<Source>,
     /// What the game does not hear of, for somebody who asks why. Mostly nothing, and these hands are copied in every tick.
     #[cfg(not(feature = "packaged"))]
     pub(crate) aside: Option<Box<acts::Aside>>,
@@ -599,6 +607,9 @@ impl Controls {
             flat: None,
             views: Vec::new(),
             asks: Shared::default(),
+            given: false,
+            #[cfg(not(feature = "packaged"))]
+            direct: BTreeSet::new(),
             #[cfg(not(feature = "packaged"))]
             aside: None,
         })
@@ -638,7 +649,13 @@ impl Controls {
         match self.parsed.actions.get(action) {
             Some(sources) => sources.iter().any(|source| is(*source)),
             None => match Source::find(action) {
-                Some(source) => is(source),
+                Some(source) => {
+                    #[cfg(not(feature = "packaged"))]
+                    if !self.direct.contains(&source) {
+                        self.asks.get().direct.push(source);
+                    }
+                    is(source)
+                }
                 None => {
                     self.asks.get().unknown.insert(action.into());
                     false
@@ -851,6 +868,7 @@ impl Controls {
         self.turned = std::mem::take(&mut self.motion);
         (self.wheel, self.last) = (Vec2::ZERO, None);
         self.text.clear();
+        self.given = false;
         self.places.get().end_tick();
         #[cfg(not(feature = "packaged"))]
         {
@@ -932,6 +950,10 @@ impl Controls {
     pub(crate) fn uses(&self, code: u32) -> bool {
         let key = Source::Key(code);
         let pairs = self.parsed.axes.values().flatten();
+        #[cfg(not(feature = "packaged"))]
+        if self.direct.contains(&key) {
+            return true;
+        }
         self.parsed.actions.values().flatten().any(|source| *source == key)
             || pairs.into_iter().any(|range| matches!(range, Range::Pair(a, b) if [a, b].contains(&&Some(key))))
     }
@@ -1218,6 +1240,32 @@ impl Controls {
         }
         all
     }
+    /// The same for somebody who looks for a mistake: also what went down and up again within the tick, and a stick that
+    /// is pushed too little to count.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn touched(&self) -> BTreeMap<String, f64> {
+        let mut all = self.fingers();
+        all.extend(self.pressed.iter().map(|source| (self.name_of_source(*source), 1.)));
+        for (n, pad) in &self.pads {
+            for (name, axis, _) in STICKS {
+                let value = pad.sticks[usize::from(*axis)];
+                if value.abs() > 0.05 {
+                    all.entry(format!("{}pad {name}", self.by(*n))).or_insert(value);
+                }
+            }
+        }
+        all
+    }
+    /// Whether these hands still tell of everything that went down in the others.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn tell_of(&self, others: &Self) -> bool {
+        others.pressed.iter().all(|source| self.pressed.contains(source))
+    }
+    /// How far the mouse went before this tick.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn moved(&self) -> Vec2 {
+        self.motion
+    }
     /// With the player who holds it, if that is a gamepad.
     pub(crate) fn name_of_source(&self, source: Source) -> String {
         source.pad().map(|pad| self.by(pad)).unwrap_or_default() + &source.name()
@@ -1232,6 +1280,15 @@ impl Controls {
         let all = self.bindings.actions.iter().chain(&self.bindings.axes);
         let names: Vec<&str> = all.filter(|(_, sources)| has(sources)).map(|(name, _)| name.as_str()).collect();
         if names.is_empty() { by + finger } else { format!("{by}{} ({finger})", names.join(", ")) }
+    }
+    /// Which way a key of an axis goes: -1 or 1. `None` for one that belongs to no axis, or is a stick.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn way(&self, finger: &str) -> Option<i8> {
+        let (_, finger) = self.whose(finger);
+        let is = |one: &str| one == finger || Source::find(one).is_some_and(|source| source.name() == finger);
+        let pairs = self.bindings.axes.values().flatten().filter_map(|one| one.split_once('/'));
+        let mut ways = pairs.filter_map(|(back, on)| is(back).then_some(-1).or(is(on).then_some(1)));
+        ways.next()
     }
     /// How far the mouse has moved since the last tick, or in it.
     pub(crate) fn turning(&self) -> bool {

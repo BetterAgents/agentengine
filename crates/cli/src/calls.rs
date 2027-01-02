@@ -46,6 +46,8 @@ fn is_long(command: &str, words: &[Word]) -> bool {
                 || words.iter().any(|w| w.text.starts_with("--clean=")))
         }
         "record" => has("--again"),
+        // It builds the game and goes to the moment of that one.
+        "notes" => !asks && !has("--done") && words.first().is_some_and(|word| word.text.parse::<u32>().is_ok()),
         _ => false,
     }
 }
@@ -115,6 +117,11 @@ pub fn begin(context: &Context, folder: &Path, command: &str) -> Result<()> {
 /// `wait`: for the end of what goes on here. Only a call that started a game gives MCP one to close.
 pub fn wait(context: &mut Context) -> Result<bool> {
     let mut calls = Call::all(&context.folder);
+    // Somebody else can wait for theirs here.
+    let is_own = |call: &Call| call.read()["by"].as_str().unwrap_or_default() == context.by;
+    if calls.iter().any(is_own) {
+        calls.retain(is_own);
+    }
     // The newest of those that still work, or else the newest.
     let at = calls.iter().rposition(Call::works).or(calls.len().checked_sub(1));
     let Some(call) = at.map(|at| calls.swap_remove(at)) else {
@@ -149,7 +156,8 @@ impl Call {
         let words: Vec<Value> = words.iter().map(|word| json!([word.text, word.quoted])).collect();
         let most = (context.most != usize::MAX).then_some(context.most);
         let value = json!({"command": command, "words": words, "folder": context.folder, "json": context.json,
-            "most": most, "game": context.game, "timeout": context.timeout.map(|time| time.as_secs_f64())});
+            "most": most, "game": context.game, "by": context.by,
+            "timeout": context.timeout.map(|time| time.as_secs_f64())});
         let file = folder.join("call.json");
         fs::write(&file, value.to_string()).map_err(|e| Problem::file(&file, &e))?;
         Ok(Self { folder })
@@ -468,6 +476,7 @@ pub fn work(folder: PathBuf) -> ExitCode {
     (context.waits, context.works, context.json) = (true, true, call["json"] == true);
     context.most = call["most"].as_u64().map_or(usize::MAX, |most| most as usize);
     context.game = call["game"].as_str().map(str::to_owned);
+    context.by = call["by"].as_str().unwrap_or_default().to_owned();
     let (watched, cancelled) = (folder.clone(), context.cancelled.clone());
     std::thread::spawn(move || Call::watch(watched, cancelled));
     let words = call["words"].as_array().into_iter().flatten();

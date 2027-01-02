@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A game that nobody talks to for so long ends by itself.
-const KEEP: Duration = Duration::from_secs(15 * 60);
+pub const KEEP: Duration = Duration::from_secs(15 * 60);
 /// A person can play in a window without anybody talking to it.
 const KEEP_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
 /// Seconds after which a game for a moment ends when this process could not end it.
@@ -46,6 +46,8 @@ pub struct Start {
     pub keep: u64,
     /// Leave another game of the same name alone.
     pub beside: bool,
+    /// The number of the note whose moment it shows, or 0.
+    pub note: u32,
 }
 
 impl Start {
@@ -78,7 +80,7 @@ impl Start {
         for option in ["--seed", "--scene", "--state", "--speed", "--player"] {
             words.extend(args.text(option)?.into_iter().flat_map(|value| [option.to_owned(), value]));
         }
-        Ok(Self { build, args: words, window, keep, beside })
+        Ok(Self { build, args: words, window, keep, beside, note: 0 })
     }
     /// In a window, as somebody wants it who plays.
     pub fn for_a_person() -> Self {
@@ -115,7 +117,9 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
     let mut game = launch(context, &built, &start, &[]).map_err(stays)?;
     let (ours, others): (Vec<Game>, Vec<Game>) = old.into_iter().partition(|game| game.record.is_some());
     // A long game that somebody has put aside is not in the way of the next look at another one.
-    let is_beside = |game: &Game| game.record.as_ref().is_some_and(|record| record.beside);
+    // A client has one game, so a new one takes the place of that of its note.
+    let is_own = |record: &Record| !context.by.is_empty() && record.is_note_of(&context.by);
+    let is_beside = |game: &Game| game.record.as_ref().is_some_and(|record| record.beside && !is_own(record));
     let (beside, ours): (Vec<Game>, Vec<Game>) = ours.into_iter().partition(is_beside);
     let mut note = without_mods(&game);
     for old in ours {
@@ -150,6 +154,13 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
         crate::eager::begin(&game, &built.exe);
     }
     Ok(game)
+}
+
+/// Build and start it next to all others, and leave it to the caller to tell about it.
+pub fn quietly(context: &mut Context, start: &Start) -> Result<Game> {
+    let built = compile::build(context, &start.build)?;
+    context.is_built();
+    launch(context, &built, start, &[])
 }
 
 /// Games of the same program in the same folder.
@@ -217,6 +228,11 @@ fn greet(
         "name": game.title(), "pid": pid, "tick": tick, "held": held, "window": start.window,
         "warnings": built.warnings, "keep": start.keep, "root": game.root,
     });
+    let text = if start.window {
+        text + "\nwhoever plays can say what is wrong there (F7): `agentengine notes --wait` waits for it"
+    } else {
+        text
+    };
     if !note.is_empty() {
         value["notes"] = note.trim().into();
     }
@@ -239,6 +255,10 @@ fn launch(context: &Context, built: &Built, start: &Start, once: &[String]) -> R
     let program = own_copy(built)?;
     let mut command = Command::new(&program.path);
     command.args(&start.args).args(once).arg("--root").arg(root).current_dir(root);
+    command.env(agentengine_remote::BUILT, json!(start.build).to_string());
+    if start.note > 0 {
+        command.env(agentengine_remote::NOTE, start.note.to_string());
+    }
     process::detach(&mut command);
     let mut child = spawn(&mut command, &log, start.keep)?;
     let record = Record {
@@ -251,6 +271,8 @@ fn launch(context: &Context, built: &Built, start: &Start, once: &[String]) -> R
         keep: start.keep,
         starter: std::process::id(),
         beside: start.beside,
+        note: start.note,
+        by: if start.note > 0 { context.by.clone() } else { String::new() },
     };
     // The rest of `program` protects the copy until this record is there. Cleanup can then rely on it.
     let game = record.write(root).and_then(|()| wait(context, &mut child, root, &record));
@@ -448,11 +470,13 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
         window: record.window,
         keep: record.keep,
         beside: record.beside,
+        note: record.note,
     };
     if window && !start.window {
         start.args.retain(|arg| arg != "--headless" && arg != "--hold" && arg != "--no-gpu");
         start.args.insert(0, "--window".into());
-        (start.window, start.keep) = (true, KEEP_WINDOW.as_secs());
+        // From here on a person plays it, and nobody takes it away for another note.
+        (start.window, start.keep, start.note) = (true, KEEP_WINDOW.as_secs(), 0);
     }
     // The state brings its own scene and its own random numbers.
     for option in ["--state", "--scene", "--seed"] {

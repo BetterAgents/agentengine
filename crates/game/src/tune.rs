@@ -8,6 +8,8 @@ mod rows;
 mod verb;
 
 pub use panel::Panel;
+#[cfg(not(feature = "packaged"))]
+pub(crate) use panel::{scale, theme};
 
 use crate::any::AnyGame;
 use crate::base::shown;

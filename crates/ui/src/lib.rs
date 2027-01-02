@@ -18,7 +18,7 @@ mod widgets;
 
 pub use icon::Icon;
 pub use input::{Binding, Button, Device, Event, Key, Mods, Pad};
-pub use inspect::{Act, Problem, ProblemKind, State, Tree, Widget};
+pub use inspect::{Act, Layer, Problem, ProblemKind, State, Tree, Widget};
 pub use node::{Align, Anchor, Justify, Length, Role};
 pub use response::Response;
 pub use route::{Taker, Why};

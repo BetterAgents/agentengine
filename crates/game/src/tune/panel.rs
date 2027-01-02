@@ -95,7 +95,7 @@ impl Panel {
 }
 
 /// Dark and quiet, so that it is read over every game and never taken for a part of it.
-fn theme() -> Theme {
+pub(crate) fn theme() -> Theme {
     let hex = Color::hex;
     Theme {
         colors: Colors {
@@ -124,7 +124,7 @@ fn theme() -> Theme {
 }
 
 /// Larger windows show it larger, but not by as much.
-fn scale(size: [u32; 2]) -> f32 {
+pub(crate) fn scale(size: [u32; 2]) -> f32 {
     Screen::new(size[0], size[1], 0.).scale().powf(0.85)
 }
 
@@ -137,7 +137,7 @@ impl Host<dyn AnyGame> {
         }
         self.free_key(&settings.tune_key)
     }
-    fn free_key(&self, name: &str) -> Option<Key> {
+    pub(crate) fn free_key(&self, name: &str) -> Option<Key> {
         if self.session.controls.has(name) {
             return None;
         }
@@ -181,7 +181,7 @@ impl Host<dyn AnyGame> {
     }
 
     /// Whom the player looks at: what the camera follows, or somebody with a name that says it.
-    fn main_entity(&self) -> Option<String> {
+    pub(crate) fn main_entity(&self) -> Option<String> {
         let world = self.session.world()?;
         let rig = world.all::<crate::Rig>().find_map(|(_, rig)| rig.target);
         let flat = || world.all::<agentengine_sprite::Camera2>().find_map(|(_, camera)| camera.follow);
@@ -190,7 +190,7 @@ impl Host<dyn AnyGame> {
     }
 
     /// Where an entity is in the picture of the player, in pixels of the window.
-    fn place_of(&mut self, name: &str) -> Option<Rect2> {
+    pub(crate) fn place_of(&mut self, name: &str) -> Option<Rect2> {
         let open = std::mem::replace(&mut self.panel.open, false);
         let seen = self.look_only(|host| host.inspect(&Shot::new(host.size), usize::MAX));
         let point = self.point_of(name);

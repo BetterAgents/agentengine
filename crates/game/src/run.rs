@@ -234,6 +234,10 @@ fn start<G: Game>(
         session.play(replay)?;
     }
     let mut host = Host::new(session);
+    #[cfg(all(feature = "remote", not(feature = "packaged")))]
+    if std::env::var_os(agentengine_remote::NOTE).is_some() {
+        host.session.leave_no_trace();
+    }
     if args.no_gpu {
         host.without_card();
     }
@@ -653,6 +657,11 @@ pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<Box<
     let attrs = linux::window(attrs, &args.folder());
     let socket = if live.is_none() { Some(Socket::open(&host, args.hold)?) } else { None };
     let mut screen = Screen { socket, live, ..Screen::new(host, args)? };
+    #[cfg(not(feature = "packaged"))]
+    {
+        // Nobody sits at a window that is measured.
+        screen.host.notes.is_in_window = args.proof.is_none() && args.frame_log.is_none();
+    }
     screen.host.session.smooth = true;
     screen.host.session.threads = Some(crate::threads::Threads::new());
     // A tick comes with every picture, and an agent waits longer than one.
@@ -972,6 +981,11 @@ impl<G: Game> Screen<G> {
             }
             return;
         }
+        // In a room too. Nothing is between the player and what they want to say.
+        #[cfg(not(feature = "packaged"))]
+        if self.host.note_window(event) {
+            return;
+        }
         #[cfg(all(feature = "voice", feature = "p2p"))]
         if let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
             && chat.answer(event)
@@ -1067,6 +1081,11 @@ impl<G: Game> Screen<G> {
         let elapsed = now.saturating_duration_since(std::mem::replace(&mut self.last, now));
         // Animations go on while the game stands still.
         self.host.menu.clock += elapsed.as_secs_f64();
+        #[cfg(not(feature = "packaged"))]
+        let held = {
+            let place = self.live.as_ref().map_or(Place::Alone, |live| live.place());
+            self.host.tend_notes(place, elapsed) || held
+        };
         if self.host.menu.waits && self.host.session.broken.is_none() {
             // What was clicked belongs to the next tick.
             let size = self.host.size;
@@ -1097,19 +1116,30 @@ impl<G: Game> Screen<G> {
             self.failed = session.broken.is_some();
             ends = true;
         }
+        #[cfg(not(feature = "packaged"))]
+        let writes = self.host.notes.is_open();
+        #[cfg(feature = "packaged")]
+        let writes = false;
         if ends {
+            #[cfg(not(feature = "packaged"))]
+            self.host.end_notes();
             return Ok(false);
         }
-        let mouse = if held || self.offer.is_some() || session.broken.is_some() {
+        let session = &mut self.host.session;
+        let wanted = if session.broken.is_some() {
             Mouse::Visible
         } else {
             #[cfg(feature = "mods")]
             let _tables = session.base().tables();
             session.state.game.mouse()
         };
-        let mouse = self.host.panel.mouse(mouse);
+        let is_shown = held || writes || self.offer.is_some();
+        let mouse = if is_shown { Mouse::Visible } else { wanted };
+        let mouse = if writes { mouse } else { self.host.panel.mouse(mouse) };
         self.host.session.controls.capture(mouse == Mouse::Captured);
         let menu = if self.host.panel.is_used() { &mut self.host.panel.menu } else { &mut self.host.menu };
+        #[cfg(not(feature = "packaged"))]
+        let menu = if writes { &mut self.host.notes.menu } else { menu };
         desktop.cursor(menu.cursor());
         desktop.text_field(menu.caret());
         if let Some(text) = menu.take_clipboard()
@@ -1117,7 +1147,10 @@ impl<G: Game> Screen<G> {
         {
             self.host.session.once(&fault);
         }
-        let is_drawn = self.host.session.settings.cursors.is_some() && self.host.session.broken.is_none();
+        // A picture has the pointer of the game only while the game itself shows one.
+        let is_drawn = self.host.session.settings.cursors.is_some()
+            && self.host.session.broken.is_none()
+            && wanted == Mouse::Visible;
         desktop.mouse_mode(match mouse {
             // The recording supplies the controls. A timed replay need not take the pointer from the person watching.
             _ if self.frame_log.is_some() && (self.host.session.is_played() || self.proof.is_some()) => {
@@ -1178,6 +1211,8 @@ impl<G: Game> Screen<G> {
         let waits = host.session.settings.pauses && !host.session.controls.focused();
         // A room goes on for the others while there is no card.
         let (asks, pending) = (self.offer.is_some(), self.again.is_pending());
+        #[cfg(not(feature = "packaged"))]
+        let pending = pending || host.notes.is_open();
         let stands = |place| asks || pending && place == Place::Alone;
         // What spoken lines keep time with.
         let lines;
@@ -1251,6 +1286,8 @@ impl<G: Game> Screen<G> {
             shot.overlays.extend(session.settings.overlays.iter().cloned());
         }
         let speed = self.speed * if self.slow { 0.25 } else { 1. };
+        #[cfg(not(feature = "packaged"))]
+        let held = held && !self.host.notes.is_open();
         if held && session.broken.is_none() {
             shot.caption = format!("held at tick {} (F9 goes on, F10 one tick)", session.tick.0);
         } else if speed != 1. && session.broken.is_none() {

@@ -35,6 +35,8 @@ pub struct Menu {
     bound: Option<u32>,
     /// What is written on the keys that were pressed, by their place.
     labels: Vec<(u32, u32)>,
+    /// It only says something: the pointer belongs to what is below.
+    pub only_says: bool,
     /// The left button is down.
     pub pressed: bool,
     /// There was input that the description has not seen.
@@ -167,6 +169,8 @@ impl Menu {
             ui.finish_animations();
         }
         self.canvas.clear();
+        // Only the interface of a game tells what is written on a key.
+        self.labels.clear();
         self.waits = false;
         self.scale = screen.scale();
         ui.frame(&screen, fonts, &mut self.canvas, describe)

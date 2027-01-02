@@ -587,6 +587,10 @@ fn own(world: &World, player: u8) -> Option<(Entity, &Rig)> {
     let whose = world.get::<Camera>(entity)?.player;
     (player == 0 || whose == 0 || whose == player).then_some((entity, rig))
 }
+/// Whom the camera of this player follows.
+pub(crate) fn target(world: &World, player: u8) -> Option<Entity> {
+    active(world, player)?.1.target
+}
 /// The cameras of all views that have a rig.
 fn all_active(world: &World) -> Vec<Entity> {
     if world.first::<Rig>().is_none() {

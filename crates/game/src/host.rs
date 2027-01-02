@@ -56,6 +56,9 @@ pub(crate) struct Host<G: ?Sized> {
     /// Values that a person or an agent tries out, and the panel with their sliders.
     pub tune: Tune,
     pub panel: Panel,
+    /// What the player tells the agent, see `notes.rs`.
+    #[cfg(not(feature = "packaged"))]
+    pub notes: crate::notes::Notes,
     /// The session is a copy that looks into the future, or for another reason nothing may come of a look.
     ahead: bool,
     /// The files that the kept poses of the figures come from, see [`Library::version`](crate::library::Library::version).
@@ -130,6 +133,8 @@ impl<G: Game> Host<G> {
             menu: Menu::default(),
             tune: Tune::default(),
             panel: Panel::default(),
+            #[cfg(not(feature = "packaged"))]
+            notes: Default::default(),
             ahead: false,
             posed: 0,
             aside: None,
@@ -165,6 +170,9 @@ impl<G: Game> Host<G> {
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
         next.session.controls.end_tick();
         next.menu = Menu::default();
+        // What they are writing is about the game before, and it has a copy of that.
+        #[cfg(not(feature = "packaged"))]
+        std::mem::swap(&mut next.notes, &mut self.notes);
         // The one that is shown tells whether the game lives with its mods, if it has them.
         // A trial of code goes only to a session that runs it, so to that of a host and never to that of a guest.
         #[cfg(feature = "mods")]
@@ -407,11 +415,27 @@ impl Host<dyn AnyGame> {
         let more = part(0).max(part(1));
         let size = shot.size.map(|side| (f64::from(side) * more).round() as u32);
         self.describe_for((size, shot.player), shot.exact)?;
-        if !self.panel.open || self.ahead {
-            return self.composer.compose_for(&self.session, shot, &[(&self.menu, size)], window);
+        let panel = self.panel.open && !self.ahead;
+        if panel {
+            self.describe_panel(size, shot.exact)?;
         }
-        self.describe_panel(size, shot.exact)?;
-        self.composer.compose_for(&self.session, shot, &[(&self.menu, size), (&self.panel.menu, size)], window)
+        #[cfg(not(feature = "packaged"))]
+        let notes = self.notes.is_shown_in(window) && !self.ahead;
+        #[cfg(not(feature = "packaged"))]
+        if notes {
+            self.describe_notes(size, shot.exact)?;
+        }
+        let (mut over, mut count) = ([(&self.menu, size); 3], 1);
+        if panel {
+            over[count].0 = &self.panel.menu;
+            count += 1;
+        }
+        #[cfg(not(feature = "packaged"))]
+        if notes {
+            over[count].0 = &self.notes.menu;
+            count += 1;
+        }
+        self.composer.compose_for(&self.session, shot, &over[..count], window)
     }
 
     /// Take a picture and bring it into main memory.
@@ -471,7 +495,7 @@ impl Host<dyn AnyGame> {
     }
 
     /// The same for somebody who does not wait until the graphics card has drawn it.
-    fn take_later(&mut self, shot: &Shot) -> Result<saves::Coming> {
+    pub(crate) fn take_later(&mut self, shot: &Shot) -> Result<saves::Coming> {
         let mut picture = self.compose(shot)?;
         self.tell(std::mem::take(&mut picture.faults));
         let [width, height] = picture.kept();
@@ -797,6 +821,8 @@ impl<G: Game> Host<G> {
             "why" => named(args, "why", &["name"])
                 .and_then(|name| crate::why::why(&self.session.state.game, name).map(Value::from)),
             "back" => self.back_verb(args),
+            #[cfg(not(feature = "packaged"))]
+            "note" => self.note_verb(args),
             #[cfg(not(feature = "packaged"))]
             "effect" => self.effect_verb(args),
             #[cfg(not(feature = "packaged"))]

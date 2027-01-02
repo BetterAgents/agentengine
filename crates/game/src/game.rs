@@ -418,6 +418,10 @@ pub struct Settings {
     pub tune_key: String,
     /// Have the panel in a build for players too. It writes no files there.
     pub tune_exported: bool,
+    /// The key with which the player stops a game in development and tells the agent what is wrong. A game that uses this
+    /// key itself keeps it. Empty switches it off, also for Select and Start of a gamepad pressed together. A build for
+    /// players never has it.
+    pub note_key: String,
 }
 
 impl Settings {
@@ -454,6 +458,7 @@ impl Settings {
             mods: Mods::off(),
             tune_key: "f1".into(),
             tune_exported: false,
+            note_key: "f7".into(),
         };
         (kind.settings)(&mut settings);
         #[cfg(feature = "voice")]

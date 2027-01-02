@@ -35,6 +35,7 @@ mod mouths;
 mod names;
 mod net;
 mod new;
+mod notes;
 mod out;
 mod pictures;
 mod play;
@@ -85,7 +86,7 @@ const COMMANDS: &[&str] = &[
     "ask", // Searches the rest of this list as well as the source.
     "new", "run", "restart", "do", "try", "check", "cook", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
-    "hook", "help", "echo", "voice", "mod", "motions", "mouths", "rounds", "promises",
+    "hook", "help", "echo", "voice", "mod", "motions", "mouths", "notes", "rounds", "promises",
 ];
 
 fn main() -> ExitCode {
@@ -130,6 +131,12 @@ fn main() -> ExitCode {
             for note in seen::notes(&context.shots) {
                 context.say(&note);
             }
+        }
+        // Whoever works for a player hears of them at the next answer, and has to ask for nothing.
+        if !matches!(command.as_str(), "notes" | "hook" | "version" | "--version")
+            && let Some(news) = notes::news(&folder)
+        {
+            out::complain(&news);
         }
         result
     });
@@ -440,6 +447,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             if setup { setup::run(context) } else { Err(Problem::usage("the server runs in a process of its own")) }
         }
         "tune" => tune::run(context, args.left()),
+        "notes" => notes::run(context, &mut args),
         name if step::NAMES.contains(&name) => {
             let words = args.left();
             if name == "sheet" && sheets::are_pictures(&words) {

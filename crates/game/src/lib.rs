@@ -78,6 +78,8 @@ pub mod motion;
 mod names;
 #[cfg(feature = "multiplayer")]
 pub mod net;
+#[cfg(not(feature = "packaged"))]
+mod notes;
 mod order;
 mod overlays;
 mod pace;
