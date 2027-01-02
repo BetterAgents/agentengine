@@ -1,17 +1,17 @@
 //! `rounds`: where the time of whoever makes a game went, and the mistakes.
 //!
 //! Each call in a game leaves a line in its `.x/rounds.jsonl`: when, how long, which command, its exit code, the size of
-//! the answer and the kind of error. Nothing of what was typed is in it, and it is never sent anywhere. Nobody may
-//! notice this: a line that cannot be written is left out, and a call waits for none.
+//! the answer and the kind of error. Only words of this program are in it, as nobody can tell which of a game or of a call
+//! are private. It is never sent anywhere. Nobody may notice this: a line that cannot be written is left out.
 use crate::args::{Args, duration};
 use crate::games::ago;
 use crate::out::{self, Context};
-use crate::problem::{Problem, Result};
+use crate::problem::{Kind, Problem, Result};
 use crate::show;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -19,8 +19,34 @@ const NOW: &str = "rounds.jsonl";
 const BEFORE: &str = "rounds.old.jsonl";
 /// A file of this size makes room for the next, so both together hold some thousand calls.
 const LARGE: u64 = 256 * 1024;
-/// The longest kind of error, in letters.
-const LONG: usize = 90;
+/// The kinds of errors that are worth telling apart: what stands in the message, and what the line says. The first that
+/// fits counts. All others are told by their exit code.
+const KINDS: &[(&str, &str)] = &[
+    ("cancelled", "cancelled"),
+    ("panicked", "the game panicked"),
+    ("no component, type, field or function is called", "no type, field or function of this name"),
+    ("has no part", "no part of this name"),
+    ("has no option", "no option of this name"),
+    ("there is no command", "no command of this name"),
+    ("there is no step", "no step of this name"),
+    ("there is no entity", "no entity of this name"),
+    ("there is no widget", "no widget of this name"),
+    ("there is no picture", "no picture of this name"),
+    ("there is no type", "no type of this name"),
+    ("there is no piece", "no piece of this name"),
+    ("no recipe is about", "no recipe is about it"),
+    ("only a game that runs can tell", "only a game that runs can tell it"),
+    ("games run here", "several games run here"),
+    ("in the files of the game", "mistakes in the files of the game"),
+    (" failed; ", "tests failed"),
+    ("does not agree", "a recording does not agree"),
+    ("did not come true", "it did not come true in time"),
+    ("expected `", "something else was expected"),
+    ("does not know what to do with", "words that the command does not know"),
+    ("do not go together", "options that do not go together"),
+    ("cannot take a quiet turn", "no quiet turn"),
+    ("GB are free", "the disk is nearly full"),
+];
 /// After a pause as long as this, in milliseconds, somebody begins anew. It counts for nobody's time.
 const PAUSE: u64 = 30 * 60 * 1000;
 /// So many commands, errors and slow calls are told without `--all`.
@@ -37,18 +63,24 @@ impl Round {
         Self { began: Instant::now(), at: now() }
     }
 
-    /// Leave the line. `words` are those of the call: none of them gets into it.
-    pub fn end(&self, folder: &Path, command: &str, words: &[String], answer: Answer<'_>) {
-        let Some(root) = root(folder) else { return };
+    pub fn end(&self, folder: &Path, command: &str, answer: Answer<'_>) {
+        let code = answer.problem.map_or(answer.code, |problem| problem.kind as i32);
         let mut line = json!({"at": self.at, "ms": self.began.elapsed().as_millis() as u64, "command": known(command),
-            "code": answer.problem.map_or(answer.code, |problem| problem.kind as i32), "bytes": answer.bytes});
+            "code": code});
+        if let Some(bytes) = answer.bytes {
+            line["bytes"] = bytes.into();
+        }
         if answer.pictures > 0 {
             line["pictures"] = answer.pictures.into();
         }
-        if let Some(problem) = answer.problem.filter(|problem| !problem.is_told()) {
-            line["error"] = kind(&problem.cause, words).into();
+        match answer.problem {
+            // It goes on, and `wait` is the next call.
+            Some(problem) if problem.is_told() && problem.kind == Kind::Late => {}
+            Some(problem) => line["error"] = kind(problem).into(),
+            None if code != 0 => line["error"] = format!("exit code {code}").into(),
+            None => {}
         }
-        write(&root, &line);
+        write(folder, command == "new" && code == 0, &line);
     }
 }
 
@@ -58,97 +90,93 @@ pub struct Answer<'a> {
     pub problem: Option<&'a Problem>,
     /// Of another program, as with `turn`.
     pub code: i32,
-    pub bytes: u64,
+    /// Nobody knows what another program has printed.
+    pub bytes: Option<u64>,
     pub pictures: usize,
 }
 
 /// The same for a call that somebody has killed, told by the process that did its work. It has no exit code.
 pub fn killed(folder: &Path, command: &str, age: Duration, bytes: u64) {
-    let Some(root) = root(folder) else { return };
     let ms = age.as_millis() as u64;
     let error = "killed before its answer";
     let line = json!({"at": now().saturating_sub(ms), "ms": ms, "command": known(command), "bytes": bytes,
         "error": error});
-    write(&root, &line);
+    write(folder, false, &line);
 }
 
 fn now() -> u64 {
     crate::launch::stamp() as u64
 }
 
-/// The nearest folder above with a `.x`: the game, and no other place where somebody calls this.
-fn root(folder: &Path) -> Option<PathBuf> {
-    if std::env::var_os("AGENTENGINE_ROUNDS").is_some_and(|value| value == "off") {
-        return None;
+/// The `.x` of the nearest game above, and of no other project.
+fn place(folder: &Path) -> Option<PathBuf> {
+    // `-C ../other` is not below this folder.
+    let folder = fs::canonicalize(folder).ok()?;
+    for above in folder.ancestors() {
+        let x = above.join(".x");
+        if is(&x, fs::FileType::is_dir) {
+            return Some(x);
+        }
+        if above.join(".git").exists() {
+            break;
+        }
     }
-    folder.ancestors().find(|above| above.join(".x").is_dir()).map(|root| root.join(".x"))
+    None
+}
+
+/// What it is itself. A link could lead out of the game.
+fn is(path: &Path, what: fn(&fs::FileType) -> bool) -> bool {
+    path.symlink_metadata().is_ok_and(|data| what(&data.file_type()))
 }
 
 /// What is no command could be anything.
 fn known(command: &str) -> &str {
+    let name = match command.trim_start_matches('-') {
+        "h" => "help",
+        name => name,
+    };
     let names = || crate::COMMANDS.iter().chain(crate::step::NAMES).chain(&["version", "build"]);
-    names().find(|name| **name == command).unwrap_or(&"?")
+    names().find(|known| **known == name).unwrap_or(&"?")
+}
+
+/// So that the same mistake with another name counts as the same.
+fn kind(problem: &Problem) -> &'static str {
+    let line = problem.cause.lines().next().unwrap_or_default();
+    let known = KINDS.iter().find(|(part, _)| line.contains(part)).map(|(_, told)| *told);
+    known.unwrap_or(match problem.kind {
+        Kind::No => "refused, failed or different",
+        Kind::Usage => "wrong usage",
+        Kind::NoGame => "no game runs, or it is not clear which",
+        Kind::Lost => "the game crashed, ended or is stuck",
+        Kind::Build => "it does not compile",
+        Kind::Late => "the time was over",
+    })
 }
 
 /// All at once and only ever at the end, so calls side by side do not mix their lines.
-fn write(x: &Path, line: &Value) {
-    let path = x.join(NOW);
-    let Ok(mut file) = File::options().create(true).append(true).open(&path) else { return };
+fn write(folder: &Path, is_new: bool, line: &Value) {
+    if std::env::var_os("AGENTENGINE_ROUNDS").is_some_and(|value| value == "off") {
+        return;
+    }
+    if is_new {
+        // Nothing else has made it yet. Somebody who reads the log of a game wants its beginning too.
+        let _ = crate::games::folder(folder, "log");
+    }
+    let Some(x) = place(folder) else { return };
+    let (path, before) = (x.join(NOW), x.join(BEFORE));
+    let size = || path.symlink_metadata().map_or(0, |data| data.len());
+    let is_ours = |path: &Path| path.symlink_metadata().is_err() || is(path, fs::FileType::is_file);
+    // If it could not make room, it is full.
+    if !is_ours(&path) || size() > 2 * LARGE {
+        return;
+    }
+    // Windows locks only what can be read.
+    let Ok(mut file) = File::options().create(true).read(true).append(true).open(&path) else { return };
     let _ = file.write_all(format!("{line}\n").as_bytes());
-    let size = |path: &Path| path.metadata().map_or(0, |data| data.len());
     // Of two who find it full, the second finds the next file there, which is small.
-    if size(&path) > LARGE && file.try_lock().is_ok() && size(&path) > LARGE {
-        let _ = fs::rename(&path, x.join(BEFORE));
+    if size() > LARGE && file.try_lock().is_ok() && size() > LARGE && is_ours(&before) {
+        let _ = fs::rename(&path, before);
     }
-}
-
-/// What kind of error it is, so that the same mistake with another name counts as the same. What stands in quotes, looks
-/// like a path or a key, or was typed by whoever called, is taken out.
-fn kind(cause: &str, words: &[String]) -> String {
-    let mut line = cause.lines().next().unwrap_or_default();
-    // `step 4 of 6 (line 1) `send jump`: there is ..`
-    if line.starts_with("step ") || line.starts_with("line ") {
-        line = line.split_once("`: ").map_or(line, |(_, rest)| rest);
-    }
-    let typed: HashSet<&str> = words.iter().flat_map(|word| word.split(|c: char| !c.is_alphanumeric())).collect();
-    let is_ours = |word: &str| known(word) != "?";
-    let (mut out, mut inside) = (String::new(), None);
-    let mut word = String::new();
-    let end = |word: &mut String, out: &mut String| {
-        if word.is_empty() {
-            return;
-        }
-        let bare = word.trim_matches(|c: char| ",.;:()!?'".contains(c));
-        let is_plain = bare.chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-') && bare.len() < 20;
-        let said = if bare.is_empty() || bare == "_" {
-            word.clone()
-        } else if bare.bytes().all(|byte| byte.is_ascii_digit()) {
-            word.replace(bare, "N")
-        } else if is_plain && (is_ours(bare) || !bare.split('-').any(|part| typed.contains(part))) {
-            word.clone()
-        } else {
-            word.replace(bare, "_")
-        };
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(&said);
-        word.clear();
-    };
-    for c in line.chars() {
-        match inside {
-            Some(quote) if c == quote => inside = None,
-            Some(_) => {}
-            None if c == '`' || c == '"' => {
-                inside = Some(c);
-                word.push('_');
-            }
-            None if c.is_whitespace() => end(&mut word, &mut out),
-            None => word.push(c),
-        }
-    }
-    end(&mut word, &mut out);
-    out.chars().take(LONG).collect::<String>().trim_end().to_owned()
 }
 
 /// One line that was read again.
@@ -166,18 +194,13 @@ impl Call {
     fn read(line: &str) -> Option<Self> {
         // After a line that was cut off by a full disk the next one is in the same.
         let value: Value = serde_json::from_str(&line[line.rfind("{\"at\":")?..]).ok()?;
-        let error = match value["code"].as_u64() {
-            // It goes on, and `wait` is the next call.
-            Some(0 | 6) if value["error"].is_null() => None,
-            code => Some(value["error"].as_str().map_or_else(|| unnamed(code), str::to_owned)),
-        };
         Some(Self {
             at: value["at"].as_u64()?,
             ms: value["ms"].as_u64()?,
             command: value["command"].as_str()?.to_owned(),
             code: value["code"].as_u64(),
             bytes: value["bytes"].as_u64().unwrap_or(0),
-            error,
+            error: value["error"].as_str().map(str::to_owned),
         })
     }
     fn end(&self) -> u64 {
@@ -185,16 +208,17 @@ impl Call {
     }
 }
 
-fn unnamed(code: Option<u64>) -> String {
-    match code {
-        Some(5) => "it does not compile".into(),
-        code => format!("exit code {}", code.map_or_else(|| "?".into(), |code| code.to_string())),
-    }
-}
-
 /// The calls in this `.x`, in the order in which they began.
 fn read(x: &Path) -> Vec<Call> {
-    let text = [BEFORE, NOW].map(|name| fs::read(x.join(name)).unwrap_or_default());
+    let text = [BEFORE, NOW].map(|name| {
+        let (path, mut bytes) = (x.join(name), Vec::new());
+        if is(&path, fs::FileType::is_file)
+            && let Ok(file) = File::open(path)
+        {
+            let _ = file.take(3 * LARGE).read_to_end(&mut bytes);
+        }
+        bytes
+    });
     let mut calls: Vec<Call> = text
         .iter()
         .flat_map(|text| String::from_utf8_lossy(text).lines().filter_map(Call::read).collect::<Vec<_>>())
@@ -242,9 +266,8 @@ struct Sum {
 pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     let since = args.text("--since")?.map(|text| duration(&text)).transpose()?;
     args.end()?;
-    let Some(x) = root(&context.folder) else {
-        return Err(Problem::no("no calls were kept here")
-            .fix("call it in the folder of a game, without AGENTENGINE_ROUNDS=off"));
+    let Some(x) = place(&context.folder) else {
+        return Err(Problem::no("no calls were kept here").fix("call it in the folder of a game that has run"));
     };
     let mut calls = read(&x);
     let first = match since {
@@ -367,35 +390,29 @@ pub fn said() -> u64 {
 mod tests {
     use super::*;
 
-    fn typed(words: &[&str]) -> Vec<String> {
-        words.iter().map(|word| (*word).to_owned()).collect()
-    }
-
     #[test]
-    fn the_kind_of_an_error_holds_nothing_that_was_typed() {
-        let script = typed(&["until player/on_floor; type hunter2; type open sesame"]);
-        for (cause, expected) in [
-            (
-                "no component, type, field or function is called `Jumpp`",
-                "no component, type, field or function is called _",
-            ),
-            ("step 4 of 6 (line 1) `type hunter2`: there is no widget `hunter2`", "there is no widget _"),
-            ("2 errors in the build\n/home/me/secret.rs", "N errors in the build"),
-            ("/home/me/game is not empty: `a b` is there", "_ is not empty: _ is there"),
-            ("it says \"my words\" and hunter2, sesame (sk-12ab)", "it says _ and _, _ (_)"),
-            ("the key \u{fc}ber `never closed", "the key _ _"),
-            ("there is no folder C:\\Users\\me", "there is no folder _"),
+    fn the_kind_of_an_error_holds_only_words_of_this_program() {
+        for (problem, expected) in [
+            (Problem::no("no component, type, field or function is called `hunter2`"), KINDS[2].1),
+            (Problem::new(Kind::NoGame, "no game runs: it panicked after tick 5: hunter2"), "the game panicked"),
+            (Problem::new(Kind::NoGame, "no game runs in /home/hunter2"), "no game runs, or it is not clear which"),
+            (Problem::usage("hunter2 `a` b` hunter2"), "wrong usage"),
+            (Problem::told(Kind::Build), "it does not compile"),
         ] {
-            assert_eq!(kind(cause, &script), expected);
+            assert_eq!(kind(&problem), expected);
         }
-        assert!(kind(&"word ".repeat(99), &[]).len() <= LONG);
-        // The names of commands say nothing of whoever types them.
-        assert_eq!(kind("`do` needs a step, or a file", &typed(&["step", "file"])), "_ needs a step, or a _");
-        assert_eq!((known("restart"), known("state"), known("hunter2")), ("restart", "state", "?"));
+        assert_eq!(
+            ["restart", "state", "--help", "-h", "hunter2"].map(known),
+            ["restart", "state", "help", "help", "?"]
+        );
     }
 
     fn call(at: u64, ms: u64, command: &str, code: u64) -> Call {
-        Call::read(&json!({"at": at, "ms": ms, "command": command, "code": code, "bytes": 1500}).to_string()).unwrap()
+        let mut line = json!({"at": at, "ms": ms, "command": command, "code": code, "bytes": 1500});
+        if ![0, 6].contains(&code) {
+            line["error"] = format!("exit code {code}").into();
+        }
+        Call::read(&line.to_string()).unwrap()
     }
 
     #[test]
@@ -421,7 +438,7 @@ mod tests {
             "30 %  90.0 s  between them",
             "others    2      2.0 min",
             "errors, 2 of 5 calls:",
-            "1  it does not compile  (restart)",
+            "1  exit code 5  (restart)",
             "60.0 s  run",
         ] {
             assert!(text.contains(part), "{part}: {text}");
@@ -438,12 +455,13 @@ mod tests {
         // Somebody was cut off in the middle of a line.
         fs::write(x.join(NOW), "{\"at\":1,\"ms\":2,\"comm").unwrap();
         let inside = folder.path().join("src");
+        fs::create_dir(&inside).unwrap();
         let each = 600;
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
                     for _ in 0..each {
-                        Round::begin().end(&inside, "state", &[], Answer { bytes: 7, ..Answer::default() });
+                        Round::begin().end(&inside, "state", Answer { bytes: Some(7), ..Answer::default() });
                     }
                 });
             }
@@ -451,14 +469,29 @@ mod tests {
         assert_eq!(read(&x).len(), 8 * each);
         let problem = Problem::usage("x".repeat(5000)).fix("y".repeat(5000));
         for _ in 0..5000 {
-            Round::begin().end(&inside, "state", &[], Answer { problem: Some(&problem), ..Answer::default() });
+            Round::begin().end(&inside, "state", Answer { problem: Some(&problem), ..Answer::default() });
         }
         let size = |name: &str| x.join(name).metadata().unwrap().len();
         assert!(size(NOW) + size(BEFORE) < 2 * LARGE + 1000);
-        assert_eq!(read(&x).last().unwrap().error.as_deref(), Some("_"));
+        assert_eq!(read(&x).last().unwrap().error.as_deref(), Some("wrong usage"));
+        // If nothing can make room it stays as it is, and nobody follows a link.
+        fs::remove_file(x.join(BEFORE)).unwrap();
+        fs::create_dir(x.join(BEFORE)).unwrap();
+        fs::write(x.join(NOW), vec![b' '; 2 * LARGE as usize + 1]).unwrap();
+        Round::begin().end(&inside, "state", Answer::default());
+        assert_eq!(size(NOW), 2 * LARGE + 1);
+        #[cfg(unix)]
+        {
+            let other = folder.path().join("other");
+            fs::write(&other, "").unwrap();
+            fs::remove_file(x.join(NOW)).unwrap();
+            std::os::unix::fs::symlink(&other, x.join(NOW)).unwrap();
+            Round::begin().end(&inside, "state", Answer::default());
+            assert_eq!(fs::read(&other).unwrap(), b"");
+        }
         // Beside a game it leaves nothing.
         let other = tempfile::tempdir().unwrap();
-        Round::begin().end(other.path(), "state", &[], Answer::default());
+        Round::begin().end(other.path(), "state", Answer::default());
         assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
     }
 }

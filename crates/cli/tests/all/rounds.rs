@@ -34,13 +34,32 @@ fn each_call_leaves_one_line_without_what_was_typed() {
     assert!(all[2]["bytes"].as_u64().unwrap() > 20 && all[6]["error"].is_null(), "{all:?}");
     assert!(!fs::read_to_string(game.root.join(".x/rounds.jsonl")).unwrap().contains("hunter"));
     let said = game.good(&["rounds"]);
-    says(&said, &["7 calls in ", "in these calls", "between them", "command", "errors, 5 of 7 calls:", "(type)"]);
+    says(
+        &said,
+        &[
+            "7 calls in ",
+            "in these calls",
+            "between them",
+            "command",
+            "errors, 5 of 7 calls:",
+            "no game runs",
+            "(type)",
+        ],
+    );
     let value: Value = serde_json::from_str(&game.good(&["rounds", "--json", "--since", "1h"])).unwrap();
     assert_eq!(value["calls"], 8);
     // Without it nothing is kept, also in a folder of the game.
     let mut off = game.command(&["help"]);
     off.env("AGENTENGINE_ROUNDS", "off").stdout(Stdio::piped()).stderr(Stdio::piped());
     assert!(finish(off.spawn().unwrap(), &["help"]).status.success());
+    assert_eq!(lines(&game).len(), 9);
+    // Another folder is not this game, also with a wrong word behind it.
+    fs::create_dir_all(game.root.join("../other/.x")).unwrap();
+    fs::create_dir_all(game.root.join("../none")).unwrap();
+    game.good(&["-C", "../none", "help"]);
+    game.bad(1, &["-C", "../none", "rounds"]);
+    game.bad(2, &["-C", "../other", "--lines", "many", "help"]);
+    assert_eq!(fs::read_to_string(game.root.join("../other/.x/rounds.jsonl")).unwrap().lines().count(), 1);
     assert_eq!(lines(&game).len(), 9);
     let mut inside = game.command(&["help"]);
     inside.current_dir(game.root.join("src")).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -73,6 +92,21 @@ fn a_build_tells_its_call_once_also_when_that_is_killed() {
 }
 
 #[test]
+fn a_call_that_is_killed_leaves_a_line_also_when_its_work_is_fast() {
+    let game = Project::unchanged();
+    fs::create_dir(game.root.join(".x")).unwrap();
+    // What its caller leaves behind when it is killed at once.
+    let call = game.root.join("../call");
+    fs::create_dir(&call).unwrap();
+    let asks = json!({"command": "check", "words": [["--hunter2", false]], "folder": game.root, "json": false});
+    fs::write(call.join("call.json"), asks.to_string()).unwrap();
+    let status = game.command(&["--call", call.to_str().unwrap()]).stdout(Stdio::null()).status().unwrap();
+    let all = lines(&game);
+    assert!(status.code().is_some() && all.len() == 1, "{all:?}");
+    assert_eq!(all[0]["error"], "killed before its answer");
+}
+
+#[test]
 fn a_tool_call_leaves_its_command() {
     let game = Project::unchanged();
     fs::create_dir(game.root.join(".x")).unwrap();
@@ -96,4 +130,14 @@ fn a_tool_call_leaves_its_command() {
     let names: Vec<_> = all.iter().map(|line| (line["command"].as_str().unwrap(), line["code"].as_u64())).collect();
     assert_eq!(names, [("state", Some(3)), ("recipes", Some(2)), ("?", Some(2))]);
     assert!(all.iter().all(|line| line["bytes"].as_u64() > Some(20)) && !json!(all).to_string().contains("hunter"));
+}
+
+#[test]
+fn a_new_game_begins_with_its_first_call() {
+    let game = Project::empty();
+    let engine = crate::helper::real(crate::helper::CRATES).join("..");
+    let make = ["new", "hop", "--flat", "--engine", engine.to_str().unwrap()];
+    game.good(&make);
+    let text = fs::read_to_string(game.root.join("hop/.x/rounds.jsonl")).unwrap();
+    assert!(text.lines().count() == 1 && text.contains("\"command\":\"new\""), "{text}");
 }

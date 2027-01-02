@@ -742,14 +742,14 @@ wait 0.5s                 as a step: lets real time pass, for a game that runs i
   return code 6 during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
     ("rounds", "\
 rounds [--since TIME]     sum up the calls in this game since the last pause of 30 minutes, or since 2h ago
-  How much of the time passed in calls and how much between them, calls side by side counted once. For each
-  command: calls, time, text that came back, errors. Then the kinds of errors and the slowest calls. --all tells
-  the rest, --json is for a program.
+  How much of the time passed in calls and how much between them, where calls side by side count once. For each
+  command: calls, their time added up, text that came back, errors. Then the kinds of errors and the slowest
+  calls. --all tells the rest, --json is for a program. Code 6, not done yet, is no error.
   Each call leaves a line in .x/rounds.jsonl: when, how long, the command, its exit code, the size of the answer
-  and the kind of error with names and numbers taken out. What was typed is not in it. It never leaves this
-  computer, and holds the last few thousand calls in at most half a megabyte. Code 6, not done yet, is no error.
-  A killed call leaves a line if it could take long, such as a build, and else none.
-  AGENTENGINE_ROUNDS=off keeps nothing. Delete the file to begin anew."),
+  and the kind of error. Nothing that was typed or that the game says is in it. It never leaves this computer, and
+  holds the last few thousand calls in at most half a megabyte. A call that is killed leaves a line if it could
+  take long, such as a build, and else none.
+  AGENTENGINE_ROUNDS=off adds nothing more. Delete .x/rounds.jsonl and .x/rounds.old.jsonl to begin anew."),
     ("turn", "\
 turn [--long | --spare] -- COMMAND ..       share processors and pass the command's exit code on
 turn --quiet [--for 3m] [--strict] -- COMMAND ..    measure alone, then report other work and the clock

@@ -5,7 +5,7 @@
 use crate::games::{self, Record};
 use crate::out::Context;
 use crate::pictures::Picture;
-use crate::problem::{Problem, Result, closest};
+use crate::problem::{Kind, Problem, Result, closest};
 use crate::rounds::{Answer, Round};
 use crate::seen::Seen;
 use crate::words::Word;
@@ -205,16 +205,15 @@ impl Session {
             let round = Round::begin();
             let result = self.answer(&mut context, &call.name, &call.args);
             let command = command(&call.name, &call.args).map_or_else(|_| String::new(), |(command, _)| command);
-            let typed = [call.args.to_string()];
             // Before the answer changes them.
             let (folder, pictures) = (context.folder.clone(), context.pictures.len());
             let leave = |problem: Option<&Problem>, bytes: usize| {
-                round.end(&folder, &command, &typed, Answer { problem, bytes: bytes as u64, pictures, code: 0 });
+                round.end(&folder, &command, Answer { problem, bytes: Some(bytes as u64), pictures, code: 0 });
             };
             lock(&self.shared.open).retain(|(id, _)| *id != call.id);
             if call.cancelled.load(Ordering::Acquire) {
                 // The protocol wants no answer then.
-                leave(result.as_ref().err(), 0);
+                leave(Some(&Problem::new(Kind::Late, "cancelled")), 0);
                 continue;
             }
             let problem = result.err();

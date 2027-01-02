@@ -339,18 +339,25 @@ impl Call {
             }
             if alone {
                 cancelled.store(true, Ordering::Release);
-                if !folder.join("given-up").exists() {
-                    let call = Self { folder: folder.clone() };
-                    let bytes = ["out", "errors"].map(|name| folder.join(name).metadata().map_or(0, |data| data.len()));
-                    let command = call.read()["command"].as_str().unwrap_or_default().to_owned();
-                    crate::rounds::killed(&call.place(), &command, call.age(), bytes.iter().sum());
-                }
+                tell_killed(&folder);
                 std::thread::sleep(FAREWELL);
                 let _ = fs::remove_dir_all(&folder);
                 std::process::exit(1);
             }
         }
     }
+}
+
+/// Leave the line of a call whose caller was killed, once. Whoever has left or given up has told of it already.
+fn tell_killed(folder: &Path) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if ["left", "given-up"].iter().any(|name| folder.join(name).exists()) || TOLD.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let call = Call { folder: folder.to_owned() };
+    let bytes = ["out", "errors"].map(|name| folder.join(name).metadata().map_or(0, |data| data.len()));
+    let command = call.read()["command"].as_str().unwrap_or_default().to_owned();
+    crate::rounds::killed(&call.place(), &command, call.age(), bytes.iter().sum());
 }
 
 /// Somebody has to take the end of a child while this process lives, as in `mcp`.
@@ -451,6 +458,10 @@ pub fn work(folder: PathBuf) -> ExitCode {
     let end = json!({"problem": result.err().map(|problem| problem.to_value()), "pictures": context.pictures,
         "shots": shots});
     let _ = fs::write(folder.join("end.json"), end.to_string());
+    // It can be done before anybody has looked. Whoever waits holds this until the work has ended.
+    if locked(&folder.join("front")).is_some() {
+        tell_killed(&folder);
+    }
     ExitCode::SUCCESS
 }
 

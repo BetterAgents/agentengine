@@ -100,25 +100,26 @@ fn main() -> ExitCode {
     }
     let words: Vec<Word> = std::env::args_os().skip(1).map(|word| word.to_string_lossy().as_ref().into()).collect();
     let round = Round::begin();
-    let typed: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
     // Where the call was, and which, for its line in `rounds`.
-    let mut place = (std::env::current_dir().unwrap_or_default(), String::new(), 0);
-    let mut json = false;
-    let result = settings(words).and_then(|(mut context, command, args)| {
+    let (mut folder, mut name, mut pictures) = (std::env::current_dir().unwrap_or_default(), String::new(), 0);
+    let (mut json, mut serves) = (false, false);
+    let result = settings(words, &mut folder).and_then(|(mut context, command, args)| {
         json = context.json;
-        (place.0, place.1) = (context.folder.clone(), command.clone());
+        name.clone_from(&command);
         if command == "mcp" && args.is_empty() {
+            serves = true;
             return mcp::serve(context);
         }
         if command == "turn" {
             // Whatever the command answers is the answer.
             let code = turn::run(&context, args)?;
-            round.end(&context.folder, &command, &typed, Answer { code, ..Answer::default() });
+            round.end(&context.folder, &command, Answer { code, ..Answer::default() });
             std::process::exit(code);
         }
         let result = calls::execute(&mut context, &command, args);
         // `new` moves into the game.
-        (place.0, place.2) = (context.folder.clone(), context.pictures.len());
+        folder.clone_from(&context.folder);
+        pictures = context.pictures.len();
         if !json && context.shots.len() > 1 {
             for note in seen::notes(&context.shots) {
                 context.say(&note);
@@ -126,10 +127,10 @@ fn main() -> ExitCode {
         }
         result
     });
-    let (folder, command, pictures) = place;
     let leave = |problem: Option<&Problem>| {
-        if command != "mcp" || problem.is_some() {
-            round.end(&folder, &command, &typed, Answer { problem, bytes: rounds::said(), pictures, code: 0 });
+        // The server tells of each call that it gets.
+        if !serves {
+            round.end(&folder, &name, Answer { problem, bytes: Some(rounds::said()), pictures, code: 0 });
         }
     };
     let Err(problem) = result else {
@@ -167,15 +168,17 @@ fn own(words: &[Word]) -> usize {
 }
 
 /// Take the options that every command knows, and the name of the command.
-fn settings(mut words: Vec<Word>) -> Result<(Context, String, Vec<Word>)> {
+/// `place` becomes the folder of the call, also when the rest is wrong.
+fn settings(mut words: Vec<Word>, place: &mut PathBuf) -> Result<(Context, String, Vec<Word>)> {
     let others = words.split_off(own(&words));
     let mut args = Args::new("", words);
     let here = std::env::current_dir().map_err(|e| Problem::usage(format!("there is no working folder: {e}")))?;
-    let timeout = args.text("--timeout")?.map(|text| duration(&text)).transpose()?;
     let folder = args.text("-C")?.map_or_else(|| here.clone(), |folder| here.join(folder));
     if !folder.is_dir() {
         return Err(Problem::usage(format!("there is no folder {}", folder.display())));
     }
+    place.clone_from(&folder);
+    let timeout = args.text("--timeout")?.map(|text| duration(&text)).transpose()?;
     let mut context = Context::new(folder, timeout, out::PATIENCE);
     context.waits = true;
     context.json = args.flag("--json");
@@ -243,7 +246,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             args.end()?;
             new::run(context, &name, &wish)?;
             context.folder.push(name);
-            games::folder(&context.folder, "tool").map(drop)
+            Ok(())
         }
         "kits" => {
             let sheet = args.flag("--sheet");
@@ -589,7 +592,7 @@ fn help(context: &mut Context, name: &str) -> Result<()> {
 #[test]
 fn the_sound_of_a_game_reaches_voice_and_its_name_the_others() {
     let read = |line: &str| {
-        let (context, _, rest) = settings(line.split(' ').map(Into::into).collect()).unwrap();
+        let (context, _, rest) = settings(line.split(' ').map(Into::into).collect(), &mut PathBuf::new()).unwrap();
         (context.game, rest.into_iter().map(|word| word.text).collect::<Vec<_>>().join(" "))
     };
     assert_eq!(read("voice --from a.wav --game b.wav").1, "--from a.wav --game b.wav");
