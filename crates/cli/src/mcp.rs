@@ -279,8 +279,7 @@ impl Session {
         let (command, words) = command(name, args)?;
         let before = context.folder.clone();
         if name == "game" && command == "run" {
-            // It begins anew, so nobody is at a note any more.
-            end_moments(&context.folder);
+            // It begins anew, and takes the place of the one at a note when it runs.
             context.game.clone_from(&self.game);
         }
         let started = if command == "wait" && words.is_empty() {

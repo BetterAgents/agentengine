@@ -234,6 +234,10 @@ fn start<G: Game>(
         session.play(replay)?;
     }
     let mut host = Host::new(session);
+    #[cfg(all(feature = "remote", not(feature = "packaged")))]
+    if std::env::var_os(agentengine_remote::NOTE).is_some() {
+        host.session.leave_no_trace();
+    }
     if args.no_gpu {
         host.without_card();
     }

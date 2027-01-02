@@ -472,6 +472,9 @@ impl Hold {
 pub(crate) struct Asks {
     pub unknown: BTreeSet<String>,
     pub rebind: Vec<(String, Vec<String>)>,
+    /// Keys that it has asked for by what they are, without an action.
+    #[cfg(not(feature = "packaged"))]
+    pub direct: Vec<Source>,
     /// Somebody wants to know what the game looks at in this state.
     pub heard: Option<Heard>,
 }
@@ -561,6 +564,9 @@ pub struct Controls {
     pub(crate) asks: Shared<Asks>,
     /// The commands of this tick lie beside these hands, as those of a recording. So nobody asks what the hands send.
     pub(crate) given: bool,
+    /// The game asks for these without an action.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) direct: BTreeSet<Source>,
     /// What the game does not hear of, for somebody who asks why. Mostly nothing, and these hands are copied in every tick.
     #[cfg(not(feature = "packaged"))]
     pub(crate) aside: Option<Box<acts::Aside>>,
@@ -603,6 +609,8 @@ impl Controls {
             asks: Shared::default(),
             given: false,
             #[cfg(not(feature = "packaged"))]
+            direct: BTreeSet::new(),
+            #[cfg(not(feature = "packaged"))]
             aside: None,
         })
     }
@@ -641,7 +649,13 @@ impl Controls {
         match self.parsed.actions.get(action) {
             Some(sources) => sources.iter().any(|source| is(*source)),
             None => match Source::find(action) {
-                Some(source) => is(source),
+                Some(source) => {
+                    #[cfg(not(feature = "packaged"))]
+                    if !self.direct.contains(&source) {
+                        self.asks.get().direct.push(source);
+                    }
+                    is(source)
+                }
                 None => {
                     self.asks.get().unknown.insert(action.into());
                     false
@@ -936,6 +950,10 @@ impl Controls {
     pub(crate) fn uses(&self, code: u32) -> bool {
         let key = Source::Key(code);
         let pairs = self.parsed.axes.values().flatten();
+        #[cfg(not(feature = "packaged"))]
+        if self.direct.contains(&key) {
+            return true;
+        }
         self.parsed.actions.values().flatten().any(|source| *source == key)
             || pairs.into_iter().any(|range| matches!(range, Range::Pair(a, b) if [a, b].contains(&&Some(key))))
     }
@@ -1237,6 +1255,11 @@ impl Controls {
             }
         }
         all
+    }
+    /// Whether these hands still tell of everything that went down in the others.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn tell_of(&self, others: &Self) -> bool {
+        others.pressed.iter().all(|source| self.pressed.contains(source))
     }
     /// How far the mouse went before this tick.
     #[cfg(not(feature = "packaged"))]

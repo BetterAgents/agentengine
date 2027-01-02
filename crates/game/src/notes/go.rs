@@ -23,8 +23,6 @@ impl<G: Game> Host<G> {
             let fix = format!("`{NOTE}` and the picture beside it still tell what was wrong");
             Fault::new(format!("note {number} has no state: {e}")).fix(fix)
         })?;
-        // The player goes on with theirs.
-        self.session.leave_no_trace();
         let mut said = Vec::new();
         let (played, astray) = match self.play_note(&folder, &now, &mut said) {
             Ok(astray) => (astray.is_none(), astray),

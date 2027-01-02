@@ -3,6 +3,7 @@ use crate::prelude::*;
 use agentengine_platform::{KEY_D, KEY_ENTER, KEY_ESCAPE, KEY_F7, KEY_N, KEY_Q};
 use agentengine_reflect::serde_json;
 use agentengine_sim::Replay;
+use agentengine_ui::Role;
 use std::path::PathBuf;
 
 /// These do something else than to walk.
@@ -34,6 +35,8 @@ impl Game for Pond {
         Ok(Self { world: start.load("level")?, fish: 3 })
     }
     fn controls(&self, keys: &Controls, commands: &mut Vec<f32>) {
+        // Without an action.
+        commands.extend(keys.pressed("f6").then_some(FEED));
         let walk = keys.axis("walk");
         commands.extend((walk != 0.).then_some(walk));
     }
@@ -68,6 +71,7 @@ impl Game for Pond {
             if ui.button("Feed").clicked() {
                 send.push(FEED);
             }
+            ui.id("key").binding("", &mut agentengine_ui::Binding::default());
         });
     }
 }
@@ -671,6 +675,22 @@ fn only_what_nobody_runs_into_is_told_as_that() {
     }
 }
 
+/// On a part of the interface of the game, which has not seen it yet.
+fn click_on(host: &mut Host<Pond>, role: Role) {
+    let size = host.size;
+    host.describe_ui(size, true).unwrap();
+    let layers = host.menu.ui().unwrap().layers();
+    let at = layers.iter().find(|one| one.widget.role == role).unwrap().widget.rect.get_center();
+    let at = at * f64::from(host.menu.scale);
+    for input in [
+        Input::Move { at, delta: Vec2::ZERO },
+        Input::Button { button: 1, down: true, at, double: false },
+        Input::Button { button: 1, down: false, at, double: false },
+    ] {
+        host.menu.window(&host.session.controls, &input);
+    }
+}
+
 /// The player has gone on since, and their saved games with them.
 #[test]
 fn whoever_goes_to_a_note_writes_loads_and_ends_nothing() {
@@ -690,6 +710,8 @@ fn whoever_goes_to_a_note_writes_loads_and_ends_nothing() {
     for number in 1..=3 {
         let mut host = Host::new(Session::<Pond>::new(1, None, folder.path().to_owned()).unwrap());
         host.remember();
+        // As the program does that is started for a note.
+        host.session.leave_no_trace();
         host.go_to_note(number).unwrap();
         assert!(!host.session.quit, "{number}");
         host.session.send(SAVE);
@@ -729,17 +751,7 @@ fn a_letter_that_is_held_is_written_again_and_again() {
 fn what_was_clicked_just_before_still_counts() {
     let (_folder, mut host) = pond();
     steps(&mut host, 2);
-    let size = host.size;
-    host.describe_ui(size, true).unwrap();
-    let button = host.menu.ui().unwrap().layers().into_iter().find(|one| one.widget.text == "Feed").unwrap();
-    let at = button.widget.rect.get_center() * f64::from(host.menu.scale);
-    for input in [
-        Input::Move { at, delta: Vec2::ZERO },
-        Input::Button { button: 1, down: true, at, double: false },
-        Input::Button { button: 1, down: false, at, double: false },
-    ] {
-        host.menu.window(&host.session.controls, &input);
-    }
+    click_on(&mut host, Role::Button);
     window(&mut host, &[key(KEY_F7)]);
     window(&mut host, &[key(KEY_ESCAPE)]);
     steps(&mut host, 1);
@@ -815,4 +827,58 @@ fn a_half_stays_with_its_player_when_the_window_gets_another_form() {
     let far = go(Vec2::new(719., 1000.), high, [2560, 200]);
     assert!(far.x > 1280. && far.x < 2560. && far.y < 200., "{far:?}");
     assert_eq!(go(right, wide, wide), right);
+}
+
+#[test]
+fn a_key_that_the_game_reads_or_the_player_chooses_opens_no_card() {
+    let (_folder, mut host) = pond();
+    steps(&mut host, 1);
+    host.session.settings.note_key = "f6".into();
+    window(&mut host, &[key(agentengine_platform::KEY_F6)]);
+    assert!(!host.notes.is_open(), "the game asks for it by its name");
+    host.session.settings.note_key = "f7".into();
+    click_on(&mut host, Role::Binding);
+    let size = host.size;
+    host.describe_ui(size, true).unwrap();
+    assert!(host.menu.ui().unwrap().waits_for_key());
+    assert!(!host.note_window(&key(KEY_F7)));
+}
+
+#[test]
+fn the_pointer_is_where_it_is_and_not_where_the_game_saw_it() {
+    let (folder, mut host) = pond();
+    steps(&mut host, 2);
+    host.describe_ui([1280, 720], true).unwrap();
+    let at = Vec2::new(900., 200.);
+    // It goes on to a button, which takes it from the game.
+    host.note_window(&Input::Move { at, delta: Vec2::ZERO });
+    window(&mut host, &[key(KEY_F7)]);
+    window(&mut host, &[Input::Text("dark".into()), key(KEY_ENTER)]);
+    let (_, note) = kept(&mut host, &folder, 1);
+    assert_eq!(note["point"]["at"], json!([900, 200]), "{note:#}");
+}
+
+#[test]
+fn a_short_press_of_a_guest_is_told_before_the_host_goes_on() {
+    let (folder, mut host) = pond();
+    host.history = Held::default();
+    steps(&mut host, 5);
+    for input in [key(KEY_D), up(KEY_D)] {
+        host.session.controls.input(&input);
+        host.keep_hands(true);
+        // It is sent, and no new tick has come.
+        host.session.controls.end_tick();
+        host.keep_hands(true);
+    }
+    assert!(host.notes.hands.len() < 4);
+    steps(&mut host, 3);
+    let card = host.begin_note(Vec2::ZERO, true).unwrap();
+    host.notes.writing.push(card.draft.publish(card.facts, [0.; 2], false).unwrap());
+    let (note, _) = kept(&mut host, &folder, 1);
+    let hands = std::fs::read_to_string(note.join("hands.txt")).unwrap();
+    assert!(hands.contains("walk 1 (d) down") && hands.contains("d up"), "{hands}");
+    // Without a key for notes it costs nothing.
+    host.session.settings.note_key.clear();
+    host.keep_hands(true);
+    assert!(host.notes.hands.is_empty());
 }

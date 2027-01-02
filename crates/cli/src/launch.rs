@@ -116,7 +116,9 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
     let mut game = launch(context, &built, &start, &[]).map_err(stays)?;
     let (ours, others): (Vec<Game>, Vec<Game>) = old.into_iter().partition(|game| game.record.is_some());
     // A long game that somebody has put aside is not in the way of the next look at another one.
-    let is_beside = |game: &Game| game.record.as_ref().is_some_and(|record| record.beside);
+    // A client has one game, so a new one takes the place of that of its note.
+    let is_own = |record: &Record| !context.by.is_empty() && record.is_note_of(&context.by);
+    let is_beside = |game: &Game| game.record.as_ref().is_some_and(|record| record.beside && !is_own(record));
     let (beside, ours): (Vec<Game>, Vec<Game>) = ours.into_iter().partition(is_beside);
     let mut note = without_mods(&game);
     for old in ours {
@@ -251,6 +253,9 @@ fn launch(context: &Context, built: &Built, start: &Start, once: &[String]) -> R
     let mut command = Command::new(&program.path);
     command.args(&start.args).args(once).arg("--root").arg(root).current_dir(root);
     command.env(agentengine_remote::BUILT, json!(start.build).to_string());
+    if start.note > 0 {
+        command.env(agentengine_remote::NOTE, start.note.to_string());
+    }
     process::detach(&mut command);
     let mut child = spawn(&mut command, &log, start.keep)?;
     let record = Record {
