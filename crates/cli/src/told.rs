@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 pub mod ask;
+mod names;
 mod pages;
 #[path = "../../game/src/api/source.rs"]
 mod source;
@@ -61,7 +62,7 @@ const TOPICS: [(&str, &str, &str); 11] = [
 /// Another word for a page.
 const ALSO: [(&str, &str); 2] = [("real", "math"), ("landscape", "land")];
 /// Only the program knows these.
-const RUNNING: [&str; 3] = ["commands", "assets", "keys"];
+const RUNNING: [&str; 2] = ["commands", "keys"];
 /// Everybody knows them, so nothing refers to them.
 const PLAIN: [&str; 12] = [
     "Vec2",
@@ -100,6 +101,9 @@ fn tell(context: &mut Context, about: &str, head: &str) -> Result<()> {
     let page = PAGES.iter().find(|(name, _)| *name == about);
     let text = match page {
         Some((_, file)) => read(&folder.join(file))?,
+        None if about == "assets" => names::assets(folder, root.as_deref()).ok_or_else(|| {
+            Problem::no("the engine does not say what it has").fix("`agentengine run`, then ask again")
+        })?,
         None if about == "fonts" => fonts(&read(&folder.join("crates/game/src/frame.rs"))?),
         None => {
             let files = files(folder, root.as_deref());
@@ -225,6 +229,15 @@ fn under(folder: &Path, ending: &str, out: &mut Vec<PathBuf>) {
         } else if path.extension().is_some_and(|own| own == ending) {
             out.push(path);
         }
+    }
+}
+
+/// All files below a folder, in the order of their names.
+fn walk_all(folder: &Path, out: &mut Vec<PathBuf>) {
+    let mut paths: Vec<PathBuf> = fs::read_dir(folder).into_iter().flatten().flatten().map(|one| one.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() { walk_all(&path, out) } else { out.push(path) }
     }
 }
 
@@ -547,7 +560,7 @@ fn overview(all: &[Found<'_>]) -> String {
     let topics: Vec<String> = topics.map(|name| format!("`{name}`")).collect();
     format!(
         "# Components of the entities\n\n{own}Of the engine: {}\n\n`describe NAME` tells of one, or of a type of the code \
-         such as `Step`, `Frame`, `World`, `Ui`.\nPages: {}.\nThese need a game that runs: `commands`, `assets`, `keys`.\n",
+         such as `Step`, `Frame`, `World`, `Ui`.\nPages: {}.\nNames of sounds, effects and files: `assets`.\nThese need a game that runs: `commands`, `keys`.\n",
         components(all, Some(false)),
         topics.join(", ")
     )
@@ -772,7 +785,8 @@ const RAW: &str = r##"a "b""##;
         let topics: Vec<&str> =
             arms.lines().filter_map(|line| line.strip_prefix("        \"")?.split('"').next()).collect();
         assert!(topics.contains(&"lookdev"), "{topics:?}");
-        for topic in topics.into_iter().filter(|name| !RUNNING.contains(name)) {
+        assert!(names::assets(engine, None).is_some_and(|text| text.contains("none yet")));
+        for topic in topics.into_iter().filter(|name| *name != "assets" && !RUNNING.contains(name)) {
             let known = PAGES.iter().map(|(name, _)| name).chain(TOPICS.iter().map(|(name, ..)| name));
             assert!(known.into_iter().any(|name| *name == topic), "{topic}");
         }
