@@ -328,6 +328,20 @@ fn line(row: &Value) -> String {
     .to_owned()
 }
 
+/// The lock of whoever writes the answer. They hold it for one small file, and the answer is there just before they let go.
+/// Who gives up at once says nothing of it until the next command. Somebody who was stopped holds up nobody for long.
+fn soon(path: &Path) -> Option<fs::File> {
+    let file = lock(path)?;
+    let until = Instant::now() + Duration::from_millis(250);
+    while let Err(error) = file.try_lock() {
+        if !matches!(error, fs::TryLockError::WouldBlock) || Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Some(file)
+}
+
 pub fn tell(context: &mut Context, rebuilding: bool) -> Option<()> {
     if off() {
         return None;
@@ -345,8 +359,7 @@ pub fn tell_at(context: &mut Context, root: &Path, rebuilding: bool) -> Option<(
     if !file.is_file() {
         return None;
     }
-    let delivery = lock(&dir.join("delivery"))?;
-    delivery.try_lock().ok()?;
+    let _delivery = soon(&dir.join("delivery"))?;
     let mut answer = read(&file)?;
     let mut told = answer["told"].as_object()?.clone();
     let mut lines = Vec::new();
@@ -454,6 +467,34 @@ mod tests {
         for bad in ["start --window; step", "repeat 3 { save a }", "if ok { shot a.png }", "call shot file=x.png"] {
             assert!(!allowed(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_answer_that_is_just_being_written_is_told() {
+        let folder = tempfile::tempdir().unwrap();
+        let (root, dir) = (folder.path(), folder.path().join(DIR));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(root.join("tests")).unwrap();
+        fs::write(root.join(FILE), "").unwrap();
+        let id = json!([1, SystemTime::now()]);
+        write(&dir.join("build"), &id).unwrap();
+        let row = json!({"name":"ledge","check":"ledge.play","state":"broken","detail":"at tick 3"});
+        write(&dir.join("answer"), &json!({"id":id,"exe":"","version":0,"rows":[row],"told":{}})).unwrap();
+        let held = lock(&dir.join("delivery")).unwrap();
+        held.lock().unwrap();
+        let mut context = Context::new(root.to_owned(), None, Duration::ZERO);
+        context.collect();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                drop(held);
+            });
+            assert!(tell_at(&mut context, root, true).is_some());
+        });
+        assert!(tell_at(&mut context, root, true).is_none(), "only once");
+        let held = lock(&dir.join("delivery")).unwrap();
+        held.lock().unwrap();
+        assert!(soon(&dir.join("delivery")).is_none(), "nobody waits for ever");
     }
 
     #[test]
