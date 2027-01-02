@@ -101,6 +101,7 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
         }
         problem
     };
+    let promises = crate::eager::promises::Build::begin(&context.folder, &start.build);
     let built = compile::build(context, &start.build).map_err(stays)?;
     context.is_built();
     let time = took(began);
@@ -140,9 +141,11 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
         );
     }
     greet(context, &mut game, &start, &built, "runs", &time, &note)?;
-    if !script.is_empty() {
-        crate::play::run(&mut game, context, script)?;
+    let played = if script.is_empty() { Ok(()) } else { crate::play::run(&mut game, context, script) };
+    if let Some(request) = promises {
+        request.start(&built);
     }
+    played?;
     if !script.last().is_some_and(Step::quits) {
         crate::eager::begin(&game, &built.exe);
     }
@@ -338,7 +341,7 @@ pub fn program(built: &Built) -> Result<Program> {
 }
 
 /// On Windows a game that outlives the call needs a copy too: cargo cannot replace a program that runs.
-fn own_copy(built: &Built) -> Result<Program> {
+pub(crate) fn own_copy(built: &Built) -> Result<Program> {
     if !cfg!(windows) {
         return program(built);
     }
@@ -426,6 +429,7 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
         problem
     };
     context.folder = old.root.clone();
+    let promises = crate::eager::promises::Build::begin(&old.root, &record.build);
     let built = compile::build(context, &record.build).map_err(goes_on)?;
     context.is_built();
     let time = took(began);
@@ -480,7 +484,13 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
             return Err(goes_on(problem.fix(fresh.trim_start())));
         }
     };
-    end(old)?;
+    // Once the comparison is over, the old game can close while the check starts up.
+    std::thread::scope(|scope| {
+        if let Some(request) = promises {
+            scope.spawn(|| request.start(&built));
+        }
+        end(old)
+    })?;
     let _ = std::fs::remove_file(&file);
     let note = notes(&game) + &effect;
     greet(context, &mut game, &start, &built, "goes on", &time, &note)?;

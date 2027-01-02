@@ -1,6 +1,7 @@
 //! A save starts the next build, as long as a game is alive. Everything here is optional. A missing
 //! lock, a late notification or an interrupted process must leave the ordinary foreground build usable.
 mod errors;
+pub mod promises;
 mod sources;
 #[cfg(target_os = "macos")]
 mod warm;
@@ -229,6 +230,7 @@ fn build(root: &Path, id: &str) -> Option<()> {
     let context = Context::new(root.to_owned(), None, LONG);
     #[cfg(target_os = "macos")]
     let entry = warm::entry(root);
+    let promises = promises::Build::begin(root, &game.build);
     let began = SystemTime::now();
     let mut output = compile::run(&context, &args, Some(&active)).ok()?;
     if !active() || job["version"] != Sources::read(root).ok()?.version {
@@ -240,7 +242,7 @@ fn build(root: &Path, id: &str) -> Option<()> {
     if !output.success {
         answer["verified"] = errors::verified(root, &output.messages, began).into();
         output.messages.retain(|m| m["reason"] == "compiler-message");
-        answer["messages"] = Value::Array(output.messages);
+        answer["messages"] = Value::Array(std::mem::take(&mut output.messages));
         answer["errors"] = Value::String(output.errors);
     }
     if !active() {
@@ -248,6 +250,12 @@ fn build(root: &Path, id: &str) -> Option<()> {
     }
     // Cargo is done and the kept copy is pinned. The first launch can block in spawn itself.
     write(&dir.join("answer"), &answer)?;
+    if output.success
+        && let Some(request) = promises
+        && let [built] = compile::programs(&output.messages).as_slice()
+    {
+        request.start(built);
+    }
     #[cfg(target_os = "macos")]
     if let Some(program) = program {
         warm::start(root, program, &active);

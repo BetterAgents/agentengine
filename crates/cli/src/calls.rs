@@ -71,6 +71,9 @@ fn locked(path: &Path) -> Option<File> {
 
 /// Do what a command says. If that can take long, in a process of its own.
 pub fn execute(context: &mut Context, command: &str, mut words: Vec<Word>) -> Result<()> {
+    if !matches!(command, "hook" | "promises") {
+        crate::promises::tell(context, matches!(command, "run" | "restart" | "build"));
+    }
     if command == "wait" && words.is_empty() {
         return wait(context).map(drop);
     }

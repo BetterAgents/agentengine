@@ -1510,6 +1510,9 @@ fn sign(compare: Compare) -> &'static str {
 /// The game that is meant. When Ctrl-C came in the middle of a `try`, it is put back first.
 pub fn find(context: &mut Context) -> Result<Game> {
     let mut game = games::find(context)?;
+    if game.root != context.folder {
+        crate::promises::tell_at(context, &game.root, false);
+    }
     let start = format!("try-{}-", game.entry.pid);
     for file in std::fs::read_dir(game.root.join(".x").join("saves")).into_iter().flatten().flatten() {
         let name = file.file_name().to_string_lossy().into_owned();

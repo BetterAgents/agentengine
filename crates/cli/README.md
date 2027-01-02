@@ -13,7 +13,7 @@ agentengine film --last 10s --clip                  # what has just happened, wh
 agentengine trace "press space; step 30"            # why a key does nothing: menu, binding, command or rule
 agentengine test && agentengine playtest            # its tests; bots play it, and `watch` tells how one has fared
 ```
-
+Name checks in `tests/promises.toml` to hear of a break in the next answer after a build. See `agentengine help promises`.
 For the smallest jump that clears a height, see `agentengine help sweep` and `--find "world/player/transform2/position/y > 5"`.
 
 ## As tools of an agent

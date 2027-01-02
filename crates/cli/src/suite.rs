@@ -246,16 +246,20 @@ pub fn read_script(text: &str) -> Result<(Vec<Word>, Vec<Step>)> {
 fn script(context: &Context, built: &Built, start: &Start, file: &Path) -> Result<()> {
     let text = std::fs::read_to_string(file).map_err(|e| Problem::file(file, &e))?;
     let (options, steps) = read_script(&text)?;
+    play_script(context, built, start, options, &steps)
+}
+
+pub fn play_script(context: &Context, built: &Built, start: &Start, options: Vec<Word>, steps: &[Step]) -> Result<()> {
     let mut args = start.args.clone();
     args.extend(options.into_iter().map(|word| word.text));
-    let mut game = launch::aside(context, built, &args, Some(&steps))?;
+    let mut game = launch::aside(context, built, &args, Some(steps))?;
     let mut own = context.part(context.folder.clone(), None);
     own.collect();
     // Pictures belong to the project and not to the folder of this game, which is removed.
     game.game.root = built.root.clone();
     let chosen = |arg: &String| ["--scene", "--state"].iter().any(|option| arg.split('=').next() == Some(option));
     let has_scene = args.iter().any(chosen) || steps.iter().any(|step| step.text.starts_with("scene"));
-    play::run(&mut game.game, &mut own, &steps).map_err(|problem| {
+    play::run(&mut game.game, &mut own, steps).map_err(|problem| {
         let said = own.take();
         let problem = if has_scene { problem } else { began_at_first(problem, &mut game.game, context) };
         let said: Vec<&str> = said.lines().collect();
