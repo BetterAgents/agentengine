@@ -289,6 +289,7 @@ struct Entry {
     node: Node,
     reflected: bool,
     probe_mover: bool,
+    live_copies: bool,
     lamp_mask: Option<u32>,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
@@ -374,6 +375,22 @@ impl Scene {
             self.revision += 1;
             e.revision = self.revision;
         }
+    }
+    /// Draw the copies of this MultiMesh from each view's editable rows.
+    /// The cell still streams the mesh and images. Changing the number of
+    /// live copies writes the whole group outside the cell upload budget.
+    pub fn set_live_copies(&mut self, id: NodeId, live: bool) {
+        if let Some(e) = self.nodes.get_mut(id.index).and_then(Option::as_mut)
+            && e.id == id
+            && e.live_copies != live
+        {
+            e.live_copies = live;
+            self.revision += 1;
+            e.revision = self.revision;
+        }
+    }
+    pub(crate) fn live_copies(&self, id: NodeId) -> bool {
+        self.entry(id).is_some_and(|e| e.live_copies)
     }
     /// Whether this node is left out of the stored bake.
     pub fn probe_mover(&self, id: NodeId) -> bool {
@@ -575,6 +592,7 @@ impl Scene {
             node,
             reflected: true,
             probe_mover: false,
+            live_copies: false,
             lamp_mask: None,
             children: Vec::new(),
         });
