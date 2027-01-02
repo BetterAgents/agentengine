@@ -55,7 +55,8 @@ fn is_long(command: &str, words: &[Word]) -> bool {
 /// `call.json` says what to do, `out` and `errors` are what the work has printed, `state` is what it does now, and
 /// `end.json` how it ended. `front` is locked by who waits, `work` by who works, and `left` is there when the one who
 /// waited has gone without giving up. With `attended` the work ends then. `given-up` is there when the one who waits
-/// has lost interest and still lives.
+/// has lost interest and still lives. All who wait share the lock of `waits`, so the last of them takes the files away,
+/// and with `told` nobody else begins to wait.
 struct Call {
     folder: PathBuf,
 }
@@ -157,7 +158,8 @@ impl Call {
         let calls = entries.map(|entry| Self { folder: entry.path() });
         let near = |call: &Self| {
             let place = PathBuf::from(call.read()["folder"].as_str().unwrap_or("?"));
-            call.folder.join("left").exists() && (place.starts_with(folder) || folder.starts_with(&place))
+            let has = |name: &str| call.folder.join(name).exists();
+            has("left") && !has("told") && (place.starts_with(folder) || folder.starts_with(&place))
         };
         let mut calls: Vec<Self> = calls.filter(near).collect();
         calls.sort_by(|a, b| a.folder.cmp(&b.folder));
@@ -181,7 +183,8 @@ impl Call {
     fn works(&self) -> bool {
         // It takes a moment to begin.
         let begins = || self.age() < Duration::from_secs(5) && !self.folder.join("end.json").exists();
-        locked(&self.folder.join("work")).is_none() || begins()
+        // Somebody else can have had the answer meanwhile.
+        self.folder.exists() && (locked(&self.folder.join("work")).is_none() || begins())
     }
     fn leave(&self) {
         let _ = fs::write(self.folder.join("left"), "");
@@ -205,6 +208,8 @@ impl Call {
 
     /// Print what the work says until it is done, somebody has lost interest or the time is over.
     fn follow(self, context: &mut Context, mut child: Option<Child>) -> Result<()> {
+        let waits = File::options().append(true).create(true).open(self.folder.join("waits")).ok();
+        let waits = waits.filter(|file| file.try_lock_shared().is_ok());
         let (mut out, mut errors) = (Tail::new(&self, "out"), Tail::new(&self, "errors"));
         let mut pause = Duration::from_millis(1);
         // Whoever has said how long, or asks to wait, waits so long.
@@ -224,7 +229,7 @@ impl Call {
                 crate::out::complain(&said);
             }
             if ended {
-                return self.end(context, &errors);
+                return self.end(context, &errors, waits);
             }
             if let Err(problem) = context.go_on() {
                 // Whoever called still lives, and tells of it in `rounds`.
@@ -247,9 +252,16 @@ impl Call {
         }
     }
 
-    fn end(self, context: &mut Context, errors: &Tail) -> Result<()> {
+    fn end(self, context: &mut Context, errors: &Tail, waits: Option<File>) -> Result<()> {
         let end = json(&self.folder.join("end.json"));
-        let _ = fs::remove_dir_all(&self.folder);
+        if waits.is_none() && !self.folder.exists() {
+            return Err(Problem::no("another `wait` has just brought the answer").fix("look there, or call it again"));
+        }
+        let _ = fs::write(self.folder.join("told"), "");
+        drop(waits);
+        if locked(&self.folder.join("waits")).is_some() {
+            let _ = fs::remove_dir_all(&self.folder);
+        }
         context
             .pictures
             .extend(end["pictures"].as_array().into_iter().flatten().filter_map(Value::as_str).map(Into::into));
@@ -471,6 +483,41 @@ pub fn work(folder: PathBuf) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everybody_who_waits_gets_the_answer() {
+        let folder = tempfile::tempdir().unwrap();
+        let new = || {
+            let mut context = Context::new(folder.path().into(), Some(Duration::from_secs(20)), FAR);
+            context.waits = true;
+            context.collect();
+            context
+        };
+        let call = Call::new(&new(), "check", &[]).unwrap();
+        call.leave();
+        let work = locked(&call.folder.join("work")).unwrap();
+        std::thread::scope(|scope| {
+            let waits = [(); 3].map(|()| {
+                scope.spawn(|| {
+                    let mut context = new();
+                    let problem = wait(&mut context).unwrap_err();
+                    (problem.cause, context.take())
+                })
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            fs::write(call.folder.join("out"), "a mistake\n").unwrap();
+            let end = json!({"problem": Problem::no("1 error").to_value()});
+            fs::write(call.folder.join("end.json"), end.to_string()).unwrap();
+            drop(work);
+            for wait in waits {
+                let (cause, said) = wait.join().unwrap();
+                assert!(cause == "1 error" && said.contains("check:"), "{cause}: {said}");
+            }
+        });
+        assert!(!call.folder.exists() && !call.works());
+        let mut context = new();
+        assert!(!wait(&mut context).unwrap() && context.take().contains("nothing goes on here"));
+    }
 
     #[test]
     fn a_call_beside_the_first_build_tells_how_far_that_is() {
