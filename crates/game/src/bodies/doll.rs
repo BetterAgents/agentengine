@@ -6,7 +6,7 @@ use crate::animation::{
     self, Animator, Blow, Doll, DollPhase, DollPlan, Limb, LimbPlan,
     doll::{DollStart, Rules},
 };
-use crate::physics::{Body, Character, Collider, Filter, Joint, JointKind, Physics};
+use crate::physics::{Agile, Body, Character, Collider, Filter, Joint, JointKind, Physics};
 #[cfg(test)]
 use crate::{figures::load_doll as load, library::Library};
 use agentengine_core::{Fault, Quat, Result, Tick, Vec3};
@@ -649,6 +649,11 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         {
             discard(world, physics, entity);
             continue;
+        }
+        if fresh {
+            // Its limbs have the pose of the climb by now. It gets up without that.
+            world.get_mut::<Agile>(carrier).into_iter().for_each(Agile::let_go);
+            world.get_mut::<Animator>(entity).into_iter().for_each(|animator| animator.traversal = None);
         }
         let Some(doll) = world.get_mut::<Doll>(entity).filter(|d| d.physical()) else {
             continue;

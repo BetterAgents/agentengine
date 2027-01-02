@@ -218,7 +218,8 @@ pub(super) fn step_with_suspended(
     for (entity, character, _, _, frozen) in before {
         match world.get_mut::<Character>(entity) {
             // What the height of its collider was goes with the collider, and that is not put back.
-            Some(now) if frozen => *now = Character { tall: now.tall, ..character },
+            Some(now) if frozen && still.contains(&entity) => *now = Character { tall: now.tall, ..character },
+            Some(now) if frozen => *now = character,
             Some(now) => now.walk = character.walk,
             None => {}
         }
@@ -513,7 +514,8 @@ pub fn turn(world: &mut World, figures: &agentengine_animation::Library) {
             continue;
         }
         // Who climbs or hangs looks at what it holds.
-        let held = world.get::<Agile>(entity).filter(|agile| agile.holds()).map(|agile| -agile.away);
+        let agile = world.get::<Agile>(entity).or_else(|| world.get(world.parent(entity)?));
+        let held = agile.filter(|agile| agile.holds()).map(|agile| -agile.away);
         let (to, free) = match turns.at {
             _ if held.is_some() => {
                 let above = world.parent(entity).map(|parent| world.global(parent).basis);
@@ -669,4 +671,34 @@ fn a_diver_who_is_frozen_for_a_moment_grows_again_afterwards() {
     let (mode, tall) = go(&mut world, 2., 0, 240);
     assert_eq!(mode, Mode::Swim);
     assert!((tall - 1.8).abs() < 1e-5, "{tall}");
+}
+
+#[test]
+fn a_figure_below_its_character_looks_at_what_that_holds() {
+    let figures = agentengine_animation::Library::with_mannequin();
+    let (mut world, mut physics) = (World::new(), Physics::new());
+    let (shelf, hero, figure) = (world.spawn("shelf"), world.spawn("hero"), world.spawn("figure"));
+    let size = Vec3::new(20., 3., 2.);
+    world
+        .with(shelf, Transform::at(Vec3::new(0., 1.5, -1.)))
+        .with(shelf, Collider::cuboid(size))
+        .with(hero, Transform::at(Vec3::new(0., 1.2, 0.4)))
+        .with(hero, Character { walk: Vec3::new(0., 0., -3.), ..Character::default() })
+        .with(hero, Collider::capsule(0.3, 1.8).at(Vec3::new(0., 0.9, 0.)))
+        .with(hero, Agile::default())
+        .with(figure, Transform::default())
+        .with(figure, Turns::default())
+        .with(figure, Animator { model: "mannequin".into(), ..Animator::default() });
+    world.attach(figure, Some(hero)).unwrap();
+    for tick in 0..90 {
+        if tick == 15 {
+            assert_eq!(world.get::<Agile>(hero).unwrap().mode, Mode::Hang);
+            world.get_mut::<Character>(hero).unwrap().walk = Vec3::new(3., 0., 0.);
+        }
+        step(&mut world, &mut physics, &figures, 0.);
+        turn(&mut world, &figures);
+    }
+    assert!(world.global(hero).origin.x > 0.5);
+    let front = world.global(figure).basis * Vec3::FORWARD;
+    assert!(front.z < -0.99, "{front:?}");
 }

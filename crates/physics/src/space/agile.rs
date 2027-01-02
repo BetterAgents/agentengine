@@ -6,7 +6,7 @@
 use super::Physics;
 use super::dim::*;
 use super::events::one_way;
-use super::moves::{Agile, Climbable, Ladder, Mode, Pool, Surroundings};
+use super::moves::{Agile, Climbable, Ladder, Mode, Pool, REST, Surroundings};
 use super::parts::Character;
 use super::round::{Near, Round};
 use super::walk::{Walker, Way, each_part};
@@ -32,8 +32,6 @@ mod part {
     /// The highest thing for a vault.
     pub const VAULT: f32 = 0.72;
 }
-/// Steps without a new hold after letting go and after a leap.
-const REST: u32 = 24;
 /// Nobody holds on to anything at more metres per second than this.
 const FASTEST: f32 = 12.;
 /// No wish, current or speed counts for more than this, in metres per second.
@@ -338,7 +336,8 @@ impl Physics {
         let low = climber.low();
         let mut water = pool(&climber, 0.5).or_else(|| pool(&climber, 0.02));
         agile.depth = water.map_or(0., |pool| (pool.height - low).clamp(0., 1e6 * unit));
-        let is_under = agile.depth > head * height && pool(&climber, head).is_some();
+        // Also below a sheet of water that ends above its middle.
+        let is_under = pool(&climber, head).is_some();
         if !stays {
             agile.under = if is_under { agile.under.saturating_add(1) } else { 0 };
         }
@@ -369,8 +368,7 @@ impl Physics {
 
         if agile.mode == Mode::Free && agile.on.is_some() {
             // The game has taken it off.
-            agile.begin();
-            agile.rest = REST;
+            agile.let_go();
         }
         if agile.mode == Mode::Free {
             if stays {
@@ -479,6 +477,7 @@ impl Climber<'_> {
         let sinks = wish.dot(up);
         let down = sinks < -0.1 * unit && sinks < -0.15 * wish.length();
         let flow = inward(pool.flow);
+        let (along, lifts) = (self.level(flow), flow.dot(up));
         let velocity = tame(character.velocity, MOST * unit);
         let (mut rise, mut level) = (velocity.dot(up), self.level(velocity));
         // How far the feet are from where it floats. Above 0 it is too deep.
@@ -497,11 +496,11 @@ impl Climber<'_> {
             let climb = wanted.dot(up);
             // Not out of the water: it comes up to the surface and swims there.
             let climb = climb.min((deep / dt * 0.2).max(0.));
-            level += (self.level(wanted) + flow - level) * rate;
-            rise += (climb + flow.dot(up) - rise) * rate;
+            level += (self.level(wanted) + along - level) * rate;
+            rise += (climb + lifts - rise) * rate;
         } else {
             let wanted = self.level(wish).clamp_length_max(most);
-            level += (wanted + flow - level) * rate;
+            level += (wanted + along - level) * rate;
             rise += ((deep * 4.).clamp(-2. * unit, 2. * unit) - rise) * rate;
             if jump > 0. && jump.is_finite() && deep < 0.15 * self.height {
                 rise = jump;
@@ -655,7 +654,8 @@ impl Climber<'_> {
             if is_top {
                 // Over the edge, and then down.
                 let goes = into < -0.5 || (stood && wish.dot(up) < -0.5 * wish.length().max(1e-3));
-                return (stood && goes && (-1.2 * unit..=self.keep).contains(&off)).then(begin)?;
+                let goes = stood && goes && (-1.2 * unit..=self.keep).contains(&off);
+                return (goes && self.is_reached(entity, &rail, high)).then(begin)?;
             }
             let climbs = into > 0.4 || (!stood && wish.dot(up).abs() > 0.3 * unit);
             let is_near = climbs && (-0.1 * unit..=self.keep + 0.25 * unit).contains(&off);
@@ -666,7 +666,7 @@ impl Climber<'_> {
     /// Whether nothing stands between its chest and a ladder, beside what belongs to that.
     fn is_reached(&self, ladder: Entity, rail: &Rail, high: f32) -> bool {
         let chest = self.way.pose.translation + self.up() * (self.feet + 0.6 * self.height);
-        let rung = rail.foot + rail.along * high + self.up() * 0.6 * self.height + rail.away * 0.08 * self.unit();
+        let rung = rail.foot + rail.along * high + self.up() * 0.6 * self.height + rail.away * 0.015 * self.unit();
         let way = rung - chest;
         let Some(ahead) = way.try_normalize() else { return true };
         let owns = |solid: &Solid| {
@@ -943,10 +943,7 @@ impl Climber<'_> {
         if jump > 0. && jump.is_finite() && rise < 0. {
             return self.leap(grip.away, wish, jump);
         }
-        // The thing may have got another shape, or none, or nobody may hold it any more.
-        let inner = grip.hold - grip.away * 0.06 * unit;
-        let top = self.look(inner + up * 0.36 * unit, inner - up * 0.3 * unit);
-        if !top.is_some_and(|(_, _, solid)| self.is_ledge(agile, solid)) {
+        if !self.is_there(agile, grip) {
             return Next::Leaves(Vector::ZERO);
         }
         // Who goes on towards it means to get up, after a moment in which it has caught itself.
@@ -1001,10 +998,21 @@ impl Climber<'_> {
         Next::Goes(Mode::Hang)
     }
 
+    /// Whether there is still an edge. The thing may have got another shape, or none, or nobody may hold it any more.
+    fn is_there(&self, agile: &Agile, grip: &Grip) -> bool {
+        let (up, unit) = (self.up(), self.unit());
+        let inner = grip.hold - grip.away * 0.06 * unit;
+        let top = self.look(inner + up * 0.36 * unit, inner - up * 0.3 * unit);
+        top.is_some_and(|(_, _, solid)| self.is_ledge(agile, solid))
+    }
+
     /// Up and then forward, onto what it holds or over it.
     fn pull_up(&mut self, agile: &Agile, grip: &Grip, character: &Character) -> Next {
         let (up, unit, dt) = (self.up(), self.unit(), Physics::SECONDS);
         let over = agile.mode == Mode::Vault;
+        if over && !self.is_there(agile, grip) {
+            return Next::Leaves(Vector::ZERO);
+        }
         let back = |climber: &Self| {
             let deep = (grip.hold.dot(up) - climber.low()) / climber.height;
             if deep > part::REACH[0] { Next::Goes(Mode::Hang) } else { Next::Leaves(Vector::ZERO) }

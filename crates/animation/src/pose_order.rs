@@ -161,7 +161,7 @@ impl Machine {
             crate::feet::stand(&self.rig, feet, build.map_or(1.0, |build| build.legs), place, pose);
         }
         if let Some(traversal) = &animator.traversal {
-            crate::traverse::apply(self, own, traversal, &fit, pose);
+            crate::traverse::apply(self, own, (traversal, &animator.parameters), &fit, pose);
         }
         // A look turns the chest and a long chain the arms, so hands and feet come last.
         let mut goals: Vec<_> = animator.goals.iter().collect();

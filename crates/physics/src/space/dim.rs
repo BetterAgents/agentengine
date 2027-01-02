@@ -3,7 +3,7 @@ pub(super) use super::groups::{Groups, forget_pairs, passes};
 use super::heights::field;
 pub(super) use super::limb::{configure_limb, remove_joint, steer_limb};
 /// What a step has to know beside the world.
-pub(super) use super::moves::Surroundings as Around;
+pub(super) use super::moves::{Surroundings as Around, is_busy, walks_only};
 use super::parts::{Axis, Body, Character, Collider, JointKind, Shape};
 pub(super) use super::saved::stored_body;
 use crate::common::{Refusal, positive, refuse};

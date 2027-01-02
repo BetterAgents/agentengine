@@ -61,8 +61,8 @@ self.world.each::<(&mut Player, &mut Character, &Agile)>(|_, (player, character,
 Every figure of a person does all that without a clip, with its hands at the edge. One of its own with the name `climb`,
 `hang`, `pull_up` or `vault` takes its place. Each ability has a switch that may change in every tick: `agile.climb =
 has_gloves`. `player/agile` tells the `mode`, what it is `on` and the place of its `hold` seen from there. On what moves
-and turns it goes along. To take somebody off, such as after a hit, set `character.drop = true` or `agile.mode =
-physics::Mode::Free`: for 0.4 s it holds on to nothing new.
+and turns it goes along. To take somebody
+off, such as after a hit, call `agile.let_go()` or set `character.drop = true`: for 0.4 s it holds on to nothing new.
 
 ```sh
 agentengine run 'set world/friend/walker/goal {"point": [-7, 0, -4]}; set world/player/transform/position [-10, 0, 5]; axis ahead 1; step 20; press jump --for 20; until world/player/agile/mode == hang; axis ahead 0; step 30; axis right 1; step 60; shot; axis right 0; press jump; until world/player/agile/mode == free; step 20; expect world/player/transform/position/y > 3.1' --eye -6,3.5,9 --target -9,2,4

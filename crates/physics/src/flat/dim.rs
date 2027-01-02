@@ -190,6 +190,10 @@ impl<'a> Around<'a> {
         Self { suspended }
     }
 }
+pub fn is_busy(_: &agentengine_world::World, _: agentengine_world::Entity) -> bool {
+    false
+}
+pub fn walks_only(_: &mut agentengine_world::World, _: agentengine_world::Entity) {}
 impl super::Physics {
     pub(super) fn duck(&self, _: &mut agentengine_world::World) {}
     /// In the plane all that a character does is walking.

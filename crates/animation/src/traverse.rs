@@ -6,10 +6,12 @@ use crate::library::Own;
 use crate::machine::Machine;
 use crate::retarget::{limb_of, part};
 use crate::skeleton::{Pose, Skeleton};
-use crate::space::{self, By, conjugate, direction, dot, length, mix, turn, turn_to};
+use crate::space::{By, conjugate, direction, dot, length, mix, turn, turn_to};
+use crate::value::Parameter;
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Transform3D, Vec2, Vec3};
 use agentengine_reflect::Reflect;
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 
 /// What the whole body is busy with.
@@ -70,6 +72,8 @@ pub struct Traversal {
     pub before: Moment,
     /// Seconds since the change.
     pub since: f64,
+    /// Seconds in all, for strokes and breath. Nothing of that goes on while the figure stands frozen.
+    pub time: f64,
 }
 
 /// Seconds from one motion to the next.
@@ -82,6 +86,7 @@ impl Traversal {
             return (now.motion != Motion::Free).then_some(Self { now, ..Self::default() });
         };
         own.since += seconds;
+        own.time += seconds;
         if own.now.motion != now.motion {
             (own.before, own.since) = (own.now, 0.);
         }
@@ -173,6 +178,8 @@ impl<'a> Body<'a> {
             leg: long(feet[0])?,
             sole: at(feet[0]).y.max(0.),
         })
+        // One of a size without sense goes on as it does.
+        .filter(|body| [body.hip, body.shoulder, body.arm, body.leg].iter().all(|far| (1e-4..1e6).contains(far)))
     }
 
     fn shift(&self, by: Vec3, pose: &mut Pose) {
@@ -227,31 +234,34 @@ const UP: Vec3 = Vec3::UP;
 
 /// Let the body do what the moment asks for, on top of all that its graph plays.
 /// `fit` gives a pose the size and the build of this figure.
-pub(crate) fn apply(machine: &Machine, own: &Own, traversal: &Traversal, fit: &dyn Fn(&mut Pose), pose: &mut Pose) {
+pub(crate) fn apply(
+    machine: &Machine,
+    own: &Own,
+    (traversal, parameters): (&Traversal, &BTreeMap<String, Parameter>),
+    fit: &dyn Fn(&mut Pose),
+    pose: &mut Pose,
+) {
     let mut rest = machine.rig.skeleton.rest.clone();
     fit(&mut rest);
     let rest = &rest;
-    let time = own.above.tick as f64 / 60.;
+    let time = traversal.time;
     let shape = |moment: &Moment| -> Option<Pose> {
         if moment.motion == Motion::Free {
             return None;
         }
-        if let Some(mut pose) = clip(machine, moment, traversal.since) {
+        if let Some(mut pose) = clip(machine, moment, traversal.since, parameters) {
             fit(&mut pose);
             return Some(pose);
         }
         let body = Body::of(machine, rest)?;
         let inward = own.place.affine_inverse();
-        let whole = conjugate(space::unit(own.place.basis.get_rotation_quaternion()));
+        // Also in a mirror each way has to lead to where the place is.
+        let within = |way: Vec3| inward.basis * way;
         let size = length(own.place.basis.column(1)).max(1e-3);
-        let out = turn(whole, moment.away);
+        let out = within(moment.away);
         let out = direction(Vec3::new(out.x, 0., out.z), Vec3::BACK);
-        let frame = Frame {
-            hold: inward * moment.hold,
-            out,
-            right: out.by(-1.).cross(UP),
-            velocity: turn(whole, moment.velocity).by(1. / size),
-        };
+        let frame =
+            Frame { hold: inward * moment.hold, out, right: out.by(-1.).cross(UP), velocity: within(moment.velocity) };
         let gone = [moment.gone.x / size, moment.gone.y / size];
         let mut pose = rest.clone();
         match moment.motion {
@@ -282,15 +292,23 @@ pub(crate) fn apply(machine: &Machine, own: &Own, traversal: &Traversal, fit: &d
 }
 
 /// What the model itself has for this.
-fn clip(machine: &Machine, moment: &Moment, since: f64) -> Option<Pose> {
+fn clip(machine: &Machine, moment: &Moment, since: f64, given: &BTreeMap<String, Parameter>) -> Option<Pose> {
     let state = machine.find(moment.motion.name())?;
     let facts = &machine.states[state];
     // What climbs or swims goes on as far as the body does, and the rest by the clock.
     let way = f64::from(moment.gone.x.abs() + moment.gone.y.abs());
     let once = matches!(moment.motion, Motion::PullUp | Motion::Vault);
     let seconds = if matches!(moment.motion, Motion::Ladder | Motion::Climb) { way / 1.2 } else { since };
-    let playing = Playing { state: moment.motion.name().into(), time: seconds, once, ..Playing::default() };
-    let mix = crate::animator::mix(machine, facts, [0.; 2], None);
+    if facts.matching.is_some() {
+        return None;
+    }
+    let name = moment.motion.name().into();
+    let mut playing = Playing { state: name, time: seconds * facts.speed, once, ..Playing::default() };
+    playing.at = playing.target(machine, facts, given);
+    let mix = crate::animator::mix(machine, facts, playing.at, None);
+    // A clip with steps goes by these.
+    let phase = playing.time * mix.cycles;
+    playing.phase = if once || facts.once { phase.min(1.) } else { phase.rem_euclid(1.) };
     let mut pose = machine.rig.skeleton.rest.clone();
     machine.sample(&playing, facts, &mix, &mut pose);
     Some(pose)
@@ -424,8 +442,8 @@ impl Body<'_> {
         let wide = arms[1] + right.by(0.75 * self.arm) - UP.by(0.35 * self.arm) - out.by(0.2 * self.arm);
         self.bring(self.hands[1], wide, out - UP, None, pose);
         for (i, side) in SIDES.into_iter().enumerate() {
-            let tucked =
-                right.by(0.52 * self.leg + 0.06 * side) - UP.by(0.14 * self.leg) + out.by(0.12 * self.leg * (1. - side));
+            let tucked = right.by(0.52 * self.leg + 0.06 * side) - UP.by(0.14 * self.leg)
+                + out.by(0.12 * self.leg * (1. - side));
             let loose = UP.by(-0.8 * self.leg) + out.by(0.2 * self.leg * side);
             let foot = legs[i] + mix(loose, tucked, flies);
             self.bring(
@@ -598,5 +616,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    const SWIMS: Moment = Moment {
+        motion: Motion::Swim,
+        hold: Vec3::ZERO,
+        away: Vec3::ZERO,
+        gone: Vec2::new(0., 0.4),
+        above: 0.,
+        velocity: Vec3::new(0., 0., -2.),
+    };
+
+    #[test]
+    fn a_mirror_shows_the_same_stroke_and_the_clock_changes_nothing() {
+        let (library, mut world, hero) = scene(SWIMS);
+        let head = library.bone(&world, hero, "head").unwrap().origin;
+        assert!(head.z < -0.3, "it lies in the water: {head:?}");
+        let early = library.pose_at(&world, hero, 0).unwrap();
+        assert!(early == library.pose_at(&world, hero, 500).unwrap());
+        for mirror in [Vec3::new(-1., 1., 1.), Vec3::new(1., 1., -1.)] {
+            let parent = world.spawn_unnamed();
+            world.with(parent, Transform { scale: mirror, ..Transform::default() });
+            world.attach(hero, Some(parent)).unwrap();
+            let seen = library.bone(&world, hero, "head").unwrap().origin;
+            // With -Z turned around it swims backwards, and stands up in the water for that.
+            assert!(if mirror.z < 0. { seen.y > head.y + 0.1 } else { seen.distance_to(head) < 0.02 }, "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_clip_with_steps_goes_on_with_the_way() {
+        let scene = |high: f32, text: &str| {
+            let gone = Vec2::new(high, 0.);
+            let (mut library, mut world, hero) = scene(Moment { motion: Motion::Ladder, gone, ..Moment::default() });
+            library.add_graph("climber", "climber.toml", text).unwrap();
+            world.get_mut::<Animator>(hero).unwrap().graph = "climber".into();
+            library.bone(&world, hero, "foot.l").unwrap().origin
+        };
+        let text = "[states.idle]\nclip = 'idle'\n[states.ladder]\nclip = 'walk'\nspeed = 2";
+        assert!(scene(0., text).distance_to(scene(0.15, text)) > 0.1);
+        // So large that it has no numbers any more.
+        scene(0.1, "[states.idle]\nclip = 'idle'\n[figure]\nscale = 1e50");
     }
 }

@@ -844,6 +844,37 @@ fn following_a_falling_figure_leaves_other_actors_items_alone() {
 }
 
 #[test]
+fn who_falls_off_a_ladder_gets_up_without_it() {
+    let figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let mut scene = Scene::new();
+    let figure = scene.figure("move");
+    let ladder = scene.world.spawn("ladder");
+    scene
+        .world
+        .with(ladder, Transform::at(Vec3::new(0., 0., -0.5)))
+        .with(ladder, crate::physics::Ladder::default())
+        .with(figure, Agile::default());
+    scene.world.get_mut::<Character>(figure).unwrap().walk = Vec3::FORWARD * 2.;
+    for _ in 0..60 {
+        step(&mut scene.world, &mut scene.solver, &figures, false, 0);
+        super::super::traverse(&mut scene.world);
+        scene.animate(&figures);
+    }
+    let climbs = |scene: &Scene| {
+        let animator = scene.world.get::<Animator>(figure).unwrap();
+        (scene.world.get::<Agile>(figure).unwrap().on.is_some(), animator.traversal.is_some())
+    };
+    assert_eq!(climbs(&scene), (true, true));
+    begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+    for _ in 0..5 {
+        step(&mut scene.world, &mut scene.solver, &figures, false, 0);
+        super::super::traverse(&mut scene.world);
+        scene.animate(&figures);
+        assert_eq!(climbs(&scene), (false, false));
+    }
+}
+
+#[test]
 fn somebody_who_lies_there_does_not_stop_the_waves() {
     let figures = single();
     let depths = |lies: bool| {

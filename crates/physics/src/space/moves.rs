@@ -2,8 +2,11 @@
 use crate::common::entity;
 use agentengine_core::{Vec2, Vec3};
 use agentengine_reflect::{Component, Reflect};
-use agentengine_world::Entity;
+use agentengine_world::{Entity, World};
 use serde::{Deserialize, Serialize};
+
+/// Steps without a new hold after letting go and after a leap.
+pub(super) const REST: u32 = 24;
 
 /// How somebody [agile](Agile) moves now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect, Serialize, Deserialize)]
@@ -123,6 +126,13 @@ impl Agile {
     pub fn swims(&self) -> bool {
         matches!(self.mode, Mode::Swim | Mode::Dive)
     }
+    /// Let go of everything, such as after a hit. For 0.4 s it holds on to nothing new. Water still carries it.
+    pub fn let_go(&mut self) {
+        if self.holds() || self.on.is_some() {
+            (self.mode, self.on, self.ticks, self.rest) = (Mode::Free, None, 0, REST);
+            (self.hold, self.away, self.place, self.gone) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec2::ZERO);
+        }
+    }
     /// The `walk` for a stick, with x to the right and y ahead: what climbs goes up and along what it holds, wherever the
     /// camera looks. Anybody else goes `way`, which is the walk that the game has made of the stick.
     pub fn steer(&self, stick: Vec2, way: Vec3) -> Vec3 {
@@ -181,7 +191,7 @@ pub struct Pool {
 #[derive(Clone, Copy, Default)]
 pub struct Surroundings<'a> {
     /// The water that is at a place, and not only above or below it. Without it nobody swims.
-    pub water: Option<&'a (dyn Fn(&agentengine_world::World, Vec3) -> Option<Pool> + 'a)>,
+    pub water: Option<&'a (dyn Fn(&World, Vec3) -> Option<Pool> + 'a)>,
     /// Characters that hold still in this step: they stay where they swim, and at what they hold.
     pub still: &'a [Entity],
     /// As in [`step_with_suspended`](crate::Physics::step_with_suspended).
@@ -192,4 +202,13 @@ impl<'a> Surroundings<'a> {
     pub(super) fn without(suspended: &'a [Entity]) -> Self {
         Self { suspended, ..Self::default() }
     }
+}
+
+/// Whether it does something that a [`Stride`](super::Stride) does not know.
+pub(super) fn is_busy(world: &World, entity: Entity) -> bool {
+    world.get::<Agile>(entity).is_some_and(|agile| agile.mode != Mode::Free || agile.small)
+}
+/// In the copy of a world for strides somebody agile is one who walks.
+pub(super) fn walks_only(world: &mut World, entity: Entity) {
+    world.remove::<Agile>(entity);
 }

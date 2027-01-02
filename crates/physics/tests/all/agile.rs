@@ -458,13 +458,19 @@ fn a_file_saved_in_any_mode_goes_on_in_the_same_way() {
     let water = lake(-9., Vec3::new(0.2, 0., 0.));
     let mut modes = std::collections::BTreeSet::new();
     // On a lift that rises and turns, by a ladder, at a ledge, over a fence and through the water.
-    for (start, way) in
-        [([0., 0., -1.], AHEAD), ([2.8, 0., 3.2], AHEAD), ([9., 0., -1.], AHEAD), ([-9., -1., -3.], DOWN)]
-    {
+    for (start, way) in [
+        ([0., 0., -1.], AHEAD),
+        ([2.8, 0., 3.2], AHEAD),
+        ([9., 0., -1.], AHEAD),
+        ([-9., -1., -3.], DOWN),
+        ([12.5, 0., -1.], AHEAD),
+    ] {
         let mut scene = Scene::new();
         block(&mut scene, "floor", [5., -0.5, 0.], [20., 1., 20.]);
         shelf(&mut scene);
         block(&mut scene, "fence", [9., 0.5, -3.], [3., 1., 0.2]);
+        let cliff = block(&mut scene, "cliff", [12.5, 4., -3.], [3., 8., 2.]);
+        scene.world.insert(cliff, Climbable::default());
         let size = Vec3::new(1., 4., 1.);
         let lift = scene.add("lift", at(2.8, 2., 1.), Some(Body::kinematic()), Collider::cuboid(size));
         let ladder = scene.world.spawn("ladder");
@@ -493,7 +499,7 @@ fn a_file_saved_in_any_mode_goes_on_in_the_same_way() {
             }
         }
     }
-    for mode in ["Dive", "Swim", "Hang", "PullUp", "Ladder", "Vault"] {
+    for mode in ["Dive", "Swim", "Hang", "PullUp", "Ladder", "Vault", "Wall"] {
         assert!(modes.iter().any(|seen| seen.starts_with(mode)), "{modes:?}");
     }
 }
@@ -534,11 +540,11 @@ fn what_is_gone_or_forbidden_holds_nobody() {
 
 #[test]
 fn a_ladder_is_not_climbed_through_a_wall_and_needs_no_ledges() {
-    let scene = |wall: bool| {
+    let scene = |wall: Option<f32>| {
         let mut scene = Scene::with_floor();
         block(&mut scene, "roof", [0., 2., -4.], [6., 4., 4.]);
-        if wall {
-            block(&mut scene, "pane", [0., 2., -1.8], [6., 4., 0.1]);
+        if let Some(z) = wall {
+            block(&mut scene, "pane", [0., 2.9, z], [6., 5.8, 0.04]);
         }
         let ladder = scene.add("ladder", at(0., 0., -1.95), None, Collider::cuboid(Vec3::new(0.5, 8., 0.05)));
         scene.world.insert(ladder, Ladder { size: Vec2::new(0.5, 4.) });
@@ -547,15 +553,54 @@ fn a_ladder_is_not_climbed_through_a_wall_and_needs_no_ledges() {
         walk(&mut scene, hero, AHEAD);
         (scene, hero)
     };
-    let (mut behind, hero) = scene(true);
-    behind.run(120);
-    assert_eq!(mode(&behind, hero), Mode::Free);
-    let (mut free, hero) = scene(false);
+    for z in [-1.8, -1.9] {
+        let (mut behind, hero) = scene(Some(z));
+        behind.run(120);
+        assert_eq!(mode(&behind, hero), Mode::Free, "{z}");
+        // And from above.
+        *behind.world.get_mut(hero).unwrap() = at(0., 4., -3.);
+        walk(&mut behind, hero, -AHEAD);
+        behind.run(120);
+        assert_eq!(mode(&behind, hero), Mode::Free, "{z}");
+    }
+    let (mut free, hero) = scene(None);
     until(&mut free, hero, Mode::Ladder, 60);
     until(&mut free, hero, Mode::PullUp, 300);
     until(&mut free, hero, Mode::Free, 120);
     free.run(10);
     near(free.place(hero).y, 4., 0.03);
+}
+
+#[test]
+fn a_fence_that_is_gone_is_no_vault() {
+    let mut scene = Scene::with_floor();
+    let fence = block(&mut scene, "fence", [0., 0.5, -3.], [4., 1., 0.3]);
+    let hero = hero(&mut scene, 0., 0., -1.9);
+    walk(&mut scene, hero, AHEAD);
+    scene.run(3);
+    jump(&mut scene, hero);
+    until(&mut scene, hero, Mode::Vault, 3);
+    scene.world.remove::<Collider>(fence);
+    scene.run(2);
+    assert_eq!(mode(&scene, hero), Mode::Free);
+    assert!(scene.place(hero).y < 0.3);
+}
+
+#[test]
+fn a_current_lifts_as_fast_as_it_is_and_a_sheet_over_the_head_takes_the_breath() {
+    let mut scene = Scene::new();
+    let hero = hero(&mut scene, 0., -8., -3.);
+    let water = lake(-20., Vec3::new(0., 1., 0.));
+    scene.world.get_mut::<Agile>(hero).unwrap().mode = Mode::Dive;
+    swim(&mut scene, &water, 1);
+    near(scene.world.get::<Character>(hero).unwrap().velocity.y, 5. / 60., 1e-4);
+
+    let mut scene = Scene::with_floor();
+    let hero = self::hero(&mut scene, 0., 0., 0.);
+    let sheet = |_: &World, at: Vec3| (1.4..=1.8).contains(&at.y).then_some(Pool { height: 1.8, flow: Vec3::ZERO });
+    swim(&mut scene, &sheet, 5);
+    let agile = scene.world.get::<Agile>(hero).unwrap();
+    assert_eq!((agile.mode, agile.under), (Mode::Free, 5));
 }
 
 #[test]
@@ -609,6 +654,8 @@ fn numbers_out_of_the_world_stay_numbers() {
     }
     let (physics, _) = load_with::<Physics>(b"{\"unit\": -1}", Reader::tolerant()).unwrap();
     assert_eq!(physics.unit, 1.);
+    let small = load_with::<Physics>(&save(&Physics::with_unit(5e-4)), Reader::tolerant()).unwrap().0;
+    assert_eq!(small.unit, 5e-4);
     let fault = load_with::<Physics>(b"{\"unit\": -1}", Reader::strict()).err().unwrap();
     assert!(fault.to_string().contains("out of range"), "{fault}");
 }
@@ -624,6 +671,27 @@ fn only_who_dived_grows_around_its_middle() {
     scene.world.get_mut::<Collider>(hero).unwrap().offset.y = 0.9;
     scene.run(1);
     near(scene.world.get::<Collider>(hero).unwrap().offset.y, 0.9, 0.);
+}
+
+#[test]
+fn a_stride_is_for_who_walks_and_stops_where_it_holds_on() {
+    let mut scene = Scene::with_floor();
+    let ladder = scene.world.spawn("ladder");
+    scene.world.with(ladder, at(0., 0., -2.)).with(ladder, Ladder::default());
+    let hero = hero(&mut scene, 0., 0., 0.);
+    walk(&mut scene, hero, AHEAD);
+    scene.run(5);
+    let (mut query, mut stride) =
+        (scene.physics.walking(&scene.world, hero).unwrap(), scene.physics.stride(&scene.world, hero).unwrap());
+    while let Ok(real) = scene.physics.stride(&scene.world, hero) {
+        assert_eq!(stride, real);
+        query.advance(&mut stride).unwrap();
+        scene.run(1);
+    }
+    assert_eq!(mode(&scene, hero), Mode::Ladder);
+    query.renew(&scene.world).unwrap();
+    (0..30).for_each(|_| query.advance(&mut stride).unwrap());
+    assert!(stride.place.position.z < -2., "it walks on: {:?}", stride.place);
 }
 
 /// Somebody who wants something else all the time, among crooked rocks, ladders, a lift and water.

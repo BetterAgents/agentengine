@@ -489,7 +489,7 @@ impl Playing {
         }
     }
 
-    fn target(&self, machine: &Machine, state: &Ready, given: &BTreeMap<String, Parameter>) -> [f64; 2] {
+    pub(crate) fn target(&self, machine: &Machine, state: &Ready, given: &BTreeMap<String, Parameter>) -> [f64; 2] {
         [&state.blend, &state.blend_y].map(|name| name.as_ref().map_or(0.0, |name| machine.parameter(name, given)))
     }
 }
