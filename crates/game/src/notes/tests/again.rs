@@ -192,6 +192,21 @@ fn a_window_of_an_older_build_asks_for_the_new_one() {
     assert!(matches!(ask, Ask::Try { is_old: true, .. }), "{ask:?}");
     click(&mut host, "repaired/try");
     assert!(host.notes.again.trial.is_none() && line(&host).contains("cannot be started"), "{}", line(&host));
+    // What the new one says reaches nobody, so it must not take it for told.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tool = _folder.path().join("tool.sh");
+        std::fs::write(&tool, "#!/bin/sh\nprintf %s \"$AGENTENGINE_UNREAD\" > unread\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        answer(&kept, json!({"old": [std::process::id()], "tool": tool}));
+        looks_again(&mut host);
+        choose(&mut host, "repaired/try");
+        while host.notes.again.ask() == Ask::Wrong {
+            looks_again(&mut host);
+        }
+        assert_eq!(std::fs::read_to_string(_folder.path().join("unread")).unwrap(), "1");
+    }
     // In a room nobody can go anywhere.
     #[cfg(feature = "p2p")]
     {
@@ -429,6 +444,68 @@ fn what_was_sent_to_the_game_stays_with_it() {
 }
 
 #[test]
+fn what_an_agent_holds_in_the_game_of_the_player_goes_on_there() {
+    let (_folder, mut host, _) = tries();
+    host.end_trial();
+    host.key("d", true, None).unwrap();
+    window(&mut host, &[key(KEY_ENTER)]);
+    choose(&mut host, "repaired/try");
+    assert!(!host.session.controls.held("d"), "the trial has free hands");
+    host.end_trial();
+    assert!(host.session.controls.held("d") && !host.session.controls.held("enter"));
+    let before = here(&host);
+    steps(&mut host, 10);
+    assert!(here(&host) > before);
+}
+
+#[test]
+fn words_on_the_card_go_only_when_they_are_told_twice() {
+    let (_folder, mut host, _) = tries();
+    let warns = |host: &mut Host<Pond>| host.notes.menu.ui().unwrap().tree().to_string().contains("drop your words");
+    for (id, button) in [("foot/again", "Once more"), ("foot/back", "My game"), ("repaired/try", "Try it")] {
+        window(&mut host, &[key(KEY_F7), up(KEY_F7)]);
+        window(&mut host, &[Input::Text("better, but too loud".into())]);
+        let (tick, tries) = (host.session.tick, host.notes.again.trial.is_some());
+        click(&mut host, id);
+        window(&mut host, &[]);
+        assert!(host.notes.is_open() && warns(&mut host), "{button}");
+        assert_eq!((host.session.tick, host.notes.again.trial.is_some()), (tick, tries));
+        // Whoever writes on wants to keep them.
+        host.notes.card.as_mut().unwrap().page.to_field = true;
+        window(&mut host, &[]);
+        window(&mut host, &[Input::Text("!".into())]);
+        window(&mut host, &[]);
+        assert!(!warns(&mut host));
+        click(&mut host, id);
+        click(&mut host, id);
+        assert!(!host.notes.is_open() && host.notes.again.trial.is_some() == (id != "foot/back"), "{button}");
+    }
+}
+
+#[test]
+fn whoever_closes_the_window_and_chooses_at_once_closes_it() {
+    use agentengine_remote::SimSide as _;
+    let (_folder, mut host, _) = tries();
+    window(&mut host, &[key(KEY_F7), up(KEY_F7)]);
+    host.quit().unwrap();
+    click(&mut host, "foot/back");
+    host.tend_trial();
+    assert!(host.notes.again.trial.is_none() && host.session.quit);
+}
+
+#[test]
+fn a_drive_without_second_names_keeps_both_answers() {
+    let folder = tempfile::tempdir().unwrap();
+    let (whole, file) = (folder.path().join("whole"), folder.path().join("verdict-1.json"));
+    std::fs::write(&whole, "new").unwrap();
+    super::super::again::put(&whole, &file).unwrap();
+    std::fs::write(&whole, "other").unwrap();
+    let error = super::super::again::put(&whole, &file).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "new");
+}
+
+#[test]
 fn once_more_has_the_files_of_now() {
     let (folder, mut host, _) = tries();
     let prefab = folder.path().join("assets/prefabs/duck.toml");
@@ -637,6 +714,9 @@ fn the_cards_of_a_trial_are_whole_in_every_window() {
             window(&mut host, &[key(KEY_F7)]);
             let page = &mut host.notes.card.as_mut().unwrap().page;
             (page.pad, page.ask, page.more) = (pad, ask.clone(), *name != "judge");
+            if *name == "judge" {
+                (page.text, page.sure) = ("better, but too loud".into(), Some(card::Do::Again));
+            }
             window(&mut host, &[]);
             window(&mut host, &[]);
             let picture = host.take(&Shot::new(size)).unwrap();
@@ -646,6 +726,8 @@ fn the_cards_of_a_trial_are_whole_in_every_window() {
             }
             let ui = host.notes.menu.ui().unwrap();
             assert!(ui.problems().is_empty(), "{name} {size:?} {:#?}\n{}", ui.problems(), ui.tree());
+            window(&mut host, &[key(KEY_ESCAPE), up(KEY_ESCAPE)]);
+            // Words want it twice.
             window(&mut host, &[key(KEY_ESCAPE), up(KEY_ESCAPE)]);
             assert!(!host.notes.is_open());
         }

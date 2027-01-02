@@ -340,6 +340,8 @@ fn wait(context: &mut Context, root: &Path) -> Result<()> {
     let (mut seen, mut looked) = (has_window(), Instant::now());
     let mut last = Instant::now();
     loop {
+        // Whoever has given up does not hear of it, so it stays new for the next one.
+        context.go_on()?;
         let (new, tried) = (unread(root), better(root, "read"));
         let all: Vec<Value> = new.iter().chain(&tried).map(Note::to_value).collect();
         if !all.is_empty() {
@@ -351,7 +353,6 @@ fn wait(context: &mut Context, root: &Path) -> Result<()> {
             known(context, &tried.iter().collect::<Vec<_>>(), first, "read");
             return Ok(());
         }
-        context.go_on()?;
         if context.left().is_zero() {
             let fix = if seen {
                 "call it again, or with `--timeout 2h`. Every other command tells of a new note too"
@@ -877,6 +878,9 @@ mod tests {
             context.most = 4;
             wait(&mut context, root).map(|()| context.take())
         };
+        let mut given_up = context(root);
+        given_up.cancelled.store(true, std::sync::atomic::Ordering::Release);
+        assert!(super::wait(&mut given_up, root).is_err());
         assert!(wait().unwrap().contains("thing 4"));
         let rest = wait().unwrap();
         assert!(rest.contains("thing 5") && rest.contains("thing 6") && !rest.contains("thing 4"), "{rest}");

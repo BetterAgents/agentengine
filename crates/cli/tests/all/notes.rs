@@ -17,6 +17,9 @@ fn a_game_for_each_note_beside_the_others() {
     let first = game.games();
     note(&game, 1, "too high");
     note(&game, 2, "too red");
+    // A window that starts something reads nothing of it.
+    let quiet = game.command(&["hash"]).env("AGENTENGINE_UNREAD", "1").output().unwrap();
+    assert!(quiet.status.success() && !String::from_utf8_lossy(&quiet.stderr).contains("note 1"));
     // Whoever does something else hears of them.
     says(&game.good(&["hash"]), &["note 1 from the player: \"too high\" at coin and 1 more", "agentengine notes 1"]);
 

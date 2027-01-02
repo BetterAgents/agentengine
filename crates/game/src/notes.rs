@@ -669,10 +669,11 @@ impl<G: Game> Host<G> {
         card.page.fault = written.err().map(|fault| fault.to_string()).unwrap_or_default();
         let is_kept = has_words && card.page.fault.is_empty();
         match card.page.todo.take() {
-            Some(Do::Drop) if card.page.text.trim().is_empty() || card.page.sure => {
-                return self.close_card(card, false);
+            // What they have written goes with it, and only they can want that.
+            Some(what @ (Do::Drop | Do::Try | Do::Again | Do::Back)) if has_words && card.page.sure != Some(what) => {
+                card.page.sure = Some(what);
             }
-            Some(Do::Drop) => card.page.sure = true,
+            Some(Do::Drop) => return self.close_card(card, false),
             Some(Do::End) if matches!(card.page.ask, Ask::Judge { .. }) => {
                 // They go on trying. Words want a button that says what they mean.
                 if !has_words {

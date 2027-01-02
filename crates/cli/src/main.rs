@@ -134,6 +134,7 @@ fn main() -> ExitCode {
         }
         // Whoever works for a player hears of them at the next answer, and has to ask for nothing.
         if !matches!(command.as_str(), "notes" | "hook" | "version" | "--version")
+            && std::env::var_os(agentengine_remote::UNREAD).is_none()
             && let Some(news) = notes::news(&folder)
         {
             out::complain(&news);

@@ -836,6 +836,15 @@ impl Controls {
     pub(crate) fn take_seats(&mut self, seats: Shared<Places>) {
         self.places = seats;
     }
+    /// What somebody holds and taps by a name, as it was `before` another game had these hands.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn take_holds(&mut self, before: &Self) {
+        (self.held, self.tapped) = (before.held.clone(), before.tapped.clone());
+        self.lifted.clone_from(&before.lifted);
+        self.keys.clone_from(&before.keys);
+        self.down.extend(before.keys.keys());
+        self.pressed.extend(before.keys.keys().filter(|key| before.pressed.contains(key)));
+    }
     /// The player looks at the window. Without focus no key is down.
     pub fn focused(&self) -> bool {
         self.focused

@@ -90,13 +90,27 @@ fn publish(whole: &Path, folder: &Path, answer: u32) -> std::io::Result<()> {
     for file in names.map(|more| folder.join(format!("verdict-{answer}{more}.json"))) {
         match fs::hard_link(whole, &file) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            // Some drives have no second name for a file.
-            Err(_) if !file.exists() => return fs::rename(whole, file),
-            Err(_) => {}
             Ok(()) => return Ok(()),
+            // Some drives have no second name for a file.
+            Err(_) => match put(whole, &file) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                done => return done,
+            },
         }
     }
     Ok(())
+}
+
+/// The same without a link. Only one of two can make this file.
+pub(super) fn put(whole: &Path, file: &Path) -> std::io::Result<()> {
+    let text = fs::read(whole)?;
+    let mut new = File::create_new(file)?;
+    let done = new.write_all(&text).and_then(|()| new.sync_all());
+    if done.is_err() {
+        drop(new);
+        let _ = fs::remove_file(file);
+    }
+    done
 }
 
 /// The card has no room for a whole report.
@@ -277,6 +291,8 @@ impl<G: Game> Host<G> {
     fn enter(&self, session: &mut crate::session::Session<G>, offer: &Offer) -> Result<Carried> {
         let folder = self.folder_of(offer.number.into());
         // With the files of now, also for what comes into it later. What was sent to their own game is for that one.
+        #[cfg(feature = "mods")]
+        session.read_layers()?;
         session.restart_with(
             facts(&folder).and_then(|facts| facts["scene"].as_str().map(str::to_owned)).as_deref(),
             true,
@@ -341,11 +357,14 @@ impl<G: Game> Host<G> {
         let Some(mut real) = trial.real.take::<Self>() else { return };
         self.notes.again.put_off(&trial.offer);
         // Where they were in a menu and who has which place is theirs. Only the gamepads can be others now.
-        let (menu, seats) = (std::mem::take(&mut real.menu), real.session.controls.seats());
+        let (menu, before) = (std::mem::take(&mut real.menu), real.session.controls.clone());
+        let seats = before.seats();
         let (clock, was_held) = (self.menu.clock, self.panel.held);
         drop(self.take_turns(*real));
         self.menu = menu;
         self.session.controls.take_seats(seats);
+        // What an agent has pressed there goes on. The fingers of the player have done something else since.
+        self.session.controls.take_holds(&before);
         if was_held {
             // They have held the trial. Their game was not held when it began.
             self.panel.hold = Some(false);
@@ -354,6 +373,8 @@ impl<G: Game> Host<G> {
             Some((_, until)) if until.is_infinite() && self.notes.writing.is_empty() => None,
             line => line.map(|(text, until)| (text, until - clock + self.menu.clock)),
         };
+        // They close the window and choose something in the same picture.
+        self.session.quit |= self.notes.again.closes;
     }
     /// Whoever ends the program means both games.
     pub(crate) fn closes(&mut self) {
@@ -385,6 +406,8 @@ impl<G: Game> Host<G> {
     fn start_new(&mut self, offer: &Offer) {
         let mut command = Command::new(&offer.tool);
         command.args(["restart", "--game", &std::process::id().to_string()]).current_dir(&self.session.root);
+        // Nobody reads what it says, so what is new waits for whoever does.
+        command.env(agentengine_remote::UNREAD, "1");
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         // It lives longer than this window.
         #[cfg(unix)]

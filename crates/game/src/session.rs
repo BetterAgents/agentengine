@@ -1309,6 +1309,18 @@ impl Session<dyn AnyGame> {
     pub fn reload_all_scenes(&mut self) -> Result<String, Vec<Fault>> {
         self.bring(true)
     }
+    /// A copy does not look after the folders of mods. This reads them once, for somebody who begins anew in it.
+    #[cfg(all(feature = "mods", not(feature = "packaged")))]
+    pub(crate) fn read_layers(&mut self) -> Result<()> {
+        if self.base().layers.is_none() || self.owns_layers {
+            return Ok(());
+        }
+        let code = self.files.code_changed;
+        self.owns_layers = true;
+        let done = self.reload_scenes();
+        (self.owns_layers, self.files.code_changed) = (false, code);
+        done.map(|_| ()).map_err(|mut faults| faults.swap_remove(0))
+    }
     fn bring(&mut self, exact: bool) -> Result<String, Vec<Fault>> {
         #[cfg(not(all(feature = "mods", not(feature = "packaged"))))]
         let _ = exact;

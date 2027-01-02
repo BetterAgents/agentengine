@@ -28,6 +28,18 @@ pub enum Do {
     Other,
 }
 
+impl Do {
+    /// How the button is called that leaves the card without its words.
+    fn button(self) -> Option<&'static str> {
+        match self {
+            Self::Try => Some("Try it"),
+            Self::Again => Some("Once more"),
+            Self::Back => Some("My game"),
+            _ => None,
+        }
+    }
+}
+
 /// What the card wants to know.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Ask {
@@ -57,8 +69,8 @@ pub struct Page {
     pub is_above: bool,
     /// They hold a gamepad.
     pub pad: bool,
-    /// Words are there and somebody wants to drop them. That takes a second press.
-    pub sure: bool,
+    /// Words are there and this drops them. That takes a second press.
+    pub sure: Option<Do>,
     /// The field wants the keys back after a click on the picture.
     pub to_field: bool,
     pub todo: Option<Do>,
@@ -147,7 +159,7 @@ impl Page {
                 .placeholder(if judges { "what is still wrong, if it is" } else { "say it in your words" })
                 .text_field("", &mut self.text);
             if field.changed() && self.text != before {
-                (self.sure, self.fault, self.refused) = (false, String::new(), String::new());
+                (self.sure, self.fault, self.refused) = (None, String::new(), String::new());
             }
             if field.submitted() && !judges {
                 self.todo = Some(Do::Keep);
@@ -165,7 +177,7 @@ impl Page {
                         }
                         if ui.button(word).clicked() {
                             turn(&mut self.text, word);
-                            (self.sure, self.to_field) = (false, !self.pad);
+                            (self.sure, self.to_field) = (None, !self.pad);
                         }
                     }
                 });
@@ -175,6 +187,10 @@ impl Page {
             }
             if !self.refused.is_empty() {
                 ui.color(agentengine_ui::Tone::Bad).id("refused").paragraph(&self.refused);
+            }
+            if let Some(button) = self.sure.and_then(Do::button) {
+                let text = format!("Press {button} again to drop your words");
+                ui.color(agentengine_ui::Tone::Warn).id("sure").paragraph(text);
             }
             if judges {
                 return self.verdict(ui);
@@ -186,10 +202,11 @@ impl Page {
                     ui.grow(1).id("who").caption("The agent gets this moment with it.");
                 }
                 let (drop, keep) = if self.pad { ("Drop (B)", "Keep (Start)") } else { ("Drop (Esc)", "Keep (Enter)") };
-                if self.sure {
+                let is_sure = self.sure == Some(Do::Drop);
+                if is_sure {
                     ui.color(agentengine_ui::Tone::Warn);
                 }
-                let drop = if self.sure { "Press again to drop it" } else { drop };
+                let drop = if is_sure { "Press again to drop it" } else { drop };
                 if ui.id("drop").height(30).button(drop).clicked() {
                     self.todo = Some(Do::Drop);
                 }

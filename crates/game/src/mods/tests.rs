@@ -287,6 +287,25 @@ fn overlapping_runs_copies_nested_steps_and_replays_use_their_own_tables() -> Re
 }
 
 #[test]
+fn a_copy_that_begins_anew_can_have_the_mods_of_now() -> Result<()> {
+    let root = tempdir()?;
+    let choices = three(root.path());
+    let main = Play::<Sample>::with_mods(root.path(), 1, None, &choices)?;
+    let mut copy = Play::from_session(main.host.session.copy()?);
+    write(&root.path().join("mods/gold"), "tune.add.toml", "rate = 11");
+    write(&root.path().join("mods/blue"), "prefabs/tip.add.toml", "ink.amount = 12");
+    copy.host.session.read_layers()?;
+    copy.host.session.restart(None)?;
+    assert_eq!((copy.step(1).game().points, ink(&copy, "note").amount), (11, 12));
+    assert_eq!((rates(&main), ink(&main, "note").amount), ((4, 5, 3, 18), 9));
+    // What does not load is told, and the copy stays as it was.
+    write(&root.path().join("mods/gold"), "tune.add.toml", "rate = ");
+    assert!(copy.host.session.read_layers().is_err());
+    assert_eq!(copy.step(1).game().points, 22);
+    Ok(())
+}
+
+#[test]
 fn every_table_rule_reads_the_whole_candidate_before_publication() -> Result<()> {
     use agentengine_core::table::Table;
     static METALS: Table<BTreeMap<String, u32>> = Table::new("metals.toml", "iron = 3");

@@ -31,7 +31,8 @@ pub fn carry(old: &Value, new: &Value, state: &mut Value, same_map: bool) -> Car
     }
     let mut worlds = Vec::new();
     numbers(old, new, state, &mut worlds);
-    Course { all: &worlds, here: &worlds, same_map }.both(old, new, state, "", &mut told);
+    let gone = gone([old, new, state], same_map);
+    Course { all: &worlds, here: &worlds, same_map, gone: gone.as_ref() }.both(old, new, state, "", &mut told);
     told
 }
 
@@ -51,6 +52,24 @@ fn is_map(value: &Value) -> bool {
     value["map"].is_string() && ["hash", "present", "changes", "world"].iter().all(|key| !value[key].is_null())
 }
 
+/// A saved map names none of the things in its files. This is which of their numbers mean nothing in the state, or `None`
+/// if nobody knows what any of them means.
+fn gone([old, new, state]: [&Value; 3], same_map: bool) -> Option<BTreeSet<String>> {
+    if [old, new, state].into_iter().any(is_map) {
+        let is_same =
+            same_map && ["map", "layout"].iter().all(|key| old[*key] == new[*key] && old[*key] == state[*key]);
+        let all = state["removed"].as_array().into_iter().flatten();
+        return is_same.then(|| all.filter_map(|id| id.as_str().map(str::to_owned)).collect());
+    }
+    let mut all = BTreeSet::new();
+    let keys: BTreeSet<&String> =
+        [old, new, state].iter().filter_map(|one| one.as_object()).flat_map(Map::keys).collect();
+    for key in keys {
+        all.extend(gone([&old[key], &new[key], &state[key]], same_map)?);
+    }
+    Some(all)
+}
+
 /// What the numbers of one world mean in the three states.
 struct Numbers {
     /// Which world of the old start it is.
@@ -58,6 +77,8 @@ struct Numbers {
     names: [BTreeMap<String, String>; 3],
     /// Those without a name that are not what they were.
     others: BTreeSet<String>,
+    /// All that one of the two starts has, and what it ends with.
+    known: BTreeSet<String>,
     /// All that the state has.
     there: BTreeSet<String>,
 }
@@ -75,7 +96,8 @@ impl Numbers {
         };
         let (was, is) = (nameless(three[OLD]), nameless(three[NEW]));
         let others = was.keys().chain(is.keys()).filter(|id| was.get(*id) != is.get(*id)).cloned().collect();
-        Self { of: world, names, others, there: three[STATE].iter().map(id).collect() }
+        let known = three[OLD].iter().chain(three[NEW]).map(id).collect();
+        Self { of: world, names, others, known, there: three[STATE].iter().map(id).collect() }
     }
     /// Whether `old` of the old start is the thing `other` of the state with this number.
     fn same(&self, old: &str, other: &str, which: usize) -> bool {
@@ -89,8 +111,8 @@ impl Numbers {
     /// It means the same everywhere, so it can be written as it is.
     fn is_steady(&self, id: &str) -> bool {
         let [old, new, state] = self.names.each_ref().map(|names| names.get(id));
-        let is_known = new.is_some() || old.is_some() || self.others.contains(id);
-        old == new && new == state && !self.others.contains(id) && (!is_known || self.there.contains(id))
+        let is_there = !self.known.contains(id) || self.there.contains(id);
+        old == new && new == state && !self.others.contains(id) && is_there
     }
 }
 
@@ -114,6 +136,8 @@ struct Course<'a> {
     /// The world around, or all of them outside of any.
     here: &'a [Numbers],
     same_map: bool,
+    /// As [`gone`] tells it.
+    gone: Option<&'a BTreeSet<String>>,
 }
 
 impl Course<'_> {
@@ -148,7 +172,8 @@ impl Course<'_> {
         other.keys().find(|key| self.same_text(old, key, which)).cloned()
     }
     fn is_steady_text(&self, text: &str) -> bool {
-        !is_number(text) || self.all.iter().all(|world| world.is_steady(text))
+        !is_number(text)
+            || self.gone.is_some_and(|gone| !gone.contains(text)) && self.all.iter().all(|world| world.is_steady(text))
     }
     fn is_steady(&self, value: &Value) -> bool {
         match value {
@@ -157,6 +182,12 @@ impl Course<'_> {
             Value::Array(all) => all.iter().all(|value| self.is_steady(value)),
             _ => true,
         }
+    }
+
+    /// A table by the numbers of things, if it is one. Where they mean something else, it goes as a whole or not at all: the
+    /// game can also have texts that look like them, and the value of one would get to another.
+    fn has_steady_keys(&self, all: &Fields) -> bool {
+        all.keys().all(|key| self.is_steady_text(key))
     }
 
     fn both(&self, old: &Value, new: &Value, state: &mut Value, at: &str, told: &mut Carried) {
@@ -172,7 +203,9 @@ impl Course<'_> {
         if self.same(old, new, NEW) {
             return;
         }
-        if let (Value::Object(was), Value::Object(is), Value::Object(has)) = (old, new, &mut *state) {
+        if let (Value::Object(was), Value::Object(is), Value::Object(has)) = (old, new, &mut *state)
+            && [was, is, has].into_iter().all(|all| self.has_steady_keys(all))
+        {
             return self.fields(was, is, has, at, &[], told);
         }
         let is_steady = self.is_steady(new);
@@ -210,27 +243,24 @@ impl Course<'_> {
     }
 
     fn fields(&self, was: &Fields, is: &Fields, has: &mut Fields, at: &str, skips: &[&str], told: &mut Carried) {
-        let mut found = BTreeSet::new();
-        for (old_key, was) in was.iter().filter(|(key, _)| !skips.contains(&key.as_str())) {
-            let (key, there) = (self.key(old_key, is, NEW), self.key(old_key, has, STATE));
-            let at = join(at, there.as_ref().unwrap_or(old_key));
-            let state = there.as_ref().and_then(|key| has.get_mut(key));
-            match (key.as_ref().map(|key| &is[key]), state) {
+        let is_ours = |key: &String| !skips.contains(&key.as_str());
+        for (key, was) in was.iter().filter(|(key, _)| is_ours(key)) {
+            let at = join(at, key);
+            match (is.get(key), has.get_mut(key)) {
                 (Some(is), Some(state)) => self.both(was, is, state, &at, told),
                 (Some(is), None) if !self.same(was, is, NEW) => told.left.push(format!("{at}: it was gone there")),
-                (None, Some(state)) if self.same(was, state, STATE) && self.is_steady_text(old_key) => {
+                (None, Some(state)) if self.same(was, state, STATE) => {
                     told.taken.push(format!("{at}: it is gone now"));
-                    there.and_then(|key| has.remove(&key));
+                    has.remove(key);
                 }
                 (None, Some(state)) => told.left.push(format!("{at}: it is gone now, and {} there", short(state))),
                 _ => {}
             }
-            found.extend(key);
         }
-        for (key, is) in is.iter().filter(|(key, _)| !skips.contains(&key.as_str()) && !found.contains(*key)) {
+        for (key, is) in is.iter().filter(|(key, _)| is_ours(key) && !was.contains_key(*key)) {
             let at = join(at, key);
             match has.get(key) {
-                _ if !self.is_steady_text(key) || !self.is_steady(is) => {
+                _ if !self.is_steady(is) => {
                     told.left.push(format!("{at}: {} is new, and not all of it is there", self.spoken(is, NEW)));
                 }
                 None => {
@@ -388,8 +418,8 @@ mod tests {
         let new = world(&[("0v0", "wolf", wolf), ("1v0", "hen", json!({})), ("2v0", "goose", json!({}))]);
         let mut state = old.clone();
         let told = carry(&old, &new, &mut state, false);
-        assert_eq!(state["world"]["entities"][0]["with"], json!({"fears": {"1v0": 2}, "speed": 4}), "{told:?}");
-        assert!(told.left.iter().any(|one| one.starts_with("wolf/fears/2v0: 1 is new")), "{told:?}");
+        assert_eq!(state["world"]["entities"][0]["with"], json!({"fears": {}, "speed": 4}), "{told:?}");
+        assert!(told.left.iter().any(|one| one.starts_with("wolf/fears: ") && one.contains("goose")), "{told:?}");
         // One without a name is only the same if it is the same.
         let old = world(&[("0v0", "wolf", json!({"prey": null})), ("1v0", "", json!({"hp": 1}))]);
         let mut new = world(&[("0v0", "wolf", json!({"prey": "1v0"})), ("1v0", "", json!({"hp": 1}))]);
@@ -410,6 +440,37 @@ mod tests {
         let told = carry(&old, &new, &mut state, false);
         assert_eq!(state["world"]["entities"][0]["with"], wolf(3), "{told:?}");
         assert_eq!(told.taken, ["wolf/walker/speed: 9 is 3 now"]);
+    }
+
+    #[test]
+    fn a_table_by_numbers_goes_as_a_whole_or_not_at_all() {
+        // These are words of the game, and hen and goose have changed places.
+        let one = |a: i32, b: i32, ids: [&str; 2]| {
+            let wolf = json!({"marks": {"1v0": a, "2v0": b}, "speed": a});
+            world(&[("0v0", "wolf", wolf), (ids[0], "hen", json!({})), (ids[1], "goose", json!({}))])
+        };
+        let (old, new) = (one(1, 2, ["1v0", "2v0"]), one(5, 2, ["2v0", "1v0"]));
+        let mut state = old.clone();
+        let told = carry(&old, &new, &mut state, false);
+        let wolf = &state["world"]["entities"][0]["with"];
+        assert_eq!(*wolf, json!({"marks": {"1v0": 1, "2v0": 2}, "speed": 5}), "{told:?}");
+        assert!(told.left.iter().any(|one| one.starts_with("wolf/marks: ")), "{told:?}");
+        // Where all stay in their places each value goes by itself.
+        let new = one(5, 2, ["1v0", "2v0"]);
+        let mut state = old.clone();
+        state["world"]["entities"][0]["with"]["marks"]["2v0"] = 7.into();
+        carry(&old, &new, &mut state, false);
+        assert_eq!(state["world"]["entities"][0]["with"]["marks"], json!({"1v0": 5, "2v0": 7}));
+    }
+
+    #[test]
+    fn nobody_is_told_of_a_thing_that_has_ended() {
+        let one = |prey: Value| world(&[("0v0", "wolf", json!({"prey": prey})), ("1v0", "", json!({"hp": 1}))]);
+        let (old, new) = (one(Value::Null), one("1v0".into()));
+        let mut state = world(&[("0v0", "wolf", json!({"prey": null}))]);
+        let before = state.clone();
+        let told = carry(&old, &new, &mut state, false);
+        assert!(state == before && told.left.iter().any(|one| one.starts_with("wolf/prey: ")), "{told:?}");
     }
 
     #[test]
@@ -452,6 +513,25 @@ mod tests {
         let mut state = map(1, json!({}), 5);
         state["map"]["layout"] = json!([{"first": "1v0", "len": 1}]);
         assert!(carry(&old, &new, &mut state, true).taken.is_empty());
+    }
+
+    #[test]
+    fn what_points_into_a_map_goes_only_where_its_numbers_mean_the_same() {
+        let game = |hash: u32, goal: Value, removed: Value| {
+            let world = json!({"entities": [], "free": []});
+            let map = json!({"map": "level", "hash": hash, "layout": [], "present": [], "removed": removed, "changes": {},
+                "world": world});
+            json!({"map": map, "goal": goal})
+        };
+        let (old, new) = (game(1, Value::Null, json!([])), game(2, "1v0".into(), json!([])));
+        for (removed, same_map, goal) in
+            [(json!([]), false, Value::Null), (json!(["1v0"]), true, Value::Null), (json!([]), true, "1v0".into())]
+        {
+            let mut state = game(1, Value::Null, removed);
+            let told = carry(&old, &new, &mut state, same_map);
+            assert_eq!(state["goal"], goal, "{told:?}");
+            assert_eq!(told.left.iter().any(|one| one.starts_with("goal: ")), goal.is_null(), "{told:?}");
+        }
     }
 
     #[test]

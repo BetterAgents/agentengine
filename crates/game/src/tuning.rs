@@ -255,6 +255,7 @@ mod tests {
         assert_eq!((BASE.speed, FIRST.speed, LATER.speed), (1., 1., 1.));
     }
 
+    #[cfg(not(feature = "packaged"))]
     #[test]
     fn a_thread_goes_back_to_the_values_of_a_moment() {
         static FIRST: Tuning<Tune> = Tuning::new("first.toml", "speed = 1\nlives = []");
