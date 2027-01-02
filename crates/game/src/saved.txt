@@ -1,3 +1,4 @@
+Agile: swim dive climb ledge vault marked swim_speed climb_speed mode on hold away ticks gone depth under place rest small
 Air: size round density color
 Ambient2: color energy
 Animator: model graph state fade speed parameters layers goals playing fired moved
@@ -17,6 +18,7 @@ Cells: at rows legend
 Character2: walk jump drop velocity on_ground ground wall max_slope step_height snap acceleration air_acceleration gravity_scale push mass up
 Character: walk jump drop velocity on_ground ground wall max_slope step_height snap acceleration air_acceleration gravity_scale push mass up
 Clearing: radius size soft of
+Climbable: wall ledge
 Collider2: shape friction restitution sensor one_way offset degrees layers hits
 Collider: shape friction restitution sensor one_way offset rotation layers hits
 Cover: amount size height wind shade seed draw
@@ -45,6 +47,7 @@ Hearing: walls measure ear rays
 Hidden:
 Joint2: to kind anchor to_anchor collide strength
 Joint: to kind anchor to_anchor collide strength
+Ladder: size
 Layer2: color second grain texture normal size roughness
 Layer: by color texture normal tile roughness amount soft size mask
 Light2: color energy radius falloff angle softness height shadows size depth visible
@@ -59,6 +62,7 @@ Material: color metallic roughness emission energy finish texture normal tile sh
 Memory: stops next goal planned version queued ticks pace nearest stalled slim squeezes cramped door hold seen velocity cross flat
 MeshTint: texture center size
 MirrorRoom: size
+Moment: motion hold away gone above velocity
 Motion: active kind target flat aim seen was feet zone place speed lead lead_speed arm arm_speed side side_speed pivot glide glide_speed turns turns_speed blocked past reach zoom zoom_speed kick kick_speed punch punch_speed steps pace pace_speed turn_speed alone fly shaken blend
 Motor: speed target strength
 Movable:
@@ -118,6 +122,7 @@ Track: state playing
 Trail: from to color seconds speed glow width on past carried ticks held
 Transform2: position degrees scale
 Transform: position rotation scale
+Traversal: now before lasted since time by_physics
 Turns: speed
 WalkArea: size name cost
 WalkLink: to both_ways area cost open wait

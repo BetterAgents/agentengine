@@ -16,7 +16,7 @@ use std::f32::consts::PI;
 
 /// What the whole body is busy with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
-pub enum Motion {
+pub enum Feat {
     /// Nothing but what its graph says.
     #[default]
     Free,
@@ -29,7 +29,7 @@ pub enum Motion {
     Vault,
 }
 
-impl Motion {
+impl Feat {
     /// The state or the clip of a model that is played instead.
     pub fn name(self) -> &'static str {
         match self {
@@ -49,7 +49,7 @@ impl Motion {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
 #[reflect(default)]
 pub struct Moment {
-    pub motion: Motion,
+    pub motion: Feat,
     /// What it holds, in the world: an edge, a place on a wall, or the middle of a ladder at the height of the feet.
     pub hold: Vec3,
     /// Level and away from that.
@@ -87,7 +87,7 @@ impl Traversal {
     /// Take the moment of a new step. Gives `None` when there is nothing to see any more.
     pub fn next(old: Option<&Self>, now: Moment, seconds: f64) -> Option<Self> {
         let Some(mut own) = old.copied() else {
-            return (now.motion != Motion::Free).then_some(Self { now, ..Self::default() });
+            return (now.motion != Feat::Free).then_some(Self { now, ..Self::default() });
         };
         own.since += seconds;
         own.time += seconds;
@@ -95,7 +95,7 @@ impl Traversal {
             (own.before, own.lasted, own.since) = (own.now, own.since, 0.);
         }
         own.now = now;
-        (now.motion != Motion::Free || own.since < CHANGE).then_some(own)
+        (now.motion != Feat::Free || own.since < CHANGE).then_some(own)
     }
 }
 
@@ -250,7 +250,7 @@ pub(crate) fn apply(
     let rest = &rest;
     let time = traversal.time;
     let shape = |moment: &Moment, since: f64| -> Option<Pose> {
-        if moment.motion == Motion::Free {
+        if moment.motion == Feat::Free {
             return None;
         }
         if let Some(mut pose) = clip(machine, moment, since, parameters) {
@@ -269,15 +269,13 @@ pub(crate) fn apply(
         let gone = [moment.gone.x / size, moment.gone.y / size];
         let mut pose = rest.clone();
         match moment.motion {
-            Motion::Swim | Motion::Dive => {
-                body.swim(&frame, moment.motion == Motion::Dive, gone[1], time as f32, &mut pose)
-            }
-            Motion::Ladder => {
+            Feat::Swim | Feat::Dive => body.swim(&frame, moment.motion == Feat::Dive, gone[1], time as f32, &mut pose),
+            Feat::Ladder => {
                 body.climb(&frame, [gone[0], 0.], Some([0.3, moment.above].map(|far| far / size)), &mut pose)
             }
-            Motion::Climb => body.climb(&frame, gone, None, &mut pose),
-            Motion::Hang => body.hang(&frame, gone[1], time as f32, &mut pose),
-            _ => body.pull_up(&frame, moment.motion == Motion::Vault, &mut pose),
+            Feat::Climb => body.climb(&frame, gone, None, &mut pose),
+            Feat::Hang => body.hang(&frame, gone[1], time as f32, &mut pose),
+            _ => body.pull_up(&frame, moment.motion == Feat::Vault, &mut pose),
         }
         Some(pose)
     };
@@ -301,8 +299,8 @@ fn clip(machine: &Machine, moment: &Moment, since: f64, given: &BTreeMap<String,
     let facts = &machine.states[state];
     // What climbs or swims goes on as far as the body does, and the rest by the clock.
     let way = f64::from(moment.gone.x.abs() + moment.gone.y.abs());
-    let once = matches!(moment.motion, Motion::PullUp | Motion::Vault);
-    let seconds = if matches!(moment.motion, Motion::Ladder | Motion::Climb) { way / 1.2 } else { since };
+    let once = matches!(moment.motion, Feat::PullUp | Feat::Vault);
+    let seconds = if matches!(moment.motion, Feat::Ladder | Feat::Climb) { way / 1.2 } else { since };
     if facts.matching.is_some() {
         return None;
     }
@@ -547,7 +545,7 @@ mod tests {
         let held = |high: f32, above: f32, hand: &str| {
             let hold = Vec3::new(0., 0., -0.42);
             let gone = Vec2::new(high, 0.);
-            let moment = Moment { motion: Motion::Ladder, hold, away: Vec3::BACK, gone, above, ..Moment::default() };
+            let moment = Moment { motion: Feat::Ladder, hold, away: Vec3::BACK, gone, above, ..Moment::default() };
             let scene = scene(moment);
             let at = at(&scene, hand);
             (at.y + high, at.z - hold.z)
@@ -566,7 +564,7 @@ mod tests {
     #[test]
     fn hands_are_at_the_edge_that_it_hangs_from() {
         let hold = Vec3::new(0., 1.9, -0.32);
-        let scene = scene(Moment { motion: Motion::Hang, hold, away: Vec3::BACK, ..Moment::default() });
+        let scene = scene(Moment { motion: Feat::Hang, hold, away: Vec3::BACK, ..Moment::default() });
         for hand in ["hand.l", "hand.r"] {
             let off = at(&scene, hand) - hold;
             assert!(off.y.abs() < 0.12 && off.z.abs() < 0.12, "{off:?}");
@@ -576,12 +574,12 @@ mod tests {
 
     #[test]
     fn it_fades_in_and_out_and_leaves_nothing_behind() {
-        let up = Moment { motion: Motion::Climb, ..Moment::default() };
+        let up = Moment { motion: Feat::Climb, ..Moment::default() };
         assert_eq!(Traversal::next(None, Moment::default(), 0.1), None);
         let mut own = Traversal::next(None, up, 0.1);
         assert_eq!(own.unwrap().since, 0.);
         own = Traversal::next(own.as_ref(), Moment::default(), 0.1);
-        assert_eq!(own.unwrap().before.motion, Motion::Climb);
+        assert_eq!(own.unwrap().before.motion, Feat::Climb);
         own = Traversal::next(own.as_ref(), Moment::default(), 0.1);
         own = Traversal::next(own.as_ref(), Moment::default(), 0.1);
         assert!(own.is_some());
@@ -592,8 +590,7 @@ mod tests {
     fn a_clip_of_the_model_takes_its_place() {
         let mut model = mannequin().clone();
         model.animations.iter_mut().find(|clip| clip.name == "wave").unwrap().name = "hang".into();
-        let hang =
-            Moment { motion: Motion::Hang, hold: Vec3::new(0., 1.9, -0.3), away: Vec3::BACK, ..Moment::default() };
+        let hang = Moment { motion: Feat::Hang, hold: Vec3::new(0., 1.9, -0.3), away: Vec3::BACK, ..Moment::default() };
         let (mut library, world, hero) = scene(hang);
         let plain = library.bone(&world, hero, "hand.r").unwrap().origin;
         library.add("mannequin", &model);
@@ -605,7 +602,7 @@ mod tests {
     fn a_clip_that_has_ended_fades_from_its_end() {
         let mut model = mannequin().clone();
         model.animations.iter_mut().find(|clip| clip.name == "walk").unwrap().name = "pull_up".into();
-        let up = Moment { motion: Motion::PullUp, ..Moment::default() };
+        let up = Moment { motion: Feat::PullUp, ..Moment::default() };
         let (mut library, mut world, hero) = scene(up);
         library.add("mannequin", &model);
         let mut foot = |traversal: Traversal| {
@@ -621,9 +618,7 @@ mod tests {
 
     #[test]
     fn strange_numbers_bend_nobody_out_of_the_world() {
-        for motion in
-            [Motion::Swim, Motion::Dive, Motion::Ladder, Motion::Climb, Motion::Hang, Motion::PullUp, Motion::Vault]
-        {
+        for motion in [Feat::Swim, Feat::Dive, Feat::Ladder, Feat::Climb, Feat::Hang, Feat::PullUp, Feat::Vault] {
             for far in [0., 1e9, -1e9] {
                 let scene = scene(Moment {
                     motion,
@@ -641,7 +636,7 @@ mod tests {
     }
 
     const SWIMS: Moment = Moment {
-        motion: Motion::Swim,
+        motion: Feat::Swim,
         hold: Vec3::ZERO,
         away: Vec3::ZERO,
         gone: Vec2::new(0., 0.4),
@@ -670,7 +665,7 @@ mod tests {
     fn a_clip_with_steps_goes_on_with_the_way() {
         let scene = |high: f32, text: &str| {
             let gone = Vec2::new(high, 0.);
-            let (mut library, mut world, hero) = scene(Moment { motion: Motion::Ladder, gone, ..Moment::default() });
+            let (mut library, mut world, hero) = scene(Moment { motion: Feat::Ladder, gone, ..Moment::default() });
             library.add_graph("climber", "climber.toml", text).unwrap();
             world.get_mut::<Animator>(hero).unwrap().graph = "climber".into();
             library.bone(&world, hero, "foot.l").unwrap().origin

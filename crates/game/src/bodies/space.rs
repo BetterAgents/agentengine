@@ -3,7 +3,7 @@ use super::{Solid, Toward, Turns};
 use crate::library::Library;
 use crate::look::Mesh;
 use crate::physics::{Agile, Body, BodyKind, Character, Collider, Ladder, Mode, Physics, Pool, Shape, Surroundings};
-use agentengine_animation::{Animator, Attached, Doll, Feet, Moment, Motion, Parameter, Traversal, Wish};
+use agentengine_animation::{Animator, Attached, Doll, Feat, Feet, Moment, Parameter, Traversal, Wish};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Tick, Transform3D, Vec3};
 use agentengine_nav::Walker;
@@ -375,7 +375,7 @@ pub fn traverse(world: &mut World) {
         }
         // It may have lost what it needs for that. What the game itself has written stays.
         let Some(now) = moment(world, entity).or_else(|| was.then(Moment::default)) else { continue };
-        if now.motion != Motion::Free || old.is_some() {
+        if now.motion != Feat::Free || old.is_some() {
             news.push((entity, Traversal::next(old, now, Tick::DT)));
         }
     }
@@ -400,14 +400,14 @@ pub fn moment(world: &World, figure: Entity) -> Option<Moment> {
     }
     Some(Moment {
         motion: match agile.mode {
-            Mode::Free => Motion::Free,
-            Mode::Swim => Motion::Swim,
-            Mode::Dive => Motion::Dive,
-            Mode::Ladder => Motion::Ladder,
-            Mode::Wall => Motion::Climb,
-            Mode::Hang => Motion::Hang,
-            Mode::PullUp => Motion::PullUp,
-            Mode::Vault => Motion::Vault,
+            Mode::Free => Feat::Free,
+            Mode::Swim => Feat::Swim,
+            Mode::Dive => Feat::Dive,
+            Mode::Ladder => Feat::Ladder,
+            Mode::Wall => Feat::Climb,
+            Mode::Hang => Feat::Hang,
+            Mode::PullUp => Feat::PullUp,
+            Mode::Vault => Feat::Vault,
         },
         hold: on.map_or(agile.hold, |on| on * agile.hold),
         away: agile.away,
@@ -653,11 +653,11 @@ fn who_is_not_agile_any_more_lets_its_figure_go() {
     let agile = Agile { mode: Mode::Swim, ..Agile::default() };
     world.with(hero, Character::default()).with(hero, agile).with(hero, Animator::default());
     // A game can have its own way to climb.
-    let own = Traversal { now: Moment { motion: Motion::Hang, ..Moment::default() }, ..Traversal::default() };
+    let own = Traversal { now: Moment { motion: Feat::Hang, ..Moment::default() }, ..Traversal::default() };
     world.with(other, Animator { traversal: Some(Box::new(own)), ..Animator::default() });
     (0..30).for_each(|_| traverse(&mut world));
     let shows = |world: &World, who| world.get::<Animator>(who).unwrap().traversal.as_deref().copied();
-    assert_eq!(shows(&world, hero).unwrap().now.motion, Motion::Swim);
+    assert_eq!(shows(&world, hero).unwrap().now.motion, Feat::Swim);
     world.remove::<Agile>(hero);
     (0..30).for_each(|_| traverse(&mut world));
     assert_eq!((shows(&world, hero), shows(&world, other)), (None, Some(own)));
