@@ -112,7 +112,7 @@ impl Args {
         self.read(&text, name).map(Some)
     }
 
-    fn read<T: std::str::FromStr>(&self, text: &str, what: &str) -> Result<T> {
+    pub(crate) fn read<T: std::str::FromStr>(&self, text: &str, what: &str) -> Result<T> {
         text.parse().map_err(|_| self.wrong(format!("`{what}` needs a number, not `{text}`")))
     }
 

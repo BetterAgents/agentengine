@@ -10,6 +10,7 @@ mod place;
 mod put;
 mod reload;
 mod schema;
+pub mod sequence;
 mod spawn;
 mod text;
 mod write;

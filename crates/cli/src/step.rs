@@ -330,7 +330,12 @@ pub fn action(name: &str, words: Vec<Word>, line: usize) -> Result<Action> {
     let action = match name {
         "step" => {
             let (watch, diff) = (Watch::read(args)?, optional_path(args, "--diff")?);
-            Action::Step { count: args.count("a number of ticks")?.unwrap_or(1), watch, diff }
+            let count = match args.maybe()? {
+                Some(word) if word.text.ends_with('s') => crate::wish::time(args, &word.text)?,
+                Some(word) => args.read(&word.text, "a number of ticks")?,
+                None => 1,
+            };
+            Action::Step { count, watch, diff }
         }
         "until" => {
             let (max, watch) = (args.number("--max")?, Watch::read(args)?);
@@ -758,7 +763,11 @@ pub fn optional_path(args: &mut Args, name: &'static str) -> Result<Option<Strin
     match args.text(name) {
         Err(_) => Ok(Some(String::new())),
         // `step --diff 5` means five steps, and `try --diff "send jump; step"` has a script behind it.
-        Ok(Some(other)) if other.parse::<u64>().is_ok() || other.contains([' ', ';', '\n']) => {
+        Ok(Some(other))
+            if other.parse::<u64>().is_ok()
+                || (args.command() == "step" && other.ends_with('s') && duration(&other).is_ok())
+                || other.contains([' ', ';', '\n']) =>
+        {
             args.put(other);
             Ok(Some(String::new()))
         }
@@ -1113,6 +1122,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(step("step"), (1, String::new(), 1, None));
+        assert_eq!(step("step --diff 1.25s"), (75, String::new(), 4, Some(String::new())));
         assert_eq!(step("step 100 --watch a,b"), (100, "a+b".into(), 5, None));
         assert_eq!(step("step --watch a --every 7 30"), (30, "a".into(), 7, None));
         assert_eq!(step("step --diff 5"), (5, String::new(), 1, Some(String::new())));

@@ -34,7 +34,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   turn [--long] -- COMMAND     share processors with other builds. Use --quiet for measurements
   worktree NAME, doctor, mcp, hook   reuse a build in git, check this computer, serve MCP, errors after an edit
 Steps, alone as commands or in a SCRIPT:
-  step [N] [--watch PATH,..] [--every K] [--diff [PATH]]     let ticks pass (60 a second); table or changes
+  step [N] [--watch PATH,..] [--every K] [--diff [PATH]]     let ticks pass (60 a second, or step 2.5s)
   until PATH [OP VALUE] [--unless ..] [--max N]     step until it is so. OP: == != < <= > >= in gone there
   state [PATH ..] [--depth N] [--full]     values; * within one key; --full with those at their default
   set PATH VALUE                     change the state itself (a recording is then no proof any more)
@@ -398,6 +398,7 @@ hook [codex | claude | cursor]
     ("step", "\
 step [N] [--watch PATH,..] [--every K] [--diff [PATH]]
   Computes N ticks (one without a number) as fast as it can and holds the world after them.
+  A duration also works, rounded to the nearest tick. For example, step 2.5s advances 150 ticks.
   --watch PATH   a table of the values over time, about 20 looks or one every K ticks. Looks that find the
                  same are one row, `3-60`, and values that never change stand below in one line.
   --diff [PATH]  what has changed: `path: old -> new`, + for a new part and - for one that is gone. What is
