@@ -397,7 +397,12 @@ fn answer(engine: &Path, files: &[File], about: &str) -> Option<String> {
         if let Some(file) = files.iter().find(holds) {
             let _ = write!(text, "\n{}", with_what_it_names(files, &all, &Found { file, name: kind, component: None }));
         } else if about == "scenes" {
-            let _ = write!(text, "\nComponents: {}\n`describe NAME` tells of one.\n", components(&all, None));
+            let patterns = patterns(&fs::read_to_string(engine.join("crates/scene/src/place.rs")).ok()?);
+            let short: String = patterns.iter().map(|one| line_of(one)).collect();
+            let all = components(&all, None);
+            let _ = write!(text, "{short}\nComponents: {all}\n`describe NAME` tells of one.\n");
+            // Behind what a short answer shows.
+            let _ = write!(text, "\n{DETAILS}\n{}", patterns.concat());
         }
         if about == "lookdev" {
             let colors = fs::read_to_string(engine.join("crates/game/src/critic/lookdev/colors.rs")).ok()?;
@@ -609,6 +614,28 @@ fn snake(name: &str) -> String {
     out
 }
 
+/// Above what only `describe scenes --all` shows.
+pub const DETAILS: &str = "The patterns for `at` with all their fields:";
+
+/// What `at` takes besides a place, from the private types that read it.
+fn patterns(file: &str) -> Vec<String> {
+    let open = |line: &str| match line.strip_prefix("    ") {
+        Some(field) if field.starts_with(|c: char| c.is_ascii_lowercase()) => format!("    pub {field}\n"),
+        None if line.starts_with("struct ") || line.starts_with("enum ") => format!("pub {line}\n"),
+        _ => format!("{line}\n"),
+    };
+    let file: String = file.lines().map(open).collect();
+    let all = ["Grid", "Ring", "Face", "Line", "Scatter", "Letter"].iter().filter_map(|name| source::data(&file, name));
+    all.map(|one| one.replace("pub ", "") + "\n").collect()
+}
+/// `Ring { ring: u32, radius: f32 }` of a type with a comment at each field.
+fn line_of(data: &str) -> String {
+    let code = data.lines().filter(|line| !line.trim_start().starts_with("///"));
+    let code: Vec<&str> = code.map(|line| line.split(" // ").next().unwrap_or_default().trim()).collect();
+    let code = code.join(" ").replace(", }", " }");
+    format!("    {}\n", code.trim_start_matches("struct ").trim_start_matches("enum "))
+}
+
 /// The name of a type as a component of a scene, if it is one, by the attributes above it.
 fn component(name: &str, attributes: &str) -> Option<String> {
     if let Some((_, rest)) = attributes.split_once("#[component(name = \"") {
@@ -656,6 +683,19 @@ const RAW: &str = r##"a "b""##;
 "###;
 
     #[test]
+    fn a_short_page_about_scenes_names_all_patterns_and_components() {
+        let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = answer(&engine, &files(&engine, None), "scenes").unwrap();
+        let context = Context::new(PathBuf::new(), None, crate::out::PATIENCE);
+        let lines = text.lines().map(str::to_owned).collect();
+        let short = brief::told(&context, lines, "scenes", None).unwrap().join("\n");
+        for part in ["Grid { grid", "Letter { letter", "Components: ", " wind", "scenes --all"] {
+            assert!(short.contains(part), "`{part}` is not in\n{short}");
+        }
+        assert!(text.contains("/// Turn each one to the centre") && !short.contains("/// Turn each one"));
+    }
+
+    #[test]
     fn a_text_is_read_as_the_compiler_reads_it() {
         assert_eq!(constant(FILE, "SAID").unwrap(), "One \"word\".\n    Two.\n");
         assert_eq!(constant(FILE, "RAW").unwrap(), "a \"b\"");
@@ -683,7 +723,20 @@ const RAW: &str = r##"a "b""##;
             ("effects", &["[emitters.puff]", "pub struct Effect"]),
             ("sheets", &["terrains.grass", "in code agentengine_game::sprite::Sheet", "47 tiles by sides and corners"]),
             ("agentengine_game::sprite::Terrain", &["in code agentengine_game::sprite::Terrain"]),
-            ("scenes", &["[entities.crate]", "ambient2, "]),
+            (
+                "scenes",
+                &[
+                    "[entities.crate]",
+                    "Grid { grid: Vec<u32>, step: Value, ",
+                    "Ring { ring: u32, radius: f32, center: Option<Vec<f32>>, face: Option<Face> }",
+                    "Face { In, Out }",
+                    "Line { line: u32, ",
+                    "Scatter { scatter: u32, ",
+                    "Letter { letter: String, ",
+                    "    radius: f32, // at least 0",
+                    "ambient2, ",
+                ],
+            ),
             (
                 "lookdev",
                 &[
