@@ -78,6 +78,8 @@ pub struct Notes {
     told: bool,
     /// What somebody has repaired, and how the player tries it.
     again: Again,
+    /// Where the pointer is in the window. The game hears nothing of it while it is on its interface.
+    pointer: Option<Vec2>,
     /// What the hands did in the last ticks of a room, which has no [`Tape`].
     hands: VecDeque<(u64, Controls)>,
 }
@@ -183,6 +185,11 @@ impl Host<dyn AnyGame> {
             self.notes.selects.clear();
             self.notes.opener = None;
         }
+        match input {
+            Input::Move { at, .. } => self.notes.pointer = Some(*at),
+            Input::Leave => self.notes.pointer = None,
+            _ => {}
+        }
         let waits = self.notes.asked || self.notes.is_open();
         let source = pressed(input);
         match source {
@@ -256,7 +263,9 @@ impl Host<dyn AnyGame> {
                 _ => false,
             };
         }
-        self.is_note_key(input)
+        // The next key is for an action that the player chooses a key for.
+        let chooses = self.menu.ui().is_ok_and(|ui| ui.waits_for_key());
+        self.is_note_key(input) && !chooses
     }
 
     fn give_to_card(&mut self, input: &Input) {
@@ -385,16 +394,20 @@ impl<G: Game> Host<G> {
     /// Called before the ticks are computed, which then begin anew with what is pressed and moved.
     fn keep_hands(&mut self, room: bool) {
         let (tick, all) = (self.session.tick.0, &mut self.notes.hands);
-        if !room {
+        // Without a key nobody keeps a note here.
+        if !room || self.session.settings.note_key.is_empty() {
             return all.clear();
         }
-        while all.back().is_some_and(|(last, _)| *last >= tick) {
+        // Several pictures can come before the next tick, and the last one has all. A guest sends what they press before
+        // the host has a new tick, and then that is told for itself.
+        let hands = &self.session.controls;
+        while all.back().is_some_and(|(last, old)| *last > tick || *last == tick && hands.tell_of(old)) {
             all.pop_back();
         }
-        while all.front().is_some_and(|(first, _)| first + RECORDED as u64 <= tick) {
+        while all.len() > RECORDED || all.front().is_some_and(|(first, _)| first + RECORDED as u64 <= tick) {
             all.pop_front();
         }
-        all.push_back((tick, self.session.controls.clone()));
+        all.push_back((tick, hands.clone()));
     }
 
     fn tell_key(&mut self) {
@@ -434,7 +447,7 @@ impl<G: Game> Host<G> {
         let _tables = self.session.base().tables();
         let is_captured = self.session.state.game.mouse() == Mouse::Captured;
         let middle = Vec2::new(self.size[0] as f32, self.size[1] as f32) * 0.5;
-        let at = if is_captured { middle } else { self.pixels_of_pointer() };
+        let at = if is_captured { middle } else { self.notes.pointer.unwrap_or_else(|| self.pixels_of_pointer()) };
         let mut card = self.begin_note(at, room)?;
         card.facts["by"] = "player".into();
         card.page.ask = self.notes.again.ask();
@@ -443,6 +456,8 @@ impl<G: Game> Host<G> {
         // No key goes on that somebody holds now.
         self.session.controls.input(&Input::Focus(false));
         self.session.controls.input(&Input::Focus(true));
+        // Nor in a menu, which does not hear that it comes up.
+        self.menu.window(&self.session.controls, &Input::Focus(false));
         let device = if card.page.pad { Device::Gamepad } else { Device::Keyboard };
         self.notes.menu = Menu::default();
         self.notes.line = None;
@@ -545,8 +560,12 @@ impl<G: Game> Host<G> {
             stick: Vec2::ZERO,
             looked: Instant::now(),
         };
+        // A guest sees others a little later than where they are, and only this game knows that.
+        let (menu, size) = (std::mem::take(&mut self.menu), card.size);
+        let below = self.look_only(|host| host.below(at, &card.layers, card.scale));
+        (self.menu, self.size) = (menu, size);
         card.moment.put(Box::new(moment));
-        self.point_note(&mut card, at);
+        Self::point_at(&mut card, at, below);
         Ok(card)
     }
 
@@ -568,6 +587,9 @@ impl<G: Game> Host<G> {
         let Some(mut moment) = card.moment.take::<Session<G>>() else { return };
         let below = self.in_moment(&mut moment, card.size, |host| host.below(at, &card.layers, card.scale));
         card.moment.put(moment);
+        Self::point_at(card, at, below);
+    }
+    fn point_at(card: &mut Card, at: Vec2, below: Result<point::Below>) {
         let below = below.unwrap_or_else(|fault| point::Below {
             facts: json!({"at": [at.x.round() as i32, at.y.round() as i32], "fault": fault.to_string()}),
             ..point::Below::default()

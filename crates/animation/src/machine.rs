@@ -4,7 +4,7 @@ use crate::clip::{Event, Travel};
 use crate::condition::Condition;
 use crate::graph::{ClipRules, Figure, Graph, NONE, Root, State};
 use crate::rig::Rig;
-use crate::skeleton::Mask;
+use crate::skeleton::{Mask, plain};
 use crate::value::{Amount, Beginning, Parameter};
 use crate::{Library, face, matching};
 use agentengine_core::table::Problems;
@@ -29,6 +29,8 @@ pub(crate) struct Machine {
     pub face: Option<Box<face::Controls>>,
     pub correct: Vec<crate::correct::Driver>,
     names: BTreeMap<String, usize>,
+    /// The state for each clip, by its name without capitals and the like, as `Rig::find_clip` takes it.
+    alike: BTreeMap<String, usize>,
 }
 
 /// A state with its clips.
@@ -147,6 +149,10 @@ impl Machine {
                 states.len() - 1
             });
         }
+        let mut alike = BTreeMap::new();
+        for clip in &rig.clips {
+            alike.entry(plain(&clip.name)).or_insert(names[&clip.name]);
+        }
 
         let name = |name: &str| if name == NONE { String::new() } else { name.to_owned() };
         let ways = graph.transitions.iter().filter_map(|way| {
@@ -181,16 +187,15 @@ impl Machine {
             states,
             clips,
             names,
+            alike,
             rig,
         }
     }
 
     /// The state with this name, or the clip.
     pub fn find(&self, name: &str) -> Option<usize> {
-        self.names.get(name).copied().or_else(|| {
-            let clip = self.rig.find_clip(name)?;
-            self.names.get(&self.rig.clips[clip].name).copied()
-        })
+        // A figure asks several times in each tick, also for what it does not have, such as the state of an empty layer.
+        self.names.get(name).or_else(|| self.alike.get(&plain(name))).copied()
     }
 
     /// What to say about a name that is neither a state nor a clip.
@@ -350,4 +355,20 @@ fn blend_spaces_meet_their_clips() {
     weights(&plane, [0.5, 0.5], true, &mut out);
     assert!((out.iter().map(|(_, w)| w).sum::<f64>() - 1.0).abs() < 1e-12);
     assert!(out.iter().any(|(clip, w)| *clip == 1 && *w > 0.3), "{out:?}");
+}
+
+#[test]
+fn a_state_is_found_as_its_clip_is() {
+    let library = Library::with_mannequin();
+    let machine = library.machine(library.models().next().unwrap(), "").unwrap();
+    let clips = &machine.rig.clips;
+    assert!(clips.len() > 3);
+    let odd =
+        |name: &str| ["Armature|", "a:"].map(|before| format!("{before}{}", name.to_uppercase().replace('_', " ")));
+    let names = clips.iter().flat_map(|clip| [clip.name.clone()].into_iter().chain(odd(&clip.name)));
+    for name in names.chain(["", "none", "|", "walk ", "WALK_2"].map(String::from)) {
+        let slowly = machine.rig.find_clip(&name).map(|clip| machine.names[&clips[clip].name]);
+        assert_eq!(machine.find(&name), machine.names.get(&name).copied().or(slowly), "{name}");
+    }
+    assert!(machine.find("").is_none() && machine.find(&odd(&clips[0].name)[0]).is_some());
 }

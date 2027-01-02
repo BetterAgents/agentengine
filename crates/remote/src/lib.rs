@@ -32,6 +32,8 @@ pub const LATE_CARD: &str = "AGENTENGINE_LATE_CARD";
 pub const ASIDE: &str = "AGENTENGINE_ASIDE";
 /// What `cargo build` was told to make this program, as a list in JSON. So whoever builds the same again can.
 pub const BUILT: &str = "AGENTENGINE_BUILT";
+/// The game shows the moment of a note. The player plays on beside it, so nothing of it gets into their saved games.
+pub const NOTE: &str = "AGENTENGINE_NOTE";
 
 /// Raised with every change that an older client or game would misunderstand.
 pub const PROTOCOL: u64 = 1;

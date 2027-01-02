@@ -298,15 +298,29 @@ fn answer(context: &mut Context, root: &Path, note: &Note, text: &str) -> Result
         }
     }
     // It has shown that moment, and is in the way of the next one.
+    let mut stays = Vec::new();
     for game in games::all(root).0.into_iter().filter(|game| is_note_of(game, context)) {
         if game.record.as_ref().is_some_and(|record| record.note == note.number) {
-            launch::end(game)?;
+            stays.extend(end(context, game)?);
         }
     }
     let open = all(root).iter().filter(|note| note.done.is_none()).count();
     let left = if open == 0 { "no other is open".into() } else { format!("{open} still open") };
-    context.answer(vec![format!("note {} is done: {text}; {left}", note.number)], &value, "");
+    stays.insert(0, format!("note {} is done: {text}; {left}", note.number));
+    context.answer(stays, &value, "");
     Ok(())
+}
+
+/// End a game that was at a note, unless that would lose something. Then it says so.
+fn end(context: &Context, mut game: Game) -> Result<Option<String>> {
+    let pid = game.entry.pid;
+    let recording = game.call(context, "record", json!({"action": "ask"}));
+    if recording.is_ok_and(|answer| answer.value["running"] == true) {
+        return Ok(Some(format!(
+            "  process {pid} stays, because it records: `agentengine record stop --game {pid}`, then `quit --game {pid}`"
+        )));
+    }
+    launch::end(game).map(|_| None)
 }
 
 fn is_note_of(game: &Game, context: &Context) -> bool {
@@ -359,12 +373,16 @@ fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], beside: b
             return Err(problem);
         }
     };
-    let ended: Vec<u32> = old.iter().map(|game| game.entry.pid).collect();
+    let (mut ended, mut stays) = (Vec::new(), Vec::new());
     for game in old {
-        launch::end(game)?;
+        let pid = game.entry.pid;
+        match end(context, game)? {
+            Some(line) => stays.push(line),
+            None => ended.push(pid),
+        }
     }
     let pid = game.entry.pid;
-    let name = if others.is_empty() { String::new() } else { format!(" --game {pid}") };
+    let name = if others.is_empty() && stays.is_empty() { String::new() } else { format!(" --game {pid}") };
     if context.json {
         let value = json!({"note": note.to_value(), "pid": pid, "way": way, "window": player, "ended": ended});
         context.say(&value.to_string());
@@ -374,6 +392,7 @@ fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], beside: b
             lines.retain(|line| !line.starts_with("when it is repaired"));
         }
         lines.extend(ended.iter().map(|pid| format!("  it replaces process {pid}, which `--beside` would keep")));
+        lines.extend(stays);
         context.say(&lines.join("\n"));
     }
     if !steps.is_empty() {

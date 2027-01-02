@@ -174,7 +174,8 @@ impl<G: Game> Host<G> {
         next.session.controls.input(&agentengine_platform::Input::Focus(false));
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
         next.session.controls.end_tick();
-        next.menu = Menu { clock: self.menu.clock, ..Menu::default() };
+        next.menu = Menu::default();
+        next.menu.clock = self.menu.clock;
         // What they are writing is about the game before, and it has a copy of that.
         #[cfg(not(feature = "packaged"))]
         std::mem::swap(&mut next.notes, &mut self.notes);

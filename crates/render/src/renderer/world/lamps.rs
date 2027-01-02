@@ -19,7 +19,6 @@ const ERROR: f64 = 0.5;
 pub(super) fn key(source: &Object, mesh: &crate::Mesh, scene: &Batch, materials: &Materials) -> u64 {
     let mut h = DefaultHasher::new();
     (mesh.key(), source.cast_shadow as u8, source.generation).hash(&mut h);
-    source.multimesh.as_ref().map(Arc::as_ptr).hash(&mut h);
     for m in &source.materials {
         let Some((index, bound)) = m.and_then(|m| Some((m, materials.bound[m].as_ref()?))) else { continue };
         let state = &materials.kinds[bound.kind].state;
@@ -180,7 +179,7 @@ impl World {
         }
     }
     /// Take over from the last draw list what the shadow maps already show.
-    pub fn inherit(&mut self, old: &mut World, scene: &Batch) {
+    pub fn inherit(&mut self, old: &mut World, scene: &Batch, next: &Batch) {
         if !self.tracks || !old.tracks {
             return;
         }
@@ -206,12 +205,19 @@ impl World {
             .filter(|(_, (n, _))| n.cast)
             .collect();
         let mut last = (None, 0);
-        for n in &mut self.nodes {
+        for (n, current) in self.nodes.iter_mut().zip(&next.instances) {
             let name = number(&mut last, &n.id);
             // Copies that changed just before the new list were never drawn from the old one.
             let same = known.get(&name).is_some_and(|(o, source)| {
                 let looks = o.key == n.key && o.pose == n.pose && o.lod_bias == n.lod_bias;
-                n.solid && looks && source.changed.is_empty()
+                // Compare the actual handles. The address saved when the old list
+                // was built may have been reused after an in-place copy edit.
+                let copies = match (&source.multimesh, &current.multimesh) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                n.solid && looks && copies && source.changed.is_empty()
             });
             if same {
                 n.cast = true;

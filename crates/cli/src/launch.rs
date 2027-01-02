@@ -103,6 +103,7 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
         }
         problem
     };
+    let promises = crate::eager::promises::Build::begin(&context.folder, &start.build);
     let built = compile::build(context, &start.build).map_err(stays)?;
     context.is_built();
     let time = took(began);
@@ -116,7 +117,9 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
     let mut game = launch(context, &built, &start, &[]).map_err(stays)?;
     let (ours, others): (Vec<Game>, Vec<Game>) = old.into_iter().partition(|game| game.record.is_some());
     // A long game that somebody has put aside is not in the way of the next look at another one.
-    let is_beside = |game: &Game| game.record.as_ref().is_some_and(|record| record.beside);
+    // A client has one game, so a new one takes the place of that of its note.
+    let is_own = |record: &Record| !context.by.is_empty() && record.is_note_of(&context.by);
+    let is_beside = |game: &Game| game.record.as_ref().is_some_and(|record| record.beside && !is_own(record));
     let (beside, ours): (Vec<Game>, Vec<Game>) = ours.into_iter().partition(is_beside);
     let mut note = without_mods(&game);
     for old in ours {
@@ -142,9 +145,11 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
         );
     }
     greet(context, &mut game, &start, &built, "runs", &time, &note)?;
-    if !script.is_empty() {
-        crate::play::run(&mut game, context, script)?;
+    let played = if script.is_empty() { Ok(()) } else { crate::play::run(&mut game, context, script) };
+    if let Some(request) = promises {
+        request.start(&built);
     }
+    played?;
     if !script.last().is_some_and(Step::quits) {
         crate::eager::begin(&game, &built.exe);
     }
@@ -251,6 +256,9 @@ fn launch(context: &Context, built: &Built, start: &Start, once: &[String]) -> R
     let mut command = Command::new(&program.path);
     command.args(&start.args).args(once).arg("--root").arg(root).current_dir(root);
     command.env(agentengine_remote::BUILT, json!(start.build).to_string());
+    if start.note > 0 {
+        command.env(agentengine_remote::NOTE, start.note.to_string());
+    }
     process::detach(&mut command);
     let mut child = spawn(&mut command, &log, start.keep)?;
     let record = Record {
@@ -355,7 +363,7 @@ pub fn program(built: &Built) -> Result<Program> {
 }
 
 /// On Windows a game that outlives the call needs a copy too: cargo cannot replace a program that runs.
-fn own_copy(built: &Built) -> Result<Program> {
+pub(crate) fn own_copy(built: &Built) -> Result<Program> {
     if !cfg!(windows) {
         return program(built);
     }
@@ -443,6 +451,7 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
         problem
     };
     context.folder = old.root.clone();
+    let promises = crate::eager::promises::Build::begin(&old.root, &record.build);
     let built = compile::build(context, &record.build).map_err(goes_on)?;
     context.is_built();
     let time = took(began);
@@ -499,7 +508,13 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
             return Err(goes_on(problem.fix(fresh.trim_start())));
         }
     };
-    end(old)?;
+    // Once the comparison is over, the old game can close while the check starts up.
+    std::thread::scope(|scope| {
+        if let Some(request) = promises {
+            scope.spawn(|| request.start(&built));
+        }
+        end(old)
+    })?;
     let _ = std::fs::remove_file(&file);
     let note = notes(&game) + &effect;
     greet(context, &mut game, &start, &built, "goes on", &time, &note)?;

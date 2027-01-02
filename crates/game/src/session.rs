@@ -2621,6 +2621,8 @@ impl Session<dyn AnyGame> {
     /// What the game has asked of the keys while it looked at them.
     pub(crate) fn answer_controls(&mut self) {
         let asks = std::mem::take(&mut *self.controls.asks.get());
+        #[cfg(not(feature = "packaged"))]
+        self.controls.direct.extend(asks.direct);
         for name in asks.unknown {
             self.once(&self.controls.unknown(&name));
         }

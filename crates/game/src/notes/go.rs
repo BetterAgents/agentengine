@@ -75,8 +75,6 @@ impl<G: Game> Host<G> {
     /// different. With `again` it begins some seconds before, and gets the same commands.
     pub(super) fn go_to_note(&mut self, number: u64, again: bool) -> Result<Value> {
         let folder = self.folder_of(number);
-        // The player goes on with theirs.
-        self.session.leave_no_trace();
         let (now, carried) = repaired(&self.session, &folder, if again { "before.state" } else { "now.state" })?;
         let mut said = Vec::new();
         let (played, astray) = if again || !carried.taken.is_empty() {

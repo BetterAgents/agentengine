@@ -43,6 +43,10 @@ pub fn detach(command: &mut Command) {
 
 /// Start something that nobody waits for: without output, and behind everything else that this computer does.
 pub fn behind(program: &Path, args: &[&str], folder: &Path) -> Option<Child> {
+    behind_command(program, args, folder).spawn().ok()
+}
+
+pub fn behind_command(program: &Path, args: &[&str], folder: &Path) -> Command {
     #[cfg(unix)]
     let mut command = {
         let mut command = Command::new("nice");
@@ -62,7 +66,8 @@ pub fn behind(program: &Path, args: &[&str], folder: &Path) -> Option<Child> {
     }
     // Nobody waits for it, so its time is nobody's.
     command.args(args).current_dir(folder).env("AGENTENGINE_ROUNDS", "off");
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
 }
 
 /// End what [`behind`] has started, with all that it has started itself, and wait until it is gone. Only if the process

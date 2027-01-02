@@ -242,7 +242,7 @@ impl<G: Game> Host<G> {
         let Some(offer) = trial.or(self.notes.again.offers.first()).cloned() else { return };
         let file = self.folder_of(offer.number.into()).join(format!("verdict-{}.json", offer.answer));
         let verdict = json!({"better": better, "text": text, "note": note, "when": crate::saves::now().round()});
-        if let Err(fault) = disk::replace_json(&file, verdict.to_string().as_bytes()) {
+        if let Err(fault) = disk::replace_json(&file, verdict.to_string().as_bytes()).map_err(Fault::from) {
             self.not_kept(&fault);
         } else if better {
             self.say_line("The agent hears that it is better.");

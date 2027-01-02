@@ -107,7 +107,7 @@ const FLAT: &str = "The lines are for a flat game. In space the same names have 
 const SPACE: &str = "The lines are for a game in space.\n\n";
 
 /// All that is written down, as it is searched.
-struct Book {
+pub(crate) struct Book {
     recipes: Vec<Recipe>,
     rows: Vec<Row>,
     /// The words of each recipe, with how much each says about it.
@@ -117,7 +117,7 @@ struct Book {
 pub fn run(context: &mut Context, words: &[String]) -> Result<()> {
     let (engine, game) = engine::find(context)?;
     let folder = engine.recipes()?;
-    let world = game.ok().and_then(|game| world(&fs::read_to_string(game.root.join("src/state.rs")).ok()?));
+    let world = game.as_ref().ok().and_then(|game| world(&fs::read_to_string(game.root.join("src/state.rs")).ok()?));
     let book = Book::new(recipe::all(&folder).0);
     let file = |recipe: &Recipe| folder.join(format!("{}.md", recipe.name));
     let value = |recipe: &Recipe, text: bool| {
@@ -127,6 +127,13 @@ pub fn run(context: &mut Context, words: &[String]) -> Result<()> {
             value["text"] = json!(recipe.text);
         }
         value
+    };
+    let linked = |recipe: &Recipe| {
+        printed(recipe, world)
+            .lines()
+            .map(|line| crate::told::follow(&engine.folder, std::path::Path::new("docs/recipes"), line))
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     let is_all = context.most == usize::MAX;
     if words.is_empty() {
@@ -151,7 +158,12 @@ pub fn run(context: &mut Context, words: &[String]) -> Result<()> {
             whole(context, book.theirs(), &json!({"recipes": [value(recipe, true)]}));
             return Ok(());
         }
-        whole(context, vec![printed(recipe, world)], &json!({"recipes": [value(recipe, true)]}));
+        if !context.json
+            && let Ok(game) = game
+        {
+            crate::told::ask::remember(&game.root, &recipe.text);
+        }
+        whole(context, vec![linked(recipe)], &json!({"recipes": [value(recipe, true)]}));
         return Ok(());
     }
     let found = book.search(words);
@@ -166,7 +178,7 @@ pub fn run(context: &mut Context, words: &[String]) -> Result<()> {
     text.extend(book.lines(&shown));
     if clear {
         text.push(String::new());
-        text.push(printed(best, world));
+        text.push(linked(best));
     } else {
         text.push("`agentengine recipes NAME` prints one".into());
     }
@@ -180,7 +192,7 @@ pub fn run(context: &mut Context, words: &[String]) -> Result<()> {
 }
 
 /// Whether this is the code of a flat game or of one in space.
-fn world(code: &str) -> Option<&'static str> {
+pub(crate) fn world(code: &str) -> Option<&'static str> {
     let has = |name: &str| code.contains(name);
     match (has("Transform2") || has("Physics2"), has("Transform>") || has("Physics,")) {
         (true, false) => Some("flat"),
@@ -206,7 +218,7 @@ fn said(row: &Row) -> String {
 }
 
 impl Book {
-    fn new(recipes: Vec<Recipe>) -> Self {
+    pub(crate) fn new(recipes: Vec<Recipe>) -> Self {
         let rows = recipes.iter().find(|recipe| recipe.name == TABLE).map(|table| Row::all(&table.text));
         let mut book = Self { rows: rows.unwrap_or_default(), index: Vec::new(), recipes };
         book.index = book.recipes.iter().map(|recipe| book.words(recipe)).collect();
@@ -254,7 +266,7 @@ impl Book {
     }
 
     /// Those that answer the words, best first, with how well.
-    fn search(&self, words: &[String]) -> Vec<(f64, &Recipe)> {
+    pub(crate) fn search(&self, words: &[String]) -> Vec<(f64, &Recipe)> {
         let asked = asked(words);
         let count = self.recipes.len() as f64;
         // A word that few recipes have says more than one that is everywhere.
@@ -288,7 +300,7 @@ impl Book {
     }
 
     /// The lines of the table that are about a word of another engine.
-    fn rows_of(&self, words: &[String]) -> Vec<&Row> {
+    pub(crate) fn rows_of(&self, words: &[String]) -> Vec<&Row> {
         let has = |text: &str, word: &str| parts(text).iter().any(|known| known == word);
         let asked = asked(words);
         let theirs = |row: &&Row| {
@@ -366,7 +378,7 @@ fn weight(index: &[(String, f64)], word: &str) -> f64 {
 }
 
 /// The words of a question that say something, or all if none does.
-fn asked(words: &[String]) -> Vec<String> {
+pub(crate) fn asked(words: &[String]) -> Vec<String> {
     let words = words.join(" ");
     let some: Vec<String> = parts(&words);
     let empty: Vec<String> = EMPTY.iter().map(|word| stem(word)).collect();
@@ -381,7 +393,7 @@ fn asked(words: &[String]) -> Vec<String> {
 
 /// The words of a text, small and without their endings. Two that others write as one, such as `after-image`, are also
 /// there as one.
-fn parts(text: &str) -> Vec<String> {
+pub(crate) fn parts(text: &str) -> Vec<String> {
     let words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
     words.map(|word| stem(&word.to_lowercase())).collect()
 }
