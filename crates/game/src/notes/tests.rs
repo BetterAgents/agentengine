@@ -882,3 +882,5 @@ fn a_short_press_of_a_guest_is_told_before_the_host_goes_on() {
     host.keep_hands(true);
     assert!(host.notes.hands.is_empty());
 }
+
+mod again;

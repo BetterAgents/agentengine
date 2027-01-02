@@ -134,10 +134,11 @@ fn entities(was: &[(&str, &Value)], is: &[(&str, &Value)], state: &mut Value, at
 }
 
 fn join(at: &str, key: &str) -> String {
-    // The components of an entity lie in `with`, and no path says that.
+    // As `state` and `tune` name it: `wolf/walker/speed`, wherever the world is.
     match (at, key) {
-        ("", key) | ("state", key) => key.to_owned(),
-        (at, "entities" | "with") => at.to_owned(),
+        (_, "entities") => String::new(),
+        ("", key) => key.to_owned(),
+        (at, "with") => at.to_owned(),
         _ => format!("{at}/{key}"),
     }
 }
@@ -177,12 +178,9 @@ mod tests {
         let wolf = &state["world"]["entities"][1]["with"];
         assert_eq!(*wolf, json!({"walker": {"speed": 6., "goal": "2v0"}, "beast": {"bite": 3}, "sound": "growl"}));
         assert_eq!(state["world"]["entities"][0]["with"]["at"], json!([7, 1]));
-        assert_eq!(told.taken, ["world/wolf/walker/speed: 9.0 is 6.0 now", "world/wolf/sound: \"growl\" is new"]);
+        assert_eq!(told.taken, ["wolf/walker/speed: 9.0 is 6.0 now", "wolf/sound: \"growl\" is new"]);
         let left = told.left.join("\n");
-        assert!(
-            told.left.len() == 4 && left.contains("world/hedge: it is new") && left.contains("lives: 3 is 5"),
-            "{left}"
-        );
+        assert!(told.left.len() == 4 && left.contains("hedge: it is new") && left.contains("lives: 3 is 5"), "{left}");
     }
 
     #[test]

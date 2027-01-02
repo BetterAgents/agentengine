@@ -91,7 +91,7 @@ impl Page {
         ui.width(width).max_height(window.y - 20.).padding(if low { 8 } else { 12 }).gap(8).panel(|ui| {
             if let Ask::Try { title, is_old } = &self.ask {
                 ui.id("repaired").gap(8).align(Align::Center).row(|ui| {
-                    ui.grow(1).id("title").label(title);
+                    ui.grow(1).id("title").paragraph(title);
                     if *is_old {
                         ui.tip("The window comes back in a moment, and your game goes on from here");
                     }

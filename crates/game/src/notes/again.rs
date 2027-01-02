@@ -41,19 +41,19 @@ pub struct Offer {
 #[derive(Default)]
 pub struct Again {
     offers: Vec<Offer>,
-    looked: Option<Instant>,
+    pub(super) looked: Option<Instant>,
     /// The last one that a line has told.
     told: Option<(u32, u32)>,
-    trial: Option<Trial>,
+    pub(super) trial: Option<Trial>,
     /// An offer that cannot be tried in this window, and why.
-    cannot: Option<(u32, String)>,
+    pub(super) cannot: Option<(u32, String)>,
     /// The start of a new program, which ends this one.
     starts: Option<JoinHandle<bool>>,
     /// Somebody closes the window, and not only the game of the trial ends.
     pub closes: bool,
 }
 
-struct Trial {
+pub(super) struct Trial {
     offer: Offer,
     /// The [`Host`] of the player.
     real: Held,

@@ -4,7 +4,7 @@
 //! has read it are files of their own. So several agents and windows can be at it at once, and each ends only the game
 //! that it has sent to a moment itself.
 use crate::args::Args;
-use crate::games::{self, Game, age, ago};
+use crate::games::{self, Game, Record, age, ago};
 use crate::launch::{self, Start};
 use crate::out::Context;
 use crate::problem::{Kind, Problem, Result};
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::fs::{self, File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const FOLDER: &str = ".x/notes";
 /// As long as this nobody notices that somebody waits for a file.
@@ -26,13 +26,24 @@ const AWAY: Duration = Duration::from_secs(20);
 const HANDS: usize = 8;
 /// A component can hold a whole table.
 const WIDE: usize = 150;
+/// So many changes since a note are told.
+const REPAIRED: usize = 8;
 
 pub struct Note {
     pub number: u32,
     folder: PathBuf,
     facts: Value,
     done: Option<Value>,
+    /// What the player thinks of that answer, when they have tried it.
+    verdict: Option<Verdict>,
     is_read: bool,
+}
+
+/// Still wrong is a new note of its own, and this names it. Better is only said here.
+struct Verdict {
+    facts: Value,
+    /// Its file without the ending, for the sign that somebody knows it.
+    file: PathBuf,
 }
 
 /// What a file says, or why nobody can know that.
@@ -51,6 +62,33 @@ fn is_read(folder: &Path) -> bool {
     folder.join("read").exists()
 }
 
+impl Verdict {
+    /// That of the last answer, if there is one.
+    fn of(folder: &Path) -> Option<Self> {
+        let answers = (1..).take_while(|n| folder.join(format!("done-{n}.json")).exists()).last()?;
+        let file = folder.join(format!("verdict-{answers}"));
+        Some(Self { facts: read(&file.with_extension("json")).ok()?, file })
+    }
+    fn is_better(&self) -> bool {
+        self.facts["better"] == true
+    }
+    /// `sign` is `read` for whoever waits or lists, and `told` for the line at the end of other commands.
+    fn is(&self, sign: &str) -> bool {
+        self.file.with_extension(sign).exists()
+    }
+    fn mark(&self, sign: &str) {
+        let _ = File::create(self.file.with_extension(sign));
+    }
+    fn words(&self) -> String {
+        match (self.is_better(), self.facts["text"].as_str().unwrap_or_default(), self.facts["note"].as_u64()) {
+            (true, "", _) => "better, says the player".into(),
+            (true, text, _) => format!("better, says the player: \"{text}\""),
+            (false, _, Some(note)) => format!("still wrong, see note {note}"),
+            (false, ..) => "still wrong, says the player".into(),
+        }
+    }
+}
+
 impl Note {
     /// `None` if nobody has said anything there, or is still at it.
     fn open((number, folder): (u32, PathBuf)) -> Option<std::result::Result<Self, String>> {
@@ -65,7 +103,7 @@ impl Note {
             Err(why) => return Some(Err(bad(&file, why))),
         };
         let done = answers(&folder).pop();
-        Some(Ok(Self { number, is_read: is_read(&folder), done, facts, folder }))
+        Some(Ok(Self { number, is_read: is_read(&folder), done, verdict: Verdict::of(&folder), facts, folder }))
     }
     fn said(&self) -> &str {
         self.facts["text"].as_str().unwrap_or_default()
@@ -84,7 +122,10 @@ impl Note {
     fn line(&self) -> String {
         let at = if self.at().is_empty() { String::new() } else { format!(", at {}", self.at()) };
         let state = match &self.done {
-            Some(done) => format!("  done: {}", done["text"].as_str().unwrap_or_default()),
+            Some(done) => {
+                let verdict = self.verdict.as_ref().map(|verdict| format!("  {}", verdict.words())).unwrap_or_default();
+                format!("  done: {}{verdict}", done["text"].as_str().unwrap_or_default())
+            }
             None if self.is_read => "  read".into(),
             None => "  new".into(),
         };
@@ -97,6 +138,9 @@ impl Note {
         value["folder"] = self.folder.to_string_lossy().into();
         if let Some(done) = &self.done {
             value["done"] = done.clone();
+        }
+        if let Some(verdict) = &self.verdict {
+            value["verdict"] = verdict.facts.clone();
         }
         value
     }
@@ -135,6 +179,13 @@ fn unread(root: &Path) -> Vec<Note> {
     folders.filter_map(Note::open).flatten().collect()
 }
 
+/// Those that are better now, which nobody has this `sign` of.
+fn better(root: &Path, sign: &str) -> Vec<Note> {
+    let new = |folder: &Path| Verdict::of(folder).is_some_and(|verdict| verdict.is_better() && !verdict.is(sign));
+    let folders = folders(root).into_iter().filter(|(_, folder)| new(folder));
+    folders.filter_map(Note::open).flatten().collect()
+}
+
 /// The folder of the game around this one. Every command asks for it, so it looks at no folder below.
 fn near(folder: &Path) -> Option<PathBuf> {
     folder.ancestors().find(|above| above.join(FOLDER).is_dir()).map(Path::to_owned)
@@ -142,8 +193,18 @@ fn near(folder: &Path) -> Option<PathBuf> {
 
 /// What nobody has read yet, for the end of every answer.
 pub fn news(folder: &Path) -> Option<String> {
-    let new = unread(&near(folder)?);
-    let first = new.first()?;
+    let root = near(folder)?;
+    let new = unread(&root);
+    let Some(first) = new.first() else {
+        // Nobody has to do anything about it, so it is said once.
+        let better = better(&root, "told");
+        let lines = better.iter().filter_map(|note| {
+            let verdict = note.verdict.as_ref()?;
+            verdict.mark("told");
+            Some(format!("note {}, \"{}\": {}", note.number, note.said(), verdict.words()))
+        });
+        return Some(lines.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty());
+    };
     let more = if new.len() > 1 { format!(" and {} more", new.len() - 1) } else { String::new() };
     let at = if first.at().is_empty() { String::new() } else { format!(" at {}", first.at()) };
     Some(format!(
@@ -160,6 +221,7 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     let done = args.text("--done")?;
     let at = args.text("--at")?;
     let beside = args.flag("--beside");
+    let again = args.flag("--again");
     let root = near(&context.folder).or_else(|| games::roots(&context.folder).into_iter().next());
     let root = root.unwrap_or_else(|| context.folder.clone());
     let first = args.maybe()?.map(|word| word.text);
@@ -169,6 +231,11 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
             return add(context, &text, at.as_deref());
         }
         _ if at.is_some() => return Err(Problem::usage("`--at` is for `notes add`")),
+        None if again => {
+            return Err(
+                Problem::usage("which note shall be played again?").fix("such as `agentengine notes 3 --again`")
+            );
+        }
         None if done.is_some() => {
             return Err(Problem::usage("which note is done?").fix("such as `agentengine notes 3 --done \"TEXT\"`"));
         }
@@ -185,13 +252,14 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
         Problem::usage(format!("there is no note `{number}`")).fix(fix)
     })?;
     match done {
+        Some(_) if again => Err(Problem::usage("`--again` plays and `--done` answers").fix("play it first")),
         Some(text) => {
             args.end()?;
             answer(context, &root, &note, text.trim())
         }
         None => {
             let steps = crate::script(context, args.rest()?)?;
-            go(context, &root, &note, &steps, beside)
+            go(context, &root, &note, &steps, &How { beside, again })
         }
     }
 }
@@ -210,6 +278,12 @@ fn list(context: &mut Context, root: &Path) -> Result<()> {
     if open.is_empty() {
         lines.insert(0, "the player has said nothing that is open; `notes --wait` waits for it".into());
     }
+    for verdict in done.iter().filter_map(|note| note.verdict.as_ref()).filter(|verdict| verdict.is_better()) {
+        if everything {
+            verdict.mark("read");
+        }
+        verdict.mark("told");
+    }
     let spoiled = spoiled(root);
     let mut shown: Vec<Value> = notes.iter().filter(|n| everything || n.done.is_none()).map(Note::to_value).collect();
     shown.extend(spoiled.iter().map(|fault| json!({"fault": fault})));
@@ -224,11 +298,20 @@ fn wait(context: &mut Context, root: &Path) -> Result<()> {
     let (mut seen, mut looked) = (has_window(), Instant::now());
     let mut last = Instant::now();
     loop {
-        let new = unread(root);
+        let (new, tried) = (unread(root), better(root, "read"));
+        let all: Vec<Value> = new.iter().chain(&tried).map(Note::to_value).collect();
+        let known = || tried.iter().filter_map(|note| note.verdict.as_ref()).for_each(|verdict| verdict.mark("read"));
+        if new.is_empty() && !tried.is_empty() {
+            context.answer(tried.iter().map(Note::line).collect(), &all.into(), "`--all`");
+            known();
+            return Ok(());
+        }
         if !new.is_empty() {
             let mut lines: Vec<String> = new.iter().map(Note::line).collect();
             lines.push(format!("go there: agentengine notes {}", new[0].number));
-            context.answer(lines, &new.iter().map(Note::to_value).collect::<Vec<_>>().into(), "`--all`");
+            lines.extend(tried.iter().map(Note::line));
+            context.answer(lines, &all.into(), "`--all`");
+            known();
             return Ok(());
         }
         context.go_on()?;
@@ -277,14 +360,42 @@ fn add(context: &mut Context, text: &str, at: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Say what was changed. The note is no news any more, and whoever plays can read it.
+/// The player tries an answer in their window, so what runs there has to be built. Returns the windows that run a program
+/// from before.
+fn outdated(context: &mut Context, root: &Path, games: &[Game]) -> Result<Vec<u32>> {
+    let windows = games.iter().filter_map(|game| game.record.as_ref()).filter(|record| record.window);
+    let (mut old, mut built): (Vec<u32>, Vec<(Vec<String>, Option<SystemTime>)>) = (Vec::new(), Vec::new());
+    let time = |file: &Path| file.metadata().and_then(|data| data.modified()).ok();
+    for record in windows {
+        if !built.iter().any(|(build, _)| *build == record.build) {
+            context.folder = root.to_owned();
+            let program = compile::build(context, &record.build).map_err(|mut problem| {
+                problem.cause += "\n  the note is not answered, because the player could not try it";
+                problem
+            })?;
+            context.is_built();
+            built.push((record.build.clone(), time(&program.exe)));
+        }
+        let program = built.iter().find(|(build, _)| *build == record.build).and_then(|(_, time)| *time);
+        if program > time(&Record::file(root, record.pid)) {
+            old.push(record.pid);
+        }
+    }
+    Ok(old)
+}
+
+/// Say what was changed. The note is no news any more, and whoever plays can read it and try.
 fn answer(context: &mut Context, root: &Path, note: &Note, text: &str) -> Result<()> {
     if text.is_empty() {
         return Err(Problem::usage("`--done` needs what was changed").fix("such as `--done \"run speed 9 to 6\"`"));
     }
     let text = text.strip_suffix('.').unwrap_or(text);
-    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
-    let value = json!({"text": text, "when": when});
+    let when = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let games = games::all(root).0;
+    let old = outdated(context, root, &games)?;
+    let tool = std::env::current_exe().map(|file| file.to_string_lossy().into_owned()).unwrap_or_default();
+    let value = json!({"text": text, "when": when, "old": old, "tool": tool});
+    let has_window = games.iter().any(|game| game.record.as_ref().is_some_and(|record| record.window));
     for number in 1.. {
         // Two agents can answer at once, and both answers stay.
         let file = note.folder.join(format!("done-{number}.json"));
@@ -299,7 +410,7 @@ fn answer(context: &mut Context, root: &Path, note: &Note, text: &str) -> Result
     }
     // It has shown that moment, and is in the way of the next one.
     let mut stays = Vec::new();
-    for game in games::all(root).0.into_iter().filter(|game| is_note_of(game, context)) {
+    for game in games.into_iter().filter(|game| is_note_of(game, context)) {
         if game.record.as_ref().is_some_and(|record| record.note == note.number) {
             stays.extend(end(context, game)?);
         }
@@ -307,6 +418,12 @@ fn answer(context: &mut Context, root: &Path, note: &Note, text: &str) -> Result
     let open = all(root).iter().filter(|note| note.done.is_none()).count();
     let left = if open == 0 { "no other is open".into() } else { format!("{open} still open") };
     stays.insert(0, format!("note {} is done: {text}; {left}", note.number));
+    if has_window {
+        let new = if old.is_empty() { "" } else { ", which starts the new build first" };
+        stays.push(format!(
+            "  the window offers the player to try that moment again{new}. `agentengine notes --wait` has what they say"
+        ));
+    }
     context.answer(stays, &value, "");
     Ok(())
 }
@@ -327,12 +444,20 @@ fn is_note_of(game: &Game, context: &Context) -> bool {
     game.record.as_ref().is_some_and(|record| record.is_note_of(&context.by))
 }
 
+/// How to go to a note.
+struct How {
+    /// Next to the game of the note before, and not in its place.
+    beside: bool,
+    /// Play the last seconds once more, with what was repaired.
+    again: bool,
+}
+
 /// Tell what an agent needs first, and bring a game to that moment. It takes the place of the one that was at another
 /// note before, if `beside` does not keep that.
-fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], beside: bool) -> Result<()> {
+fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], how: &How) -> Result<()> {
     if !context.json {
         // Whoever comes back with a script knows it.
-        let lines = if note.is_read && !steps.is_empty() { vec![note.line()] } else { page(root, note) };
+        let lines = if note.is_read && (!steps.is_empty() || how.again) { vec![note.line()] } else { page(root, note) };
         context.answer(lines, &Value::Null, "");
     }
     let _ = File::create(note.folder.join("read"));
@@ -340,7 +465,7 @@ fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], beside: b
     let player = running.iter().find(|game| game.record.as_ref().is_some_and(|record| record.window));
     let player = player.map(|game| game.entry.pid);
     let (old, others): (Vec<Game>, Vec<Game>) =
-        running.into_iter().partition(|game| !beside && is_note_of(game, context));
+        running.into_iter().partition(|game| !how.beside && is_note_of(game, context));
     let mut start = Start {
         build: build_of(note, &others),
         args: vec!["--headless".into()],
@@ -355,7 +480,7 @@ fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], beside: b
     }
     context.folder = root.to_owned();
     let gone = launch::quietly(context, &start).and_then(|mut game| {
-        match game.call(context, "note", json!({"go": note.number})) {
+        match game.call(context, "note", json!({"go": note.number, "again": how.again})) {
             Ok(way) => Ok((game, way.value)),
             Err(problem) => {
                 launch::end(game)?;
@@ -387,8 +512,8 @@ fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], beside: b
         let value = json!({"note": note.to_value(), "pid": pid, "way": way, "window": player, "ended": ended});
         context.say(&value.to_string());
     } else {
-        let mut lines = reached(note, &way, pid, player, &name);
-        if note.is_read && !steps.is_empty() {
+        let mut lines = reached(note, &way, pid, player, &name, how.again);
+        if note.is_read && (!steps.is_empty() || how.again) {
             lines.retain(|line| !line.starts_with("when it is repaired"));
         }
         lines.extend(ended.iter().map(|pid| format!("  it replaces process {pid}, which `--beside` would keep")));
@@ -419,9 +544,13 @@ fn lost(problem: Problem, note: &Note) -> Problem {
         .fix("its picture and hands.txt still tell what was wrong. To see it, bring about the same in a new game")
 }
 
-fn reached(note: &Note, way: &Value, pid: u32, player: Option<u32>, name: &str) -> Vec<String> {
-    let tick = &note.facts["tick"];
-    let mut lines = vec![format!("a game stands at that moment, tick {tick} (process {pid}, without a window, held)")];
+fn reached(note: &Note, way: &Value, pid: u32, player: Option<u32>, name: &str, again: bool) -> Vec<String> {
+    let (tick, now) = (&note.facts["tick"], &way["tick"]);
+    let list = |key: &str| way[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+    let (taken, left) = (list("taken"), list("left"));
+    let at =
+        if again { format!("at tick {now}, after the same input") } else { format!("at that moment, tick {tick}") };
+    let mut lines = vec![format!("a game stands {at} (process {pid}, without a window, held)")];
     if let Some(player) = player {
         lines[0] += &format!("; the window of the player goes on (process {player})");
     }
@@ -429,7 +558,7 @@ fn reached(note: &Note, way: &Value, pid: u32, player: Option<u32>, name: &str) 
         lines.push(format!(
             "  it has played the last seconds: agentengine{name} film --last 5s; agentengine{name} back 5s"
         ));
-    } else {
+    } else if !again {
         let why = match (way["astray"].as_u64(), note.facts["tick"].as_u64()) {
             (Some(astray), Some(tick)) => format!(
                 "with this build the same commands lead elsewhere from {:.1} s before it on, which is normal after a \
@@ -438,14 +567,22 @@ fn reached(note: &Note, way: &Value, pid: u32, player: Option<u32>, name: &str) 
             ),
             _ => "it".into(),
         };
-        lines.push(format!(
-            "  {why} stands at the kept state, with the values of that time. `agentengine run --beside` begins anew \
-             with those of the files"
-        ));
-        let before = note.folder.join("before.state");
-        if before.exists() {
-            lines.push(format!("  before it: agentengine{name} load {}", before.display()));
+        lines.push(format!("  {why} stands at the kept state. What play had changed there is as it was"));
+    }
+    for (all, what) in [(&taken, "with what was repaired since"), (&left, "different in a new game, and not here")] {
+        if !all.is_empty() {
+            lines.push(format!("  {what}:"));
+            lines.extend(all.iter().take(REPAIRED).map(|one| format!("    {one}")));
+            if all.len() > REPAIRED {
+                lines.push(format!("    and {} more, which `--json` has in `way`", all.len() - REPAIRED));
+            }
         }
+    }
+    if !again && note.folder.join("before.state").exists() {
+        lines.push(format!(
+            "  the same input once more, with what is repaired: agentengine notes {} --again",
+            note.number
+        ));
     }
     for said in way["said"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         lines.push(format!("  {said}"));
@@ -526,8 +663,16 @@ fn page(root: &Path, note: &Note) -> Vec<String> {
     for missing in facts["missing"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         lines.push(format!("missing: {missing}"));
     }
+    if let Some(before) = facts["after"].as_u64() {
+        // They have tried an answer, and this is what they said about it.
+        let folder = root.join(FOLDER).join(before.to_string());
+        let done = answers(&folder).pop().unwrap_or_default();
+        let done = done["text"].as_str().unwrap_or("nobody knows what");
+        lines.push(format!("they tried the answer to note {before} here, which was: {done}"));
+    }
     if let Some(done) = &note.done {
-        lines.push(format!("done already: {}", done["text"].as_str().unwrap_or_default()));
+        let verdict = note.verdict.as_ref().map(|verdict| format!(" ({})", verdict.words())).unwrap_or_default();
+        lines.push(format!("done already: {}{verdict}", done["text"].as_str().unwrap_or_default()));
     }
     lines
 }
@@ -627,6 +772,43 @@ mod tests {
         assert_eq!(answers(&root.join(FOLDER).join("2")).len(), 2);
         assert!(said(root, &["3"]).unwrap_err().to_string().contains("there is 2, 10"));
         for wrong in [&["--done", "x"][..], &["2", "--wait"], &["2", "--done", " "], &["add", "x", "--at", "left"]] {
+            assert_eq!(said(root, wrong).unwrap_err().kind, Kind::Usage, "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_player_thinks_of_an_answer_comes_back() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let everything = || {
+            let mut context = context(root);
+            context.most = usize::MAX;
+            list(&mut context, root).unwrap();
+            context.take()
+        };
+        let one = note(root, 1, "note.json", json!({"text": "too fast", "by": "player"}));
+        said(root, &["1", "--done", "speed 9 to 6"]).unwrap();
+        assert!(!everything().contains("says the player"));
+        assert_eq!(said(root, &["--wait"]).unwrap_err().kind, Kind::Late);
+        fs::write(one.join("verdict-1.json"), json!({"better": true, "text": "yes", "note": null}).to_string())
+            .unwrap();
+        // The line comes once. Whoever waits hears of it all the same.
+        assert_eq!(news(root).unwrap(), "note 1, \"too fast\": better, says the player: \"yes\"");
+        assert_eq!(news(root), None);
+        assert!(said(root, &["--wait"]).unwrap().contains("done: speed 9 to 6  better, says the player: \"yes\""));
+        assert_eq!(said(root, &["--wait"]).unwrap_err().kind, Kind::Late);
+
+        // A second answer is a new question, and what is still wrong is a note that says what it is about.
+        said(root, &["1", "--done", "9 to 8"]).unwrap();
+        assert!(!everything().contains("better"));
+        fs::write(one.join("verdict-2.json"), json!({"better": false, "text": "slow", "note": 2}).to_string()).unwrap();
+        note(root, 2, "note.json", json!({"text": "slow", "by": "player", "after": 1}));
+        let told = said(root, &["--wait"]).unwrap();
+        assert!(told.contains("2  \"slow\"") && !told.contains("better"), "{told}");
+        assert!(everything().contains("done: 9 to 8  still wrong, see note 2"));
+        let page = page(root, &all(root)[1]).join("\n");
+        assert!(page.contains("they tried the answer to note 1 here, which was: 9 to 8"), "{page}");
+        for wrong in [&["--again"][..], &["1", "--again", "--done", "x"]] {
             assert_eq!(said(root, wrong).unwrap_err().kind, Kind::Usage, "{wrong:?}");
         }
     }
