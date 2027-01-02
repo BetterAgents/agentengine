@@ -555,7 +555,7 @@ impl ScenePass {
         let groups = Self::groups(gpu, &cache.layouts.frame, &self.frames, &self.lamps, &self.samplers, &mut world);
         gpu.check()?;
         if batch.origin == self.batch.origin {
-            world.inherit(&mut self.world, &self.batch);
+            world.inherit(&mut self.world, &self.batch, &batch);
         } else {
             self.lamps.shift(sub(batch.origin, self.batch.origin));
         }

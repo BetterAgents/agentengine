@@ -348,12 +348,12 @@ impl Gather<'_> {
         Ok(())
     }
 
-    fn gather(&mut self, id: NodeId, node: &Node) -> Result<()> {
+    fn gather(&mut self, id: NodeId, node: &Node, live_copies: bool) -> Result<()> {
         match &node.content {
             Content::Mesh(mesh) => self.mesh(node, mesh)?,
             Content::MultiMesh(m) => {
                 self.mesh(node, &m.mesh)?;
-                if !m.active().is_empty() {
+                if !live_copies && !m.active().is_empty() {
                     let bytes = m.active().len() * size_of::<super::Instance>();
                     // Edits to the parent transform, visibility and uniforms leave the
                     // local copy data alone. Keep even a partly written buffer in that case.
@@ -477,7 +477,7 @@ impl Cells {
             previous: self.nodes.get(&id),
             node: NodeData { cell, revision, inputs: Vec::new(), keys: Vec::new(), center },
         };
-        gather.gather(id, node)?;
+        gather.gather(id, node, scene.live_copies(id))?;
         self.nodes.insert(id, gather.node);
         Ok(())
     }
