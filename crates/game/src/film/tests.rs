@@ -34,6 +34,11 @@ impl Game for Court {
     fn step(&mut self, step: &mut Step<bool>) {
         self.open = step.commands.last().copied().unwrap_or(self.open);
         self.ticks += 1;
+        if self.ticks == 81 || (82..=85).contains(&self.ticks) {
+            let (label, line) = if self.ticks == 81 { ("knock", "Who is there?") } else { ("answer", "A friend.") };
+            step.told.scene_caption = Some((label.into(), line.into()));
+            step.told.scene_dark = self.ticks > 83;
+        }
         let part = (self.ticks as f32 - 10.).clamp(0., 20.) / 20.;
         let high = 6. * part * (1. - part);
         let Some(hero) = self.world.find("hero") else { return };
@@ -225,10 +230,38 @@ fn the_moments_have_the_same_change_between_them() {
 fn a_strip_is_as_large_as_it_has_to_be() {
     for count in 1..=MOST {
         for shape in [[100., 100.], [300., 160.], [90., 400.], [1280., 720.]] {
-            let size = grid(count, shape).size(count, GAP, LABEL);
+            let size = grid(count, shape, LABEL).size(count, GAP, LABEL);
             let tokens = agentengine_core::sheet::tokens(size);
             assert!(tokens <= 4784 && size[0].max(size[1]) <= 2576, "{count} {shape:?}: {size:?}");
             assert!(count > 12 || tokens < 3700, "{count} {shape:?}: {tokens} tokens");
         }
     }
+}
+
+#[test]
+fn beats_survive_a_still_picture_and_the_gap_between_samples() {
+    let (root, mut host) = host(None);
+    for _ in 0..80 {
+        host.step();
+    }
+    let path = root.path().join("beats.png");
+    host.film_verb(&json!({"start":true, "ticks":60, "frames":2})).unwrap();
+    for _ in 0..5 {
+        host.step();
+    }
+    let reply = host.film_verb(&json!({"file":path})).unwrap();
+    assert_eq!(reply["frames"], json!([81, 83]));
+    assert!(reply["crop"].is_null());
+    assert_eq!(
+        reply["beats"],
+        json!(["tick 81  +0.02 s  knock  Who is there?", "tick 82  +0.03 s  answer  A friend."])
+    );
+    assert!(reply["text"].as_str().unwrap().contains("Who is there?"));
+}
+
+#[test]
+fn changes_fill_the_remaining_places_and_beats_have_a_limit() {
+    assert_eq!(with_beats(vec![1, 4], vec![0, 1, 4, 5, 7], 4), [0, 1, 4, 7]);
+    assert_eq!(with_beats(vec![1, 4], vec![0], 2), [1, 4]);
+    assert_eq!(with_beats(vec![1, 3, 4, 7, 9], vec![0], 3), [1, 4, 9]);
 }

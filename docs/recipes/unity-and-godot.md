@@ -49,7 +49,7 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | An enemy that sees and fights | A behaviour tree by hand or from the store | A state machine by hand | `enemy = {}` of the piece `system/enemy`, `enemy_flat` for a flat game | `enemy` |
 | The camera follows | Cinemachine | `Camera2D`, `SpringArm3D` | `camera2.follow`, `rig = { kind = "behind" }` | `follow-with-the-camera` |
 | The camera shakes | `CinemachineImpulse` | By hand, with `offset` | `step.shake(&mut world, 0.5, at)` | `screen-shake` |
-| A scripted scene | Timeline, `PlayableDirector` | `AnimationPlayer` | Cameras in the scene, `step.camera`, a count of ticks | `cut-scene` |
+| A scripted scene | `Timeline`, `PlayableDirector` | `AnimationPlayer` | `Tuning<Sequence>` and `Cutscene` play a file of beats, `film` shows the strip | `cut-scene` |
 | Figures move | Animator Controller, Mecanim, `SetTrigger` | `AnimationTree`, `AnimationPlayer` | `animator = { model, graph }`; `animator.play("strike", 0.1)` | `play-an-animation` |
 | Moving pictures | Sprite Renderer, Sprite Library | `AnimatedSprite2D`, `SpriteFrames` | `sprite` and `sprite_animation`, with a file beside the picture | `sprite-animation` |
 | A level of tiles | `Tilemap`, Rule Tile | `TileMapLayer`, terrain | `tilemap` with rows of letters | `level-from-text` |
@@ -114,5 +114,5 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 
 Unreal: a Blueprint class is a prefab with a component, `BeginPlay` is `fn new`, `Tick` is `step`, a Data Asset is
 `Tuning<T>`, the Game Instance is the state, an Event Dispatcher is a returned list, Enhanced Input is
-`settings.bindings`, `LineTrace` is `physics.ray`, a Behavior Tree is an `enum` or the piece `system/enemy`, the Sequencer is a count of ticks with
-cameras, a Spring Arm is `rig`, Niagara is `emitter`, UMG is `fn ui`, and `AIMoveTo` is `walker.go`.
+`settings.bindings`, `LineTrace` is `physics.ray`, a Behavior Tree is an `enum` or the piece `system/enemy`, the Sequencer is
+a `Sequence` file (see `cut-scene`), a Spring Arm is `rig`, Niagara is `emitter`, UMG is `fn ui`, and `AIMoveTo` is `walker.go`.

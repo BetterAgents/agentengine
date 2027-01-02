@@ -256,11 +256,14 @@ impl Base {
         if !edits.is_empty()
             && let Some(world) = game.world_mut()
         {
-            scenes.reload(world, &edits).map_err(|faults| {
-                faults.into_iter().next().unwrap_or_else(|| {
-                    Fault::new("the older room cannot use the files as they are now").fix("undo the last edit")
-                })
-            })?;
+            let before = scenes.clone();
+            scenes.reload(world, &edits).and_then(|_| crate::cutscene::reload(game, &before, &edits)).map_err(
+                |faults| {
+                    faults.into_iter().next().unwrap_or_else(|| {
+                        Fault::new("the older room cannot use the files as they are now").fix("undo the last edit")
+                    })
+                },
+            )?;
         }
         let Some(world) = game.world() else { return Ok(()) };
         let scratch = Library::with(self.library.common());
@@ -484,7 +487,11 @@ impl Base {
         } else {
             let mut empty = None;
             let world = game.world_mut().unwrap_or_else(|| empty.insert(self.world()));
-            scenes.reload(world, edits)
+            let before = scenes.clone();
+            scenes.reload(world, edits).and_then(|changes| {
+                crate::cutscene::reload(game, &before, edits)?;
+                Ok(changes)
+            })
         };
         let changes = changes.map_err(|all| all.into_iter().map(shown).collect::<Vec<_>>())?;
         self.take_scenes(scenes);

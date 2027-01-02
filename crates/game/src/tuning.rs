@@ -34,7 +34,7 @@ use toml::de::{DeArray, DeTable, DeValue};
 pub struct Tuning<T: 'static> {
     path: &'static str,
     text: &'static str,
-    first: OnceLock<T>,
+    first: OnceLock<Result<T, Vec<Fault>>>,
     /// Each change leaks the old values, so that a reference to them stays good. They are few and small.
     newer: RwLock<Option<&'static T>>,
 }
@@ -115,23 +115,29 @@ impl<T: Reflect> Tuning<T> {
         self.current()
     }
     fn current(&self) -> &T {
+        self.try_get()
+            .unwrap_or_else(|faults| panic!("{}", faults.iter().map(Fault::to_string).collect::<Vec<_>>().join("\n")))
+    }
+    /// Read even when the initial file may be wrong. Bad edits leave the last good version here.
+    pub fn try_get(&self) -> Result<&T, &[Fault]> {
         if let Some(newer) = self.newer() {
-            return newer;
+            return Ok(newer);
         }
-        self.first.get_or_init(|| {
-            // This initial value is shared even when the first caller is
-            // running with private replacements on its own thread.
-            struct Restore(Option<Apart>);
-            impl Drop for Restore {
-                fn drop(&mut self) {
-                    go_on_with(self.0.take());
+        self.first
+            .get_or_init(|| {
+                // This initial value is shared even when the first caller is
+                // running with private replacements on its own thread.
+                struct Restore(Option<Apart>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        go_on_with(self.0.take());
+                    }
                 }
-            }
-            let _local = Restore(APART.replace(None));
-            self.for_publication(self.text).unwrap_or_else(|faults| {
-                panic!("{}", faults.iter().map(Fault::to_string).collect::<Vec<_>>().join("\n"))
+                let _local = Restore(APART.replace(None));
+                self.for_publication(self.text)
             })
-        })
+            .as_ref()
+            .map_err(Vec::as_slice)
     }
     fn for_publication(&self, text: &str) -> Result<T, Vec<Fault>> {
         // A reflected default may read a different tuning table. A global

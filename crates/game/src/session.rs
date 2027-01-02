@@ -1433,6 +1433,9 @@ impl Session<dyn AnyGame> {
     /// Take what the tick has told. `scripted` if a recording gave it its commands.
     fn listen(&mut self, can_load: bool, scripted: bool) {
         let mut told = std::mem::take(&mut self.state.told);
+        // Film samples this tick after the session has consumed sounds and commands.
+        self.state.told.scene_caption = told.scene_caption.take();
+        self.state.told.scene_dark = told.scene_dark;
         if told.cut_all {
             self.now.leave_world();
         }

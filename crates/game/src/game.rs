@@ -819,6 +819,9 @@ pub(crate) struct Told {
     pub kept: bool,
     pub log: Vec<Value>,
     pub marks: Marks,
+    /// Beat label and line for the film strip.
+    pub scene_caption: Option<(String, String)>,
+    pub scene_dark: bool,
     /// The figures have moved in this tick already.
     pub animated: bool,
     pub cuts: Vec<Entity>,
