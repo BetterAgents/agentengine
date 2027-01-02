@@ -833,3 +833,26 @@ fn mist_without_a_surface_keeps_its_shadow_and_motion_after_a_shader_reload() ->
     }
     Ok(())
 }
+
+#[test]
+fn a_different_copy_count_rejects_only_that_groups_history() -> Result<()> {
+    let mut s = Stage::new(1)?;
+    let mut copy = Instance::default();
+    copy.transform.origin = Vec3::new(-2., 0., -3.);
+    let mesh = cuboid(Vec3::ONE)?;
+    let group =
+        s.scene.add(Node::from(MultiMesh::new(mesh, vec![copy; 3])).material(Material::new(Unshaded::default())));
+    let other = s.slab(0., -3., 1.5)?;
+    s.present()?;
+    let lists = s.renderer.rebuilds();
+    for (n, dx) in [(1, 0.25), (3, -0.25)] {
+        let Content::MultiMesh(m) = &mut s.scene[group].content else { unreachable!() };
+        m.visible = Some(n);
+        s.scene[other].transform.origin.x += dx;
+        assert!(!s.present()?.reset);
+        check(s.pixel([40, 50])?, [0.; 2], 1.);
+        check(s.pixel(CENTER)?, [dx * 20., 0.], 0.);
+        assert_eq!(s.renderer.rebuilds(), lists);
+    }
+    Ok(())
+}

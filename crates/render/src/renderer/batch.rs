@@ -58,6 +58,8 @@ pub struct Object {
     pub slots: Option<std::sync::Arc<Vec<u32>>>,
     pub pass: usize,
     pub edited: u64,
+    /// Rows allocated to this group when the dense draw list was made.
+    room: usize,
     pub generation: u64,
     pub bounds_override: Option<agentengine_core::Aabb>,
     pub multimesh: Option<Arc<Vec<Instance>>>,
@@ -295,6 +297,7 @@ impl Batch {
                         id,
                         assembly,
                         slots: group.map(|g| g.slots.clone()),
+                        room: multi.as_ref().map_or(0, |v| v.len()),
                         pass,
                         mesh: key,
                         multimesh: multi.clone(),
@@ -372,6 +375,11 @@ impl Batch {
     pub fn with_environment(&self, env: &Environment) -> (Self, usize) {
         let mut batch = self.clone();
         batch.environment.clone_from(env);
+        // A new world packs the current rows together, even when it
+        // follows an older list while another cell is loading.
+        for o in &mut batch.instances {
+            o.room = o.multimesh.as_ref().map_or(0, |items| items.len());
+        }
         let used = self.instances.iter().flat_map(|o| o.materials.iter().flatten()).max().map_or(0, |&i| i + 1);
         batch.materials.truncate(used);
         let mut material = |m: &Material| {
@@ -522,16 +530,37 @@ impl Batch {
                             result = Err(Rebuild::Node(id, "transformed paged mesh"));
                             return;
                         }
-                        if mesh.same(&m.mesh) && items.len() == active.len() {
-                            for (offset, after) in active.iter().enumerate() {
-                                if items[offset] != *after {
-                                    Arc::make_mut(items)[offset] = *after;
-                                    if let Some(last) = src.changed.last_mut()
-                                        && last.end == offset
-                                    {
-                                        last.end += 1;
-                                    } else {
-                                        src.changed.push(offset..offset + 1)
+                        // A single surface and pass has no interleaved history
+                        // rows. Cell lists have their own allocator and may have
+                        // moved a neighbour into the gap when following a view.
+                        let fits = || {
+                            stream.cells.is_none()
+                                && pose == Pose::default()
+                                && !active.is_empty()
+                                && active.len() <= src.room
+                                && !mesh.is_paged()
+                                && src.pass == 0
+                                && last
+                                && src.materials.len() == 1
+                        };
+                        if mesh.same(&m.mesh) && (items.len() == active.len() || fits()) {
+                            if items.len() != active.len() {
+                                let copies = Arc::make_mut(items);
+                                copies.clear();
+                                copies.extend_from_slice(active);
+                                src.changed.clear();
+                                src.changed.push(0..active.len());
+                            } else {
+                                for (offset, after) in active.iter().enumerate() {
+                                    if items[offset] != *after {
+                                        Arc::make_mut(items)[offset] = *after;
+                                        if let Some(last) = src.changed.last_mut()
+                                            && last.end == offset
+                                        {
+                                            last.end += 1;
+                                        } else {
+                                            src.changed.push(offset..offset + 1)
+                                        }
                                     }
                                 }
                             }
@@ -748,5 +777,25 @@ fn a_sleeping_node_does_not_hide_the_edit_that_broke_reuse() -> agentengine_core
     let c = scene.add(mesh);
     let why = batch.moves(&scene, view.layers, &stream).unwrap_err();
     assert_eq!(why.detail(&batch, &make(&scene)), format!("new or unlisted {c:?}"));
+    Ok(())
+}
+
+#[test]
+fn following_a_new_sky_repacks_the_active_prefix() -> agentengine_core::Result<()> {
+    let mut scene = Scene::new();
+    let mesh = crate::library::cuboid(agentengine_core::Vec3::ONE)?;
+    let id = scene.add(crate::MultiMesh::new(mesh, vec![Instance::default(); 4]));
+    scene.add(crate::library::cuboid(agentengine_core::Vec3::ONE)?);
+    let view = View::default();
+    let stream = Stream::default();
+    let mut batch = Batch::new(&scene, &view, &stream, Default::default(), None);
+    let Content::MultiMesh(m) = &mut scene[id].content else { unreachable!() };
+    m.visible = Some(2);
+    batch.moves(&scene, view.layers, &stream).unwrap();
+    let (mut repacked, _) = batch.with_environment(&view.environment);
+    let Content::MultiMesh(m) = &mut scene[id].content else { unreachable!() };
+    m.visible = None;
+    assert_eq!(repacked.moves(&scene, view.layers, &stream), Err(Rebuild::Node(id, "active copy count")));
+    assert_eq!(batch.moves(&scene, view.layers, &stream), Ok(()));
     Ok(())
 }
