@@ -217,7 +217,7 @@ near = 1
 ahead = 1
 always = ["base"]
 cells = "row/*"
-budget.entities = 2
+budget.entities = 1
 "#,
     );
     put(
@@ -240,6 +240,9 @@ mesh = "box"
 [entities.box]
 at = [8, 1, 8]
 mesh = "box"
+[entities.spare]
+at = [12, 1, 8]
+mesh = "box"
 "#,
     );
     let mut host = Host::new(Session::<Field>::new(1, None, root.path().into())?);
@@ -250,16 +253,46 @@ mesh = "box"
     assert!(host.painter()?.drawn().get("motion").is_none());
     host.take(&shot)?;
     let count = host.painter()?.gpu.pipelines_made();
+    let resident = |value: &Value| value["stream"]["kinds"]["multimesh"]["resident"].as_u64().unwrap_or(0);
+    let wall = resident(&host.painter()?.drawn());
+    assert!(wall > 0);
     for _ in 0..4 {
         host.step();
+        host.show(&plain)?;
     }
-    host.show(&plain)?;
+    // The cell arrives in batches. Both stationary copies stay in the upload budget.
+    host.take(&plain)?;
+    assert_eq!(resident(&host.painter()?.drawn()), 3 * wall, "{}", host.painter()?.drawn()["stream"]);
     assert!(host.painter()?.drawn().get("motion").is_none());
     host.take(&shot)?;
     assert!(host.session.world().unwrap().find("box").is_some());
     let report = host.painter()?.drawn();
     assert_eq!(report["stream"]["pending"], 0, "{report}");
     check(&read(&mut host, 80)?, -1., 0.);
+    // A new count on the first edit must not leave the view waiting for
+    // a cell replacement. After that, only the moving row is written.
+    let live = Shot { exact: false, ..plain };
+    host.show(&live)?;
+    let world = &mut host.session.state.game.map.world;
+    let spare = world.find("spare").unwrap();
+    let item = world.find("box").unwrap();
+    world.with(spare, Hidden);
+    host.show(&live)?;
+    assert_eq!(host.painter()?.drawn()["stream"]["pending"], 0);
+    let lists = host.painter()?.drawn()["rebuilds"].clone();
+    for x in [7., 8.] {
+        host.session.state.game.map.world.get_mut::<Transform>(item).unwrap().position.x = x;
+        host.show(&live)?;
+        let drawn = host.painter()?.drawn();
+        assert_eq!(drawn["rebuilds"], lists);
+        assert_eq!(drawn["stream"]["rows"], 1);
+    }
+    // No replacement upload even when the last visible member returns.
+    host.session.state.game.map.world.with(item, Hidden);
+    host.show(&live)?;
+    host.session.state.game.map.world.remove::<Hidden>(item);
+    host.show(&live)?;
+    assert_eq!(host.painter()?.drawn()["stream"]["pending"], 0);
     assert_eq!(host.painter()?.gpu.pipelines_made(), count);
     Ok(())
 }

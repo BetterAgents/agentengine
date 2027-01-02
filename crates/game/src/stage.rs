@@ -229,6 +229,10 @@ struct Group {
     blocker: Option<Aabb>,
     /// How many entities have parts here.
     users: usize,
+    /// A cell can arrive or leave in batches. Its static groups still stream.
+    previous_users: usize,
+    /// Editable rows stay editable while the whole group is hidden.
+    live_copies: bool,
     glass: bool,
     /// How a flash is mixed into its copies.
     flash: Mix,
@@ -2137,6 +2141,8 @@ impl Stage {
             blocker: blockers::interior(&key, &mesh, library),
             key,
             users: 0,
+            previous_users: 0,
+            live_copies: false,
             glass,
             flash,
             inspected: mesh.is_paged().then(Box::default),
@@ -2307,8 +2313,10 @@ impl Group {
         self.key.skin.has_holes() || functions::is_cutout(&self.material)
     }
     fn commit(&mut self, scene: &mut Scene) {
+        let same_users = std::mem::replace(&mut self.previous_users, self.users) == self.users;
         if self.next.is_empty() {
             if let Some(node) = self.node.take() {
+                self.live_copies |= self.key.cell.is_some() && same_users && self.users > 0;
                 scene.remove(node);
             }
             return;
@@ -2335,6 +2343,17 @@ impl Group {
             {
                 return;
             }
+            // Once the copies move, keep them in each view's editable rows.
+            // Waiting for a fresh upload of the cell each tick can starve it.
+            if self.key.cell.is_some()
+                && !self.live_copies
+                && let Content::MultiMesh(m) = &old.content
+                && (same_users || m.instances.len() == copies.len())
+                && m.instances != *copies
+            {
+                self.live_copies = true;
+                scene.set_live_copies(node, true);
+            }
             let node = &mut scene[node];
             (node.transform, node.lod_bias) = (place, bias);
             if let Content::MultiMesh(m) = &mut node.content {
@@ -2357,6 +2376,9 @@ impl Group {
         scene.set_reflected(node, self.apart & OMIT_REFLECTION == 0);
         scene.set_lamp_mask(node, self.key.lamp_mask);
         scene.set_cell(node, self.key.cell.clone());
+        if self.live_copies {
+            scene.set_live_copies(node, true);
+        }
         self.node = Some(node);
     }
 }

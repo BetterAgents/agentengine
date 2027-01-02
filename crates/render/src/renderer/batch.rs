@@ -61,6 +61,7 @@ pub struct Object {
     pub generation: u64,
     pub bounds_override: Option<agentengine_core::Aabb>,
     pub multimesh: Option<Arc<Vec<Instance>>>,
+    pub live_copies: bool,
     /// The copies as the card takes them, for as long as they stay as they are.
     pub(super) rows: OnceLock<Arc<super::world::Rows>>,
     /// How much the copies stretch their mesh, for as long.
@@ -297,6 +298,7 @@ impl Batch {
                         pass,
                         mesh: key,
                         multimesh: multi.clone(),
+                        live_copies: multi.is_some() && scene.live_copies(id),
                         rows: rows.clone(),
                         stretches: stretches.clone(),
                         changed: vec![],
@@ -487,6 +489,7 @@ impl Batch {
                     && scene.cell(id).is_some()
                     && (matches!(node.content, Content::Assembly(_))
                         || matches!(node.content, Content::MultiMesh(_))
+                            && !scene.live_copies(id)
                             && !stream
                                 .cells
                                 .as_ref()
@@ -509,6 +512,7 @@ impl Batch {
                             result = Err(Rebuild::Node(id, "now a MultiMesh"));
                             return;
                         };
+                        src.live_copies = scene.live_copies(id);
                         let active = m.active();
                         if mesh.is_paged()
                             && active

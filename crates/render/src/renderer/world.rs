@@ -895,8 +895,11 @@ impl World {
             let single =
                 [Instance { model: Pose::default().rows(), color: WHITE, custom: [0; 2], ..Default::default() }];
             let streamed = scene.cells.as_ref().and_then(|f| f.rows.get(&source.id));
-            let moved =
-                !source.assembly && (streamed.is_some() || source.multimesh.is_none() || moving.contains(&source.id));
+            let moved = !source.assembly
+                && (streamed.is_some()
+                    || source.live_copies
+                    || source.multimesh.is_none()
+                    || moving.contains(&source.id));
             let coverage = scene.cells.as_ref().and_then(|f| f.coverage.get(&source.id)).copied().unwrap_or_default();
             let first_item = items.len();
             // Reuse the cell's surface lists as well as the rows on the
