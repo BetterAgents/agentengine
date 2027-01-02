@@ -6,6 +6,7 @@ agentengine: build, run, inspect and test a game. Call it in its folder. All abo
 A round is one call: agentengine restart \"until player/on_floor; send jump; step 20; state player; shot\"
   new NAME [--start NAME]      a bare game, a whole game from kits start, or --multiplayer. Add --flat for 2D
   new NAME --style naturalistic  a coastal walk, or --start grove for forest. See help new for quality profiles
+  ask WORDS                    one short answer from code, pieces, recipes, pages and commands. Try ask Step sound
   kits [WORDS]                 find pieces before you build. kits NAME for details, kits --sheet for pictures
   add NAME ..                  copy pieces into the game with what they need; without a NAME bring them up to date
   recipes [WORDS]              how games do it, with lines to copy: ten things, door key, or in words of Unity
@@ -701,6 +702,15 @@ input text TEXT
 ui [WIDGET] | act WIDGET ACTION [VALUE]
   `ui` shows the widgets as text with their paths, `ui menu` only those in `menu`.
   `act menu/start click`, `act settings/volume set 0.5`."),
+    ("doctor", "doctor\n  Check this computer and the tools and build folders available to games."),
+    ("help", "help [NAME]\n  List commands and steps, or show one in detail. Try `agentengine help run`."),
+    ("ask", "\
+ask WORDS [--bytes N] | ask --page FILE.md[#section]
+  Search the source, including during a build. Try `ask Step sound`, `ask double jump`, `ask Unity Physics.Raycast`,
+  `ask 'how do I draw a health bar?'` or `ask --page crates/render/Tone.md`. The first command reads more.
+  At most 1200 bytes of text (minimum 128), also limited by --lines. --all repeats the full best answer.
+  In a game, AGENTENGINE_SESSION, CODEX_THREAD_ID or CLAUDE_CODE_SESSION_ID lets repeats cost just a pointer.
+  Only answer fingerprints stay in .x/ask for the next 12 hours. --json always gives the full best answer."),
     ("describe", "describe [NAME [PART]] [--all]\n  The commands and the state in a line for each part. NAME asks for a component, or for a type of the code, such
   as Step, Frame, World or Physics. `describe Step sound` tells every word about one part, `--all` about each. A
   word that is no type, such as `jump`, finds the parts with that name. While no game runs, as during the first

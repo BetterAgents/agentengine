@@ -2,11 +2,14 @@
 
 /// Advice for a name that does not exist: the one that was probably meant, or all.
 pub fn closest(name: &str, known: &[&str]) -> String {
-    let best = known.iter().map(|k| (distance(name, k), *k)).min();
-    match best {
+    match nearest(name, known) {
         Some((far, best)) if far <= 1 + name.len() / 5 => format!("did you mean `{best}`?"),
         _ => format!("use one of: {}", known.join(", ")),
     }
+}
+
+pub fn nearest<'a>(name: &str, known: &[&'a str]) -> Option<(usize, &'a str)> {
+    known.iter().map(|k| (distance(name, k), *k)).min()
 }
 
 /// How many letters have to change. A swap of two neighbours is one mistake, and a common one.
