@@ -7,7 +7,7 @@ use std::fmt::Write;
 
 /// Everything that has a name.
 pub fn all(library: &Library) -> String {
-    let mut out = String::from("What the engine has. A file of the same name in `assets` takes its place.\n\n");
+    let mut out = HEAD.to_owned();
     let mut line = |what: &str, names: &str| {
         let _ = writeln!(out, "{what}: {names}");
     };
@@ -52,17 +52,18 @@ pub fn all(library: &Library) -> String {
     if out.len() == before {
         out.push_str("none yet\n");
     }
-    out.push_str(
-        "\n`describe` with the name of a model, a graph, an effect, a decal or a material tells what is in it.\n\
-        `describe sheets`, `effects`, `decals`, `materials` and `music` tell how these files are written.\n\
-        `effect:NAME`, `prefab:NAME`, `model:NAME` and `material:NAME` are views of `sheet` and `shot` that show it\n\
-        alone.\n\
-        A sound `hit` can be several files, `hit-1.ogg`, `hit-2.ogg` and so on, which take turns.\n",
-    );
+    out.push_str(MORE);
     out.push_str(RULES);
     out
 }
 
+// The tool reads these and the lines above from here too, before a game runs: `cli/src/told/names.rs`.
+const HEAD: &str = "What the engine has. A file of the same name in `assets` takes its place.\n\n";
+const MORE: &str = "\n`describe` with the name of a model, a graph, an effect, a decal or a material tells what is in it.\n\
+`describe sheets`, `effects`, `decals`, `materials` and `music` tell how these files are written.\n\
+`effect:NAME`, `prefab:NAME`, `model:NAME` and `material:NAME` are views of `sheet` and `shot` that show it\n\
+alone.\n\
+A sound `hit` can be several files, `hit-1.ogg`, `hit-2.ogg` and so on, which take turns.\n";
 const RULES: &str = r#"
 Most files need no rule. Those that do have one in `assets/assets.toml`, and a later one wins:
 

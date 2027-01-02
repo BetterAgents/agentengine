@@ -4,6 +4,8 @@ use crate::helper::{CRATES, Project, says};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+const DUST: &str = include_str!("../../../particles/effects/dust.toml");
+
 fn a_new_game_runs_at_once(kind: &str, walk: &str) {
     let place = Project::empty();
     // Both are built in one folder, where cargo tells programs apart by the name of their package.
@@ -17,6 +19,15 @@ fn a_new_game_runs_at_once(kind: &str, walk: &str) {
     game.lock();
     // The whole engine, where the other tests do not wait for it.
     game.builds = "new-games";
+    // While that is built, somebody writes what needs these names.
+    for file in ["effects/wet.toml", "effects/more/dust.toml", "marks/star.svg"] {
+        std::fs::create_dir_all(game.root.join("assets").join(file).parent().unwrap()).unwrap();
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/>";
+        game.write(&format!("assets/{file}"), if file.ends_with("svg") { svg } else { DUST });
+    }
+    let names = game.good(&["describe", "assets", "--all"]);
+    says(&names, &["explosion", "scorch", "click (a button)", "marks/star.svg", "Effects: more/dust, wet"]);
+    says(&game.good(&["describe", "assets", "scorch"]), &["Decals"]);
     // The first build takes in the whole engine: the call says so in time, and the next one waits for the rest.
     let script = format!("until world/player/*/on_ground; {walk} --for 60; state taken; shot a.png; describe commands");
     let said = folders::first(|| game.good(&["run", &script, "--timeout", "600"]));
@@ -24,6 +35,14 @@ fn a_new_game_runs_at_once(kind: &str, walk: &str) {
     let parts = [&*runs, "taken = 1", "a.png", "Walk during this tick"];
     says(&said, &parts);
     assert!(game.root.join("a.png").metadata().unwrap().len() > 10_000);
+    let (head, names) = names.split_once('\n').unwrap();
+    assert!(head.contains("No game runs"), "{head}");
+    // The game says the same, below its tick.
+    let running = game.good(&["describe", "assets", "--all"]);
+    assert_eq!(running.split_once('\n').unwrap().1, names);
+    for file in ["effects", "marks"] {
+        std::fs::remove_dir_all(game.root.join("assets").join(file)).unwrap();
+    }
     says(&game.good(&["restart", "hash"]), &["goes on", "held at tick "]);
     // It moves well, and the curves of that can be seen.
     let script = format!("motion {{ {walk} --for 60; step 30 }} --check --plot b.png");
