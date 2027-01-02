@@ -874,6 +874,11 @@ pub(super) fn look<G: Game>(
     if trace.inputs.is_empty() {
         let held = hands.get(wanted.start).map(|hands| hands.controls.fingers()).unwrap_or_default();
         trace.idle = Some(match held.is_empty() {
+            true if start.is_played() => {
+                "these ticks come from a recording, which has the commands and no keys. Those of a note are in its \
+                 `hands.txt`"
+                    .into()
+            }
             true => "nothing was pressed or sent in these ticks".into(),
             false => {
                 let names: Vec<_> = held.keys().map(|name| format!("`{name}`")).collect();

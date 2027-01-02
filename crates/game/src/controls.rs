@@ -1218,6 +1218,27 @@ impl Controls {
         }
         all
     }
+    /// The same for somebody who looks for a mistake: also what went down and up again within the tick, and a stick that
+    /// is pushed too little to count.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn touched(&self) -> BTreeMap<String, f64> {
+        let mut all = self.fingers();
+        all.extend(self.pressed.iter().map(|source| (self.name_of_source(*source), 1.)));
+        for (n, pad) in &self.pads {
+            for (name, axis, _) in STICKS {
+                let value = pad.sticks[usize::from(*axis)];
+                if value.abs() > 0.05 {
+                    all.entry(format!("{}pad {name}", self.by(*n))).or_insert(value);
+                }
+            }
+        }
+        all
+    }
+    /// How far the mouse went before this tick.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn moved(&self) -> Vec2 {
+        self.motion
+    }
     /// With the player who holds it, if that is a gamepad.
     pub(crate) fn name_of_source(&self, source: Source) -> String {
         source.pad().map(|pad| self.by(pad)).unwrap_or_default() + &source.name()

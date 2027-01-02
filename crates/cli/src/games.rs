@@ -30,6 +30,8 @@ pub struct Record {
     pub starter: u32,
     /// Somebody has started it next to another one, so a `run` does not take its place.
     pub beside: bool,
+    /// The number of the note whose moment it shows, or 0.
+    pub note: u32,
 }
 
 impl Record {
@@ -59,6 +61,7 @@ impl Record {
             keep: value["keep"].as_u64()?,
             starter: value["starter"].as_u64().and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0),
             beside: value["beside"] == true,
+            note: value["note"].as_u64().and_then(|note| u32::try_from(note).ok()).unwrap_or(0),
         })
     }
 
@@ -67,7 +70,7 @@ impl Record {
         let value = json!({
             "exe": self.exe.to_string_lossy(), "build": self.build, "start": self.start,
             "log": self.log.to_string_lossy(), "window": self.window, "keep": self.keep, "starter": self.starter,
-            "beside": self.beside,
+            "beside": self.beside, "note": self.note,
         });
         fs::write(&file, format!("{value:#}\n")).map_err(|e| Problem::file(&file, &e))
     }

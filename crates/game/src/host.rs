@@ -56,6 +56,9 @@ pub(crate) struct Host<G: ?Sized> {
     /// Values that a person or an agent tries out, and the panel with their sliders.
     pub tune: Tune,
     pub panel: Panel,
+    /// What the player tells the agent, see `notes.rs`.
+    #[cfg(not(feature = "packaged"))]
+    pub notes: crate::notes::Notes,
     /// The session is a copy that looks into the future, or for another reason nothing may come of a look.
     ahead: bool,
     /// The files that the kept poses of the figures come from, see [`Library::version`](crate::library::Library::version).
@@ -130,6 +133,8 @@ impl<G: Game> Host<G> {
             menu: Menu::default(),
             tune: Tune::default(),
             panel: Panel::default(),
+            #[cfg(not(feature = "packaged"))]
+            notes: Default::default(),
             ahead: false,
             posed: 0,
             aside: None,
@@ -407,11 +412,21 @@ impl Host<dyn AnyGame> {
         let more = part(0).max(part(1));
         let size = shot.size.map(|side| (f64::from(side) * more).round() as u32);
         self.describe_for((size, shot.player), shot.exact)?;
-        if !self.panel.open || self.ahead {
-            return self.composer.compose_for(&self.session, shot, &[(&self.menu, size)], window);
+        let panel = self.panel.open && !self.ahead;
+        if panel {
+            self.describe_panel(size, shot.exact)?;
         }
-        self.describe_panel(size, shot.exact)?;
-        self.composer.compose_for(&self.session, shot, &[(&self.menu, size), (&self.panel.menu, size)], window)
+        #[cfg(not(feature = "packaged"))]
+        let notes = self.notes.is_shown_in(window) && !self.ahead;
+        #[cfg(not(feature = "packaged"))]
+        if notes {
+            self.describe_notes(size, shot.exact)?;
+        }
+        let mut over = vec![(&self.menu, size)];
+        over.extend(panel.then_some((&self.panel.menu, size)));
+        #[cfg(not(feature = "packaged"))]
+        over.extend(notes.then_some((&self.notes.menu, size)));
+        self.composer.compose_for(&self.session, shot, &over, window)
     }
 
     /// Take a picture and bring it into main memory.
@@ -471,7 +486,7 @@ impl Host<dyn AnyGame> {
     }
 
     /// The same for somebody who does not wait until the graphics card has drawn it.
-    fn take_later(&mut self, shot: &Shot) -> Result<saves::Coming> {
+    pub(crate) fn take_later(&mut self, shot: &Shot) -> Result<saves::Coming> {
         let mut picture = self.compose(shot)?;
         self.tell(std::mem::take(&mut picture.faults));
         let [width, height] = picture.kept();
@@ -797,6 +812,8 @@ impl<G: Game> Host<G> {
             "why" => named(args, "why", &["name"])
                 .and_then(|name| crate::why::why(&self.session.state.game, name).map(Value::from)),
             "back" => self.back_verb(args),
+            #[cfg(not(feature = "packaged"))]
+            "note" => self.note_verb(args),
             #[cfg(not(feature = "packaged"))]
             "effect" => self.effect_verb(args),
             #[cfg(not(feature = "packaged"))]

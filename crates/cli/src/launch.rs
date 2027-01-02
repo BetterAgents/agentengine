@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A game that nobody talks to for so long ends by itself.
-const KEEP: Duration = Duration::from_secs(15 * 60);
+pub const KEEP: Duration = Duration::from_secs(15 * 60);
 /// A person can play in a window without anybody talking to it.
 const KEEP_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
 /// Seconds after which a game for a moment ends when this process could not end it.
@@ -46,6 +46,8 @@ pub struct Start {
     pub keep: u64,
     /// Leave another game of the same name alone.
     pub beside: bool,
+    /// The number of the note whose moment it shows, or 0.
+    pub note: u32,
 }
 
 impl Start {
@@ -78,7 +80,7 @@ impl Start {
         for option in ["--seed", "--scene", "--state", "--speed", "--player"] {
             words.extend(args.text(option)?.into_iter().flat_map(|value| [option.to_owned(), value]));
         }
-        Ok(Self { build, args: words, window, keep, beside })
+        Ok(Self { build, args: words, window, keep, beside, note: 0 })
     }
     /// In a window, as somebody wants it who plays.
     pub fn for_a_person() -> Self {
@@ -149,6 +151,13 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
     Ok(game)
 }
 
+/// Build and start it next to all others, and leave it to the caller to tell about it.
+pub fn quietly(context: &mut Context, start: &Start) -> Result<Game> {
+    let built = compile::build(context, &start.build)?;
+    context.is_built();
+    launch(context, &built, start, &[])
+}
+
 /// Games of the same program in the same folder.
 fn same(built: &Built) -> Vec<Game> {
     let (games, _) = games::all(&built.root);
@@ -214,6 +223,11 @@ fn greet(
         "name": game.title(), "pid": pid, "tick": tick, "held": held, "window": start.window,
         "warnings": built.warnings, "keep": start.keep, "root": game.root,
     });
+    let text = if start.window {
+        text + "\nwhoever plays can say what is wrong there (F7): `agentengine notes --wait` waits for it"
+    } else {
+        text
+    };
     if !note.is_empty() {
         value["notes"] = note.trim().into();
     }
@@ -248,6 +262,7 @@ fn launch(context: &Context, built: &Built, start: &Start, once: &[String]) -> R
         keep: start.keep,
         starter: std::process::id(),
         beside: start.beside,
+        note: start.note,
     };
     // The rest of `program` protects the copy until this record is there. Cleanup can then rely on it.
     let game = record.write(root).and_then(|()| wait(context, &mut child, root, &record));
@@ -444,6 +459,7 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
         window: record.window,
         keep: record.keep,
         beside: record.beside,
+        note: record.note,
     };
     if window && !start.window {
         start.args.retain(|arg| arg != "--headless" && arg != "--hold" && arg != "--no-gpu");

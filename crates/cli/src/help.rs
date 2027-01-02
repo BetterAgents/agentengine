@@ -26,6 +26,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   net test SCRIPT              run a room in memory, inspect each peer and check the host replay. describe net
   playtest [--time 30s]        bots play the game: crashes, traps, dead ends, what nobody comes to, how hard it is
   watch [--scene NAME]         a bot plays once and tells what happened, with pictures; --games 8 how often it wins
+  notes [N] [--wait]           what the player has said in the window, and the way to that moment. --done TEXT
   wait                         blocks until a call that was not done yet has ended, and prints its answer
   list, log, quit [--all]      what runs here; what happened and was printed; end it
   turn [--long] -- COMMAND     share processors with other builds. Use --quiet for measurements
@@ -709,6 +710,19 @@ tune --undo [PATH], --redo, --compare (as before, and back), --forget (all), --c
       min = 1
       max = 6
   Values that only the code has are named with their line and how it would read. docs/Tuning.md has the rest."),
+    ("notes", "\
+notes [--all]              what the player has said and nobody has answered; --all also what is done
+notes N [SCRIPT]           what they said and point at, with values and the line of the file that each comes from, the
+                           files of picture and keys. Then a game without a window goes to that moment and plays SCRIPT
+notes --wait               until there is a new one. Ends after --timeout (100 s) with exit code 6, or when the
+                           window is gone with 3. Every other command tells of a new one at the end of its answer too
+notes N --done \"TEXT\"     it is repaired: say what you have changed
+notes add \"TEXT\" [--at X,Y]     keep one of the running game yourself, such as what was said in a chat
+  The player opens the card in the window with F7, or with Select and Start of a gamepad. The game stands still, a
+  click points at a thing, and the words may be few. `settings.note_key = \"f6\"` takes another key and \"\" none; a game
+  that uses the key keeps it. Programs for players do not have it.
+  .x/notes/N has picture.png with a ring where they point, hands.txt with each key and stick of the last seconds,
+  now.state, before.state from up to 5 s earlier, last.replay and note.json with all that is known."),
     ("player", "\
 player [PATH VALUE]
   What belongs to the player and not to the state: `player preferences/music 0.5`, `player keys/jump [\"j\"]`,

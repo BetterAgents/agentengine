@@ -263,6 +263,21 @@ impl<G: Game> Tape<G> {
     pub fn is_up_to(&self, session: &Session<G>) -> bool {
         self.edits == session.edits && session.broken.is_none()
     }
+    /// How many of the last ticks nobody has interrupted, up to `most`. Those can be recorded.
+    #[cfg(not(feature = "packaged"))]
+    pub fn unbroken(&self, live: &Session<G>, most: usize) -> usize {
+        if !self.is_up_to(live) || self.lost() > 0 {
+            return 0;
+        }
+        let mut all = 0;
+        for run in self.runs.iter().rev() {
+            all += run.hands.len();
+            if run.changed {
+                break;
+            }
+        }
+        all.min(most)
+    }
     /// Take the inputs and the state at either end of one uninterrupted stretch. The work that can
     /// take time, including comparing the states and hashing each tick, runs on another thread.
     #[cfg(not(feature = "packaged"))]
@@ -272,6 +287,21 @@ impl<G: Game> Tape<G> {
         ticks: usize,
         go_on: F,
     ) -> Result<impl FnOnce() -> Result<agentengine_sim::Replay> + Send + use<G, F>>
+    where
+        F: Fn() -> Result<()> + Send + 'static,
+    {
+        let record = self.record_and_keep(live, ticks, 0, go_on)?;
+        Ok(move || record().map(|(replay, _)| replay))
+    }
+    /// The same, and with the recording comes the state as it was so many ticks ago.
+    #[cfg(not(feature = "packaged"))]
+    pub fn record_and_keep<F>(
+        &self,
+        live: &Session<G>,
+        ticks: usize,
+        ago: usize,
+        go_on: F,
+    ) -> Result<impl FnOnce() -> Result<(agentengine_sim::Replay, Vec<u8>)> + Send + use<G, F>>
     where
         F: Fn() -> Result<()> + Send + 'static,
     {
@@ -307,12 +337,16 @@ impl<G: Game> Tape<G> {
             // Catch a panic here, without leaving a crash recording for the live game.
             copy.loud = true;
             let mut hashes = Vec::with_capacity(ticks + 1);
+            let mut then = Vec::new();
             for (hands, tick, end) in parts {
                 for hand in hands {
                     go_on()?;
                     if left == ticks {
                         copy.record()?;
                         hashes.push((copy.tick, copy.hash()));
+                    }
+                    if left == ago {
+                        then = copy.save();
                     }
                     hand.give(&mut copy);
                     copy.step();
@@ -336,7 +370,7 @@ impl<G: Game> Tape<G> {
             let mut replay = copy.finish()?;
             replay.hashes = hashes;
             replay.verify()?;
-            Ok(replay)
+            Ok((replay, then))
         })
     }
 

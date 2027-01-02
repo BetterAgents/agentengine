@@ -36,6 +36,7 @@ const SAME: &[(&str, &[&str])] = &[
     ("ui", &["widgets"]),
     ("controls", &["keys", "bindings"]),
     ("tune", &["tweak", "adjust", "slider", "sliders", "dials", "panel"]),
+    ("notes", &["note", "feedback", "comments", "complaints", "tell"]),
     ("player", &["preferences", "settings"]),
     ("describe", &["types", "schema", "components"]),
     ("stats", &["perf", "fps", "profile", "timings"]),
