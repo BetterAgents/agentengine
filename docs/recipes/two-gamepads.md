@@ -66,13 +66,16 @@ if !self.second {
 A place belongs to a person, and is in no saved game. When a battery dies, `here()` is false and what was held comes up.
 The same gamepad has its place again as soon as it is back, and nobody moves up meanwhile. Only two of the same model
 that go away together can come back exchanged. If somebody takes another gamepad, their press of `jump` gives them the
-place of whoever is away. `input.leave(2)` frees it. `input.pressed("menu")` is still a press of anybody, and anybody can
-use a menu, unless the game gives it to one of them: `agentengine recipes menu-of-one-player`.
+place of whoever is away. `input.leave(2)` frees it. The press that gives somebody a place never reaches a menu, so call
+`input.join` only where people come in, and not on a title page whose `Play` is the first press. `input.pressed("menu")`
+is still a press of anybody, and anybody can use a menu, unless the game gives it to one of them: `agentengine recipes
+menu-of-one-player`.
 
-In a script `player 2` stands before a name, for a player without a gamepad, and `release 'player 2'` is the battery that
-dies. `player 3` always means the place 3. What another gamepad gets, such as the place of whoever is away, is tried
-with `press 'new pad south'`. For hints `ui.grip().player(2)` knows the buttons, as does `player: Some(2)` of the piece `ui/prompts`. Two people
-at one keyboard are in `agentengine recipes two-players`, and `agentengine recipes camera-two-players` keeps both in the
+In a script `player 2` stands before a name, for a player without a gamepad, and `release 'player 2'` is the battery
+that dies. `player 3` always means the place 3. What another gamepad gets, such as the place of whoever is away, is
+tried with `press 'new pad south'`. Keys have no player before them: `press space` is whoever is at the keyboard. For
+hints `ui.grip().player(2)` knows the buttons, as does `player: Some(2)` of the piece `ui/prompts`. Two people at one
+keyboard are in `agentengine recipes two-players`, and `agentengine recipes camera-two-players` keeps both in the
 picture. A view for each of them is `agentengine recipes split-screen`.
 
 ```sh
