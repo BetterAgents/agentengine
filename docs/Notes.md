@@ -41,8 +41,9 @@ have just done. Then repair it, and say so:
 agentengine notes 3 --done "speed of the wolf 9 to 6"
 ```
 
-The game of the next note takes the place of this one, and `--done` ends it. `--beside` keeps several. Nobody else's is
-touched: each client of `agentengine mcp` has its own.
+The game of the next note takes the place of this one, and `--done` ends it. `--beside` keeps several. Each client of
+`agentengine mcp` has its own, and all calls from a shell share one. What such a game saves is gone with it, so the
+saved games of the player stay as they are.
 
 After a repair the same input leads elsewhere. Then the game stands at the kept state, which has the values of that
 time, and says from which second on it went another way.
@@ -63,7 +64,8 @@ If the code has changed so much that the old state no longer fits, `notes 3` say
 | Escape, or B | Drop it. With words on the card it asks once more |
 
 Any keyboard and any language can write, with its dead keys and input methods. If the program ends while you write, the
-words are kept. In an online room the game goes on behind the card, and the note has the moment in which it was opened.
+words are kept. In an online room the game goes on behind the card, and the note has the moment in which it was opened,
+with the keys but without a recording.
 
 ## For the game
 
