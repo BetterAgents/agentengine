@@ -9,21 +9,23 @@ mod card;
 mod go;
 mod hands;
 mod keep;
+mod point;
 #[cfg(test)]
 mod tests;
 
 use crate::any::{AnyGame, Held};
 use crate::game::{Game, Mouse};
 use crate::host::{Host, known};
-use crate::menu::Menu;
+use crate::menu::{Menu, key_of, pad_of};
 use crate::picture::Shot;
 use crate::session::Session;
 use crate::tape::Tape;
 use crate::tune::scale;
+use crate::unfinished::Place;
 use agentengine_core::{Fault, Rect2, Result, Tick, Vec2};
 use agentengine_platform::Input;
 use agentengine_reflect::{Value, json};
-use agentengine_ui::{Button, Device, Event, Key, Pad, Role, Screen, Tree, Ui};
+use agentengine_ui::{Button, Device, Event, Key, Layer, Pad, Screen, Ui};
 use card::{Do, Page};
 use keep::{Draft, Moment, Patience, Record, Writing};
 use std::collections::BTreeSet;
@@ -40,6 +42,9 @@ const LINE: f64 = 4.;
 const HINT: f64 = 8.;
 /// How fast a stick moves the point, in heights of the picture per second.
 const PUSH: f32 = 0.6;
+/// What the game has told in so many last seconds belongs to the note, and of that so many lines.
+const TOLD: u64 = 10;
+const LINES: usize = 8;
 
 #[derive(Default)]
 pub struct Notes {
@@ -51,7 +56,14 @@ pub struct Notes {
     pub menu: Menu,
     /// The key was pressed, and the card opens before the next tick.
     asked: bool,
+    /// What came after that key and before the card. It is for the card.
+    early: Vec<Input>,
     card: Option<Card>,
+    /// What went down for the card comes up for it too, also when that is gone. All else that comes up was held before, and
+    /// whoever has it must hear of that.
+    taken: BTreeSet<(u8, u32)>,
+    /// The next text belongs to a key that is not for the card, such as the one that opens it.
+    drops_text: bool,
     /// Gamepads whose Select is down.
     selects: BTreeSet<u8>,
     writing: Vec<Writing>,
@@ -66,10 +78,17 @@ struct Card {
     facts: Value,
     /// The game in that moment, a [`Session`].
     moment: Held,
-    tree: Tree,
-    /// Pixels for one unit of `tree`.
+    /// The picture of that moment has this size. The window can have another one later.
+    size: [u32; 2],
+    /// The interface in that moment, with the pixels for one of its units.
+    layers: Vec<Layer>,
     scale: f32,
     draft: Draft,
+    /// What is meant, in pixels of the moment.
+    at: Vec2,
+    /// What the pointer is on, with its place in the moment.
+    over: Option<(String, Rect2)>,
+    /// In pixels of the window.
     pointer: Vec2,
     /// The pointer has moved since the card came, and since somebody looked.
     moved: [bool; 2],
@@ -78,6 +97,15 @@ struct Card {
     wanted: Option<Vec2>,
     stick: Vec2,
     looked: Instant,
+}
+
+/// The same place of the scene in a picture of another size. A view keeps its height, and its middle is in the middle.
+fn between(at: Vec2, from: [u32; 2], to: [u32; 2]) -> Vec2 {
+    if from == to {
+        return at;
+    }
+    let half = |size: [u32; 2]| Vec2::new(size[0] as f32, size[1] as f32) * 0.5;
+    half(to) + (at - half(from)) * (f64::from(to[1]) / f64::from(from[1].max(1)))
 }
 
 impl Notes {
@@ -92,11 +120,14 @@ impl Notes {
     }
 }
 
-/// What lies at a place of the picture.
-#[derive(Default)]
-struct Below {
-    facts: Value,
-    name: String,
+/// What goes down and comes up again: its kind and number, and whether it goes down.
+fn pressed(input: &Input) -> Option<((u8, u32), bool)> {
+    Some(match input {
+        Input::Key { code, down, .. } => ((0, *code), *down),
+        Input::Button { button, down, .. } => ((1, (*button).into()), *down),
+        Input::PadButton { pad, button, down } => ((2, u32::from(*pad) << 8 | u32::from(*button)), *down),
+        _ => return None,
+    })
 }
 
 impl Host<dyn AnyGame> {
@@ -104,49 +135,99 @@ impl Host<dyn AnyGame> {
         let name = &self.session.settings.note_key;
         if name.is_empty() { None } else { self.free_key(name) }
     }
+    fn is_note_key(&self, input: &Input) -> bool {
+        let Input::Key { label, down: true, repeat: false, .. } = input else { return false };
+        self.note_key().is_some_and(|key| key == key_of(*label, agentengine_platform::KEY_NONE))
+    }
 
     /// An event of the window. `true` if it is for the card, so that nobody else gets it.
     pub fn note_window(&mut self, input: &Input) -> bool {
-        if matches!(input, Input::Quit | Input::Resize { .. }) {
+        if !self.notes.is_in_window || matches!(input, Input::Quit | Input::Resize { .. }) {
             return false;
         }
-        if let Input::PadButton { pad, button, down } = input {
-            match crate::menu::pad_of(*button) {
-                Pad::Select if *down => drop(self.notes.selects.insert(*pad)),
-                Pad::Select => drop(self.notes.selects.remove(pad)),
-                // The game must not open its own menu with this.
-                Pad::Start if *down && !self.notes.is_open() && self.notes.selects.contains(pad) => {
-                    if self.session.settings.note_key.is_empty() {
-                        return false;
-                    }
-                    self.notes.asked = true;
-                    return true;
+        let waits = self.notes.asked || self.notes.is_open();
+        let source = pressed(input);
+        match source {
+            Some((source, false)) => {
+                if let Input::PadButton { pad, button, .. } = input
+                    && pad_of(*button) == Pad::Select
+                {
+                    self.notes.selects.remove(pad);
                 }
-                _ => {}
+                if !self.notes.taken.remove(&source) {
+                    return false;
+                }
+                self.give_to_card(input);
+                return true;
             }
-        }
-        let events = self.notes.menu.events(input, &|_| true);
-        let is_for_all = matches!(input, Input::Focus(_) | Input::Modifiers { .. } | Input::Pad { .. });
-        let mut used = false;
-        for event in events {
-            used |= self.note_event(event);
-        }
-        used && !is_for_all
-    }
-
-    /// The same for an event that has no window.
-    pub fn note_event(&mut self, event: Event) -> bool {
-        if let Event::Key { key, down: true, repeat: false, .. } = event
-            && self.notes.is_in_window
-            && self.note_key() == Some(key)
-        {
-            match &mut self.notes.card {
-                Some(card) => card.page.todo = Some(Do::Keep),
-                None => self.notes.asked = true,
+            Some((source, true)) => {
+                if let Input::Key { repeat, .. } = input {
+                    // A key that somebody held before the card came goes on to write.
+                    self.notes.drops_text = *repeat && !self.notes.taken.contains(&source);
+                    if *repeat {
+                        let is_ours = self.notes.taken.contains(&source);
+                        if is_ours {
+                            self.give_to_card(input);
+                        }
+                        return waits || is_ours;
+                    }
+                }
+                if !waits && !self.asks_for_card(input) {
+                    return false;
+                }
+                self.notes.taken.insert(source);
+                if waits {
+                    self.give_to_card(input);
+                } else {
+                    (self.notes.asked, self.notes.drops_text) = (true, matches!(input, Input::Key { .. }));
+                }
+                return true;
             }
+            None => {}
+        }
+        if matches!(input, Input::Text(_)) && std::mem::take(&mut self.notes.drops_text) {
             return true;
         }
-        let Some(card) = &mut self.notes.card else { return false };
+        if waits {
+            self.give_to_card(input);
+        }
+        waits && !matches!(input, Input::Focus(_) | Input::Modifiers { .. } | Input::Pad { .. })
+    }
+
+    /// The key, or Select and Start of a gamepad.
+    fn asks_for_card(&mut self, input: &Input) -> bool {
+        if let Input::PadButton { pad, button, .. } = input {
+            return match pad_of(*button) {
+                Pad::Select => {
+                    self.notes.selects.insert(*pad);
+                    false
+                }
+                // The game must not open its own menu with this.
+                Pad::Start => self.notes.selects.contains(pad) && !self.session.settings.note_key.is_empty(),
+                _ => false,
+            };
+        }
+        self.is_note_key(input)
+    }
+
+    fn give_to_card(&mut self, input: &Input) {
+        if self.notes.asked && self.notes.card.is_none() {
+            return self.notes.early.push(input.clone());
+        }
+        // The same key keeps it, unless it writes a letter.
+        let ends = self.is_note_key(input) && !matches!(self.note_key(), Some(Key::Char(_) | Key::Space));
+        let Some(card) = &mut self.notes.card else { return };
+        if ends {
+            card.page.todo = Some(Do::End);
+            return;
+        }
+        for event in self.notes.menu.events(input, &|_| true) {
+            self.card_event(event);
+        }
+    }
+
+    fn card_event(&mut self, event: Event) {
+        let Some(card) = &mut self.notes.card else { return };
         match &event {
             Event::Key { .. } | Event::Button { .. } => card.page.pad = false,
             Event::Pad { .. } | Event::Stick(_) => card.page.pad = true,
@@ -174,7 +255,6 @@ impl Host<dyn AnyGame> {
             }
             event => drop(self.notes.menu.input(0, event)),
         }
-        true
     }
 
     /// Describe what is over the game, for a window of this size.
@@ -184,6 +264,15 @@ impl Host<dyn AnyGame> {
         screen.scale = Some(unit);
         let Self { notes, composer, .. } = self;
         let fonts = composer.fonts()?;
+        if let Some(card) = &mut notes.card {
+            let to_window = |at| between(at, card.size, size);
+            card.page.at = to_window(card.at);
+            card.page.aim = card.page.pad.then_some(card.pointer);
+            card.page.over = card.over.as_ref().map(|(name, rect)| {
+                let position = to_window(rect.position);
+                (name.clone(), Rect2 { position, size: to_window(rect.end()) - position })
+            });
+        }
         notes.menu.own(fonts, screen, card::larger, still, |ui| match (&mut notes.card, &notes.line) {
             (Some(card), _) => card.page.describe(ui, unit),
             (None, Some((text, _))) => card::line(ui, text),
@@ -194,74 +283,12 @@ impl Host<dyn AnyGame> {
     fn say_line(&mut self, text: impl Into<String>) {
         self.notes.line = Some((text.into(), self.menu.clock + LINE));
     }
-
-    /// What the player means with this place. The session is that of the note.
-    fn below(&mut self, at: Vec2, tree: &Tree, scale: f32) -> Result<Below> {
-        let shot = Shot::new(self.size);
-        let all = self.pick(&shot, at)?;
-        let mut found = Below { facts: json!({"at": [at.x.round() as i32, at.y.round() as i32]}), ..Below::default() };
-        let whole = self.compose(&shot)?;
-        if let Some(pane) = whole.panes.iter().find(|pane| pane.area.has(at)) {
-            found.facts["player"] = pane.player.into();
-        }
-        // What lies over the scene is what they see there.
-        if let Some(widget) = widget(tree, at * f64::from(1. / scale)) {
-            found.facts["widget"] = widget.into();
-            found.name = format!("`{widget}` of the interface");
-        }
-        let names = all.as_array().into_iter().flatten().filter_map(|one| Some((one, one["entity"].as_str()?)));
-        let names: Vec<(&Value, &str)> = names.collect();
-        if let Some((one, name)) = names.first() {
-            found.facts["entity"] = self.entity_told(name);
-            found.facts["entity"]["hit"] = one["at"].clone();
-            if found.name.is_empty() {
-                found.name = (*name).to_owned();
-            }
-            let behind: Vec<&str> = names.iter().skip(1).map(|(_, name)| *name).filter(|one| one != name).collect();
-            if !behind.is_empty() {
-                found.facts["behind"] = json!(behind[..behind.len().min(3)]);
-            }
-        }
-        Ok(found)
-    }
-
-    /// An entity with its values, and the line of a file that each component comes from.
-    fn entity_told(&self, name: &str) -> Value {
-        let mut out = json!({"name": name});
-        let Some(world) = self.session.world() else { return out };
-        let game = &self.session.state.game;
-        let path = crate::brief::place(game, world).map(|place| match place.as_str() {
-            "" => name.to_owned(),
-            place => format!("{place}/{name}"),
-        });
-        let parts = path.and_then(|path| Some((crate::brief::brief(game, &path, None).ok()?.0, path)));
-        let Some((mut parts, path)) = parts.filter(|(parts, _)| !parts.is_empty()) else { return out };
-        out["path"] = path.into();
-        let values = parts.swap_remove(0).1;
-        let line = |path: &str| {
-            let source = self.session.base().scenes.where_from(world, path).ok()?;
-            source.lines.first().map(|(file, line, _)| format!("assets/{file}:{line}"))
-        };
-        let keys = values.as_object().into_iter().flatten().map(|(key, _)| key);
-        let from = keys.filter_map(|key| Some((key.clone(), line(&format!("{name}/{key}"))?.into())));
-        out["from"] = Value::Object(from.collect());
-        out["values"] = values;
-        out
-    }
-}
-
-/// The smallest widget at a place that is not only room for others.
-fn widget(tree: &Tree, at: Vec2) -> Option<&str> {
-    let is_one = |role: &Role| !matches!(role, Role::Group | Role::Panel | Role::Dialog | Role::Scroll | Role::List);
-    let here = tree.0.iter().filter(|widget| is_one(&widget.role) && widget.rect.has_point(at));
-    let smallest = here.min_by(|a, b| (a.rect.size.x * a.rect.size.y).total_cmp(&(b.rect.size.x * b.rect.size.y)));
-    smallest.map(|widget| widget.path.as_str())
 }
 
 impl<G: Game> Host<G> {
-    /// Look at the game of a note, with an interface of its own.
-    fn in_moment<T>(&mut self, moment: &mut Session<G>, look: impl FnOnce(&mut Self) -> T) -> T {
-        let menu = std::mem::take(&mut self.menu);
+    /// Look at the game of a note, with an interface of its own and in the size that it had.
+    fn in_moment<T>(&mut self, moment: &mut Session<G>, size: [u32; 2], look: impl FnOnce(&mut Self) -> T) -> T {
+        let (menu, window) = (std::mem::take(&mut self.menu), std::mem::replace(&mut self.size, size));
         std::mem::swap(moment, &mut self.session);
         #[cfg(feature = "mods")]
         let original = self.composer.select(&self.session.base().library);
@@ -271,29 +298,35 @@ impl<G: Game> Host<G> {
             self.composer = original;
         }
         std::mem::swap(moment, &mut self.session);
-        self.menu = menu;
+        (self.menu, self.size) = (menu, window);
         seen
     }
 
     /// Everything that the window does for notes between two pictures, before the ticks are computed. `true` while the
-    /// game has to stand still. In a `room` it cannot.
-    pub fn tend_notes(&mut self, room: bool, elapsed: Duration) -> bool {
+    /// game has to stand still. In a room it cannot.
+    pub fn tend_notes(&mut self, place: Place, elapsed: Duration) -> bool {
         if self.notes.is_in_window && !std::mem::replace(&mut self.notes.told, true) {
             self.tell_key();
         }
-        if std::mem::take(&mut self.notes.asked)
-            && self.notes.card.is_none()
-            && let Err(fault) = self.open_card(room)
-        {
-            self.say_line(format!("No note can be kept: {fault}"));
-            self.session.once(&fault);
+        // The text of a key comes right after it, and not with the next picture.
+        self.notes.drops_text = false;
+        if std::mem::take(&mut self.notes.asked) {
+            let early = std::mem::take(&mut self.notes.early);
+            match self.open_card(place.is_room()) {
+                Ok(()) => early.iter().for_each(|input| self.give_to_card(input)),
+                Err(fault) => {
+                    self.notes.card = None;
+                    self.say_line(format!("No note can be kept: {fault}"));
+                    self.session.once(&fault);
+                }
+            }
         }
-        self.notes.writing.retain(|one| !one.is_done());
+        self.tell_kept();
         if self.notes.line.as_ref().is_some_and(|(_, until)| self.menu.clock > *until) {
             self.notes.line = None;
         }
         self.tend_card(elapsed);
-        self.notes.card.is_some() && !room
+        self.notes.card.is_some() && place == Place::Alone
     }
 
     fn tell_key(&mut self) {
@@ -305,16 +338,29 @@ impl<G: Game> Host<G> {
         }
     }
 
+    /// Say what came of the notes that were being written.
+    fn tell_kept(&mut self) {
+        for one in self.notes.writing.extract_if(.., |one| one.is_done()).collect::<Vec<_>>() {
+            let (number, is_quiet) = (one.number, one.is_quiet);
+            match one.wait() {
+                Ok(()) if is_quiet => {}
+                Ok(()) => self.say_line(format!("Note {number} is kept. The agent sees it.")),
+                Err(fault) => self.not_kept(&fault),
+            }
+        }
+    }
+    fn not_kept(&mut self, fault: &Fault) {
+        self.session.fault(fault);
+        self.say_line(format!("The note could not be kept: {}", fault.cause));
+    }
+
     fn open_card(&mut self, room: bool) -> Result<()> {
         #[cfg(feature = "mods")]
         let _tables = self.session.base().tables();
         let is_captured = self.session.state.game.mouse() == Mouse::Captured;
         let middle = Vec2::new(self.size[0] as f32, self.size[1] as f32) * 0.5;
         let at = if is_captured { middle } else { self.pixels_of_pointer() };
-        let mut card = self.begin_note(at)?;
-        if room {
-            card.facts["room"] = true.into();
-        }
+        let mut card = self.begin_note(at, room)?;
         card.page.is_above = at.y > self.size[1] as f32 * 0.62;
         card.page.pad = self.session.controls.device() == crate::controls::Device::Pad;
         // No key goes on that somebody holds now.
@@ -331,14 +377,14 @@ impl<G: Game> Host<G> {
     }
 
     /// Take everything that belongs to this moment.
-    fn begin_note(&mut self, at: Vec2) -> Result<Card> {
+    fn begin_note(&mut self, at: Vec2, room: bool) -> Result<Card> {
         let moment = self.session.copy()?;
         if !self.notes.is_in_window || self.menu.shown().is_none() {
             // Without a window nobody has described it for this tick.
             let size = self.size;
             self.look_only(|host| host.describe_ui(size, true))?;
         }
-        let tree = self.menu.shown().map(Ui::tree).unwrap_or_else(|| Tree(Vec::new()));
+        let layers = self.menu.shown().map(Ui::layers).unwrap_or_default();
         let menu_scale = if self.menu.scale > 0. { self.menu.scale } else { 1. };
         let open = std::mem::replace(&mut self.panel.open, false);
         let line = self.notes.line.take();
@@ -360,13 +406,22 @@ impl<G: Game> Host<G> {
             "program": std::env::current_exe().map(|file| file.to_string_lossy().into_owned()).unwrap_or_default(),
             "build": build(),
         });
+        let built = std::env::var(agentengine_remote::BUILT).ok();
+        if let Some(built) = built.and_then(|text| text.parse::<Value>().ok()) {
+            facts["built"] = built;
+        }
+        if room {
+            facts["room"] = true.into();
+        }
         if let Some(tuned) = self.tune.astray() {
             facts["tuned"] = tuned.into();
         }
         if let Some(fault) = &self.session.broken {
             facts["broken"] = fault.to_string().into();
         }
-        let (mut log, mut record) = (String::new(), Err(Fault::new("this game does not remember its last ticks")));
+        facts["log"] = self.just_told();
+        let why = if room { "a game in a room does not keep them" } else { "this game does not remember them" };
+        let (mut log, mut record) = (String::new(), Err(Fault::new(why)));
         if let Some(tape) = self.history.get::<Tape<G>>() {
             let ticks = tape.unbroken(&self.session, RECORDED);
             let kept = tape.len().min(RECORDED);
@@ -386,12 +441,15 @@ impl<G: Game> Host<G> {
         let state = self.session.save();
         let draft = Draft::begin(&self.session.root.clone(), patience, Moment { picture, state, hands: log, record })?;
         let mut card = Card {
-            page: Page { at, ..Page::default() },
+            page: Page::default(),
             facts,
             moment: Held::default(),
-            tree,
+            size: self.size,
+            layers,
             scale: menu_scale,
             draft,
+            at,
+            over: None,
             pointer: at,
             moved: [false; 2],
             is_set: false,
@@ -400,35 +458,60 @@ impl<G: Game> Host<G> {
             looked: Instant::now(),
         };
         card.moment.put(Box::new(moment));
-        // Whom they play is often who is meant, whatever they point at.
-        if let Some(name) = self.main_entity() {
-            card.facts["self"] = self.entity_told(&name);
-        }
         self.point_note(&mut card, at);
         Ok(card)
     }
 
+    /// The lines of the log that came last, each with the seconds before now.
+    fn just_told(&self) -> Value {
+        let now = self.session.tick.0;
+        let all = self.session.log(Tick(now.saturating_sub(TOLD * u64::from(Tick::RATE))));
+        let loud = all.iter().filter(|(tick, event)| tick.0 <= now && event["level"] != "debug");
+        let lines = loud.map(|(tick, event)| {
+            let ago = ((now - tick.0) as f64 * Tick::DT * 100.).round() / 100.;
+            json!([ago, event["text"].as_str().map_or_else(|| event.to_string(), str::to_owned)])
+        });
+        let lines: Vec<Value> = lines.collect();
+        lines[lines.len().saturating_sub(LINES)..].to_vec().into()
+    }
+
+    /// `at` is a pixel of the moment.
     fn point_note(&mut self, card: &mut Card, at: Vec2) {
         let Some(mut moment) = card.moment.take::<Session<G>>() else { return };
-        let below = self.in_moment(&mut moment, |host| host.below(at, &card.tree, card.scale));
+        let below = self.in_moment(&mut moment, card.size, |host| host.below(at, &card.layers, card.scale));
         card.moment.put(moment);
-        let below = below.unwrap_or_else(|fault| Below {
+        let below = below.unwrap_or_else(|fault| point::Below {
             facts: json!({"at": [at.x.round() as i32, at.y.round() as i32], "fault": fault.to_string()}),
-            ..Below::default()
+            ..point::Below::default()
         });
-        card.page.at = at;
+        card.at = at;
         (card.facts["point"], card.page.name) = (below.facts, below.name);
         card.facts["point"]["chosen"] = card.is_set.into();
+        if let Some(own) = below.own {
+            card.facts["self"] = own;
+        }
     }
 
     fn tend_card(&mut self, elapsed: Duration) {
+        if self.notes.card.is_none() {
+            return;
+        }
+        // What was written since the last picture counts, whatever is pressed now.
+        let window = self.size;
+        if let Err(fault) = self.describe_notes(window, false) {
+            self.session.once(&fault);
+        }
         let Some(mut card) = self.notes.card.take() else { return };
-        let size = Vec2::new(self.size[0] as f32, self.size[1] as f32);
+        let size = Vec2::new(window[0] as f32, window[1] as f32);
         if card.stick.length() > 0.2 {
             let way = card.stick * f64::from(elapsed.as_secs_f32().min(0.1) * PUSH * size.y);
-            card.pointer = (card.pointer + way).max(Vec2::ZERO).min(size - Vec2::new(1., 1.));
+            card.pointer += way;
             card.moved = [true; 2];
+            // Nobody can aim behind the card.
+            let y = card.pointer.y / size.y;
+            card.page.is_above = y > if card.page.is_above { 0.38 } else { 0.62 };
         }
+        card.pointer = card.pointer.max(Vec2::ZERO).min(size - Vec2::new(1., 1.));
         let is_over = self.notes.menu.is_over() && !card.page.pad;
         // Whoever begins to write means what the pointer is on.
         let writes = !card.page.text.is_empty() && !card.is_set;
@@ -441,29 +524,27 @@ impl<G: Game> Host<G> {
         }
         if let Some(at) = card.wanted.take() {
             card.is_set = true;
+            let at = between(at, window, card.size);
             self.point_note(&mut card, at);
-            card.page.over = None;
+            card.over = None;
         } else if is_over || !card.moved[0] {
-            card.page.over = None;
+            card.over = None;
         } else if card.moved[1] && card.looked.elapsed() >= LOOK {
             (card.looked, card.moved[1]) = (Instant::now(), false);
-            card.page.over = self.over(&mut card);
+            card.over = self.over(&mut card);
         }
         card.facts["text"] = card.page.text.trim().into();
-        if !card.page.text.trim().is_empty()
-            && let Err(fault) = card.draft.write(&card.facts)
-        {
+        let has_words = !card.page.text.trim().is_empty();
+        if let Err(fault) = if has_words { card.draft.write(&card.facts) } else { card.draft.forget() } {
             card.page.fault = fault.to_string();
         }
         match card.page.todo.take() {
-            Some(Do::Drop) if card.page.text.trim().is_empty() || card.page.sure => {
-                return self.close_card(card, false);
-            }
+            Some(Do::Drop) if !has_words || card.page.sure => return self.close_card(card, false),
             Some(Do::Drop) => card.page.sure = true,
-            Some(Do::Keep) if card.page.text.trim().is_empty() => return self.close_card(card, false),
-            Some(Do::Keep) => return self.close_card(card, true),
+            Some(Do::End) => return self.close_card(card, has_words),
+            Some(Do::Keep) if has_words => return self.close_card(card, true),
             Some(Do::Turn) => card.page.is_above = !card.page.is_above,
-            None => {}
+            Some(Do::Keep) | None => {}
         }
         self.notes.card = Some(card);
     }
@@ -471,8 +552,8 @@ impl<G: Game> Host<G> {
     /// The entity under the pointer, with its place in the picture.
     fn over(&mut self, card: &mut Card) -> Option<(String, Rect2)> {
         let mut moment = card.moment.take::<Session<G>>()?;
-        let at = card.pointer;
-        let found = self.in_moment(&mut moment, |host| {
+        let at = between(card.pointer, self.size, card.size);
+        let found = self.in_moment(&mut moment, card.size, |host| {
             let shot = Shot::new(host.size);
             let all = host.pick(&shot, at).ok()?;
             let name = all.as_array()?.iter().find_map(|one| one["entity"].as_str().map(str::to_owned))?;
@@ -485,37 +566,48 @@ impl<G: Game> Host<G> {
 
     fn close_card(&mut self, mut card: Card, keeps: bool) {
         self.notes.menu = Menu::default();
+        if self.session.state.game.mouse() != Mouse::Captured {
+            // The game has not heard where the pointer went meanwhile.
+            self.session.controls.input(&Input::Move { at: card.pointer, delta: Vec2::ZERO });
+        }
         if !keeps {
             return card.draft.drop_it();
         }
-        let at = [card.page.at.x, card.page.at.y];
         card.facts["by"] = "player".into();
-        match card.draft.publish(card.facts, at) {
+        match card.draft.publish(card.facts, [card.at.x, card.at.y], false) {
             Ok(writing) => {
-                self.say_line(format!("Note {} is kept. The agent sees it.", writing.number));
+                // It is there when all that belongs to it is, which takes a moment.
+                self.notes.line = Some((format!("Keeping note {}", writing.number), f64::INFINITY));
                 self.notes.writing.push(writing);
             }
-            Err(fault) => {
-                self.session.fault(&fault);
-                self.say_line(format!("The note could not be kept: {}", fault.cause));
-            }
+            Err(fault) => self.not_kept(&fault),
         }
     }
 
     /// The window ends. What stands on the card is a note, for nobody can ask any more.
     pub fn end_notes(&mut self) {
-        if let Some(card) = self.notes.card.take() {
+        if self.notes.card.is_none() {
+            return;
+        }
+        // Also what came with the event that ends it.
+        let size = self.size;
+        let _ = self.describe_notes(size, false);
+        if let Some(mut card) = self.notes.card.take() {
             let keeps = !card.page.text.trim().is_empty();
+            card.facts["text"] = card.page.text.trim().into();
             self.close_card(card, keeps);
         }
     }
 
-    /// Somebody else has a note, such as what the player has said in a chat. It points at the middle, or at `at`. With
-    /// `go` and a number the game goes to the moment of that one.
+    /// Somebody else has a note, such as what the player has said in a chat. It points at the middle, or at `at`. `ready`
+    /// with its number tells later whether it is kept. With `go` and a number the game goes to the moment of that one.
     pub(crate) fn note_verb(&mut self, args: &Value) -> Result<Value> {
-        known(args, "note", &["text", "at", "go"])?;
+        known(args, "note", &["text", "at", "go", "ready"])?;
         if let Some(number) = args["go"].as_u64() {
             return self.go_to_note(number);
+        }
+        if let Some(number) = args["ready"].as_u64() {
+            return self.is_note_ready(number).map(|ready| json!({"ready": ready}));
         }
         let text = args["text"].as_str().map(str::trim).filter(|text| !text.is_empty());
         let text = text.ok_or_else(|| Fault::new("`note` needs the `text` of what is wrong"))?;
@@ -532,13 +624,26 @@ impl<G: Game> Host<G> {
             return Err(Fault::new(format!("{},{} is outside of the picture", at.x, at.y))
                 .fix(format!("it has {}x{} pixels", self.size[0], self.size[1])));
         }
-        let mut card = self.begin_note(at)?;
+        let mut card = self.begin_note(at, false)?;
         card.facts["text"] = text.into();
         card.facts["by"] = "agent".into();
         card.facts["point"]["chosen"] = (!args["at"].is_null()).into();
         let number = card.draft.number;
-        card.draft.publish(card.facts, [at.x, at.y])?.wait()?;
+        self.notes.writing.push(card.draft.publish(card.facts, [at.x, at.y], true)?);
         Ok(json!({"note": number}))
+    }
+
+    /// Whether all of a note is on the disk.
+    fn is_note_ready(&mut self, number: u64) -> Result<bool> {
+        let Some(at) = self.notes.writing.iter().position(|one| u64::from(one.number) == number) else {
+            let note = self.session.root.join(keep::FOLDER).join(number.to_string()).join(keep::NOTE);
+            let lost = || Fault::new(format!("note {number} could not be kept")).fix("`agentengine log` says why");
+            return if note.is_file() { Ok(true) } else { Err(lost()) };
+        };
+        if !self.notes.writing[at].is_done() {
+            return Ok(false);
+        }
+        self.notes.writing.remove(at).wait().map(|()| true)
     }
 }
 

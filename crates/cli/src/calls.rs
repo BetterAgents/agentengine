@@ -146,7 +146,8 @@ impl Call {
         let words: Vec<Value> = words.iter().map(|word| json!([word.text, word.quoted])).collect();
         let most = (context.most != usize::MAX).then_some(context.most);
         let value = json!({"command": command, "words": words, "folder": context.folder, "json": context.json,
-            "most": most, "game": context.game, "timeout": context.timeout.map(|time| time.as_secs_f64())});
+            "most": most, "game": context.game, "by": context.by,
+            "timeout": context.timeout.map(|time| time.as_secs_f64())});
         let file = folder.join("call.json");
         fs::write(&file, value.to_string()).map_err(|e| Problem::file(&file, &e))?;
         Ok(Self { folder })
@@ -435,6 +436,7 @@ pub fn work(folder: PathBuf) -> ExitCode {
     (context.waits, context.works, context.json) = (true, true, call["json"] == true);
     context.most = call["most"].as_u64().map_or(usize::MAX, |most| most as usize);
     context.game = call["game"].as_str().map(str::to_owned);
+    context.by = call["by"].as_str().unwrap_or_default().to_owned();
     let (watched, cancelled) = (folder.clone(), context.cancelled.clone());
     std::thread::spawn(move || Call::watch(watched, cancelled));
     let words = call["words"].as_array().into_iter().flatten();

@@ -74,6 +74,14 @@ pub struct Widget {
     /// Logical pixels of the window.
     pub rect: Rect2,
 }
+/// Something that is painted, see [`Ui::layers`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layer {
+    /// Without a path if it is only a panel behind others. `rect` is the part that can be seen.
+    pub widget: Widget,
+    /// What is behind it cannot be seen there.
+    pub hides: bool,
+}
 impl Widget {
     pub fn is(&self, state: State) -> bool {
         self.state.contains(&state)
@@ -282,29 +290,39 @@ impl Ui {
 
     /// Every widget of the last frame.
     pub fn tree(&self) -> Tree {
-        let widgets = self.paths().into_iter().map(|(path, i)| Widget {
+        Tree(self.paths().into_iter().map(|(path, i)| self.widget(path, i)).collect())
+    }
+    /// The widgets and panels of the last frame as they are painted, the topmost first. So the first one at a place is
+    /// what somebody sees there.
+    pub fn layers(&self) -> Vec<Layer> {
+        let mut paths: BTreeMap<usize, String> = self.paths().into_iter().map(|(path, i)| (i, path)).collect();
+        let layer = |i: usize| {
+            let (path, node) = (paths.remove(&i), &self.scene.nodes[i]);
+            let hides = node.is(is::SOLID);
+            let rect = if hides { node.visible() } else { self.shown_rect(i).intersection(node.clip) };
+            if (path.is_none() && !hides) || !rect.has_area() {
+                return None;
+            }
+            Some(Layer { widget: Widget { rect, ..self.widget(path.unwrap_or_default(), i) }, hides })
+        };
+        self.scene.order.iter().rev().map(|i| *i as usize).filter_map(layer).collect()
+    }
+    fn widget(&self, path: String, i: usize) -> Widget {
+        let node = &self.scene.nodes[i];
+        Widget {
             path,
-            role: self.scene.nodes[i].role,
-            text: self.scene.read(&self.scene.nodes[i].label).to_owned(),
+            role: node.role,
+            text: self.scene.read(&node.label).to_owned(),
             value: self.value_of(i),
             state: self.states_of(i),
-            player: self.scene.nodes[i].who.into(),
+            player: node.who.into(),
             rect: self.shown_rect(i),
-        });
-        Tree(widgets.collect())
+        }
     }
     /// One widget of the last frame.
     pub fn get(&self, path: &str) -> Result<Widget> {
         let (path, i) = self.resolve(path)?.map_err(|row| row.fault(path))?;
-        Ok(Widget {
-            path,
-            role: self.scene.nodes[i].role,
-            text: self.scene.read(&self.scene.nodes[i].label).to_owned(),
-            value: self.value_of(i),
-            state: self.states_of(i),
-            player: self.scene.nodes[i].who.into(),
-            rect: self.shown_rect(i),
-        })
+        Ok(self.widget(path, i))
     }
 
     /// The node at a path. The start of the path can be left out if the rest is unique. A row of a list that is

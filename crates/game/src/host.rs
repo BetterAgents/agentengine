@@ -170,6 +170,9 @@ impl<G: Game> Host<G> {
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
         next.session.controls.end_tick();
         next.menu = Menu::default();
+        // What they are writing is about the game before, and it has a copy of that.
+        #[cfg(not(feature = "packaged"))]
+        std::mem::swap(&mut next.notes, &mut self.notes);
         // The one that is shown tells whether the game lives with its mods, if it has them.
         // A trial of code goes only to a session that runs it, so to that of a host and never to that of a guest.
         #[cfg(feature = "mods")]
@@ -422,11 +425,17 @@ impl Host<dyn AnyGame> {
         if notes {
             self.describe_notes(size, shot.exact)?;
         }
-        let mut over = vec![(&self.menu, size)];
-        over.extend(panel.then_some((&self.panel.menu, size)));
+        let (mut over, mut count) = ([(&self.menu, size); 3], 1);
+        if panel {
+            over[count].0 = &self.panel.menu;
+            count += 1;
+        }
         #[cfg(not(feature = "packaged"))]
-        over.extend(notes.then_some((&self.notes.menu, size)));
-        self.composer.compose_for(&self.session, shot, &over, window)
+        if notes {
+            over[count].0 = &self.notes.menu;
+            count += 1;
+        }
+        self.composer.compose_for(&self.session, shot, &over[..count], window)
     }
 
     /// Take a picture and bring it into main memory.

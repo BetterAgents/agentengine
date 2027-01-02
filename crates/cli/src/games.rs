@@ -32,6 +32,8 @@ pub struct Record {
     pub beside: bool,
     /// The number of the note whose moment it shows, or 0.
     pub note: u32,
+    /// Who has gone to that note, as in [`Context::by`].
+    pub by: String,
 }
 
 impl Record {
@@ -62,6 +64,7 @@ impl Record {
             starter: value["starter"].as_u64().and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0),
             beside: value["beside"] == true,
             note: value["note"].as_u64().and_then(|note| u32::try_from(note).ok()).unwrap_or(0),
+            by: value["by"].as_str().unwrap_or_default().to_owned(),
         })
     }
 
@@ -70,9 +73,14 @@ impl Record {
         let value = json!({
             "exe": self.exe.to_string_lossy(), "build": self.build, "start": self.start,
             "log": self.log.to_string_lossy(), "window": self.window, "keep": self.keep, "starter": self.starter,
-            "beside": self.beside, "note": self.note,
+            "beside": self.beside, "note": self.note, "by": self.by,
         });
         fs::write(&file, format!("{value:#}\n")).map_err(|e| Problem::file(&file, &e))
+    }
+
+    /// Whether it shows the moment of a note, for this caller.
+    pub fn is_note_of(&self, by: &str) -> bool {
+        self.note > 0 && !self.window && self.by == by
     }
 
     /// The last words of the game.

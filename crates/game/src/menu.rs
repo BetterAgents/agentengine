@@ -167,6 +167,8 @@ impl Menu {
             ui.finish_animations();
         }
         self.canvas.clear();
+        // Only the interface of a game tells what is written on a key.
+        self.labels.clear();
         self.waits = false;
         self.scale = screen.scale();
         ui.frame(&screen, fonts, &mut self.canvas, describe)

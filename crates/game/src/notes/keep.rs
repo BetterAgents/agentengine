@@ -1,15 +1,16 @@
 //! What is kept of a note, in `.x/notes/3`. All that takes time happens beside the game.
 //!
 //! `draft.json` is there from the first letter on and becomes `note.json` when everything else is written, so whoever
-//! finds that has a whole note. A draft whose program is gone is what somebody could still say before it ended.
+//! finds that has a whole note. As long as somebody writes it, `writing` is locked. A draft without that lock is what
+//! somebody could still say before the program ended.
 use crate::crash::guard;
 use crate::disk;
 use crate::picture::{Pixels, encode_small};
 use crate::saves::Coming;
 use agentengine_core::{Fault, Result, jobs};
-use agentengine_reflect::{Value, json};
+use agentengine_reflect::{Value, json, serde_json};
 use agentengine_sim::Replay;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +20,9 @@ use std::time::{Duration, Instant};
 pub const FOLDER: &str = ".x/notes";
 pub const NOTE: &str = "note.json";
 const DRAFT: &str = "draft.json";
+const LOCK: &str = "writing";
+/// A larger number was made by nobody.
+const MOST: u32 = 1_000_000_000;
 /// A game whose last ticks take longer to compute again has no recording.
 const LONGEST: Duration = Duration::from_secs(60);
 
@@ -70,6 +74,8 @@ pub struct Draft {
     patience: Patience,
     made: Option<JoinHandle<Made>>,
     written: Value,
+    /// The system lets go of it when the program ends, however that happens.
+    lock: Option<File>,
 }
 
 /// The folder of the next note. Two games can ask at once.
@@ -80,7 +86,7 @@ fn reserve(root: &Path) -> Result<(u32, PathBuf)> {
     };
     fs::create_dir_all(&all).map_err(fault)?;
     let numbers = fs::read_dir(&all).map_err(fault)?.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
-    let mut number: u32 = numbers.max().unwrap_or(0);
+    let mut number: u32 = numbers.filter(|number| *number < MOST).max().unwrap_or(0);
     loop {
         number += 1;
         let folder = all.join(number.to_string());
@@ -95,10 +101,12 @@ fn reserve(root: &Path) -> Result<(u32, PathBuf)> {
 impl Draft {
     pub fn begin(root: &Path, patience: Patience, moment: Moment) -> Result<Self> {
         let (number, folder) = reserve(root)?;
+        // Without locks, as on some drives of a network, a draft only shows too early.
+        let lock = File::create(folder.join(LOCK)).ok().filter(|file| file.try_lock().is_ok());
         let to = folder.clone();
         let work = move || guard(|| make(&to, moment)).unwrap_or_else(|fault| nothing(&fault));
         let made = std::thread::Builder::new().name("note".into()).stack_size(jobs::STACK).spawn(work)?;
-        Ok(Self { number, folder, patience, made: Some(made), written: Value::Null })
+        Ok(Self { number, folder, patience, made: Some(made), written: Value::Null, lock })
     }
 
     /// The words as they are now. They are on the disk before the next letter.
@@ -113,20 +121,32 @@ impl Draft {
         Ok(())
     }
 
+    /// Nothing is written there any more, so nothing of it may come back.
+    pub fn forget(&mut self) -> Result<()> {
+        if !self.written.is_null() {
+            fs::remove_file(self.folder.join(DRAFT))?;
+            self.written = Value::Null;
+        }
+        Ok(())
+    }
+
     /// Nobody wants to keep it.
     pub fn drop_it(mut self) {
         self.patience.stop.store(true, Ordering::Relaxed);
-        let (made, folder) = (self.made.take(), self.folder.clone());
+        let _ = self.forget();
+        let (made, folder, lock) = (self.made.take(), self.folder.clone(), self.lock.take());
         std::thread::spawn(move || {
             drop(made.map(JoinHandle::join));
+            drop(lock);
             let _ = fs::remove_dir_all(folder);
         });
     }
 
     /// Nobody writes any more. The thread ends when all of it is on the disk, and whoever ends the program waits for that.
-    pub fn publish(mut self, mut facts: Value, at: [f32; 2]) -> Result<Writing> {
+    /// Nobody tells the player about one that `is_quiet`.
+    pub fn publish(mut self, mut facts: Value, at: [f32; 2], is_quiet: bool) -> Result<Writing> {
         self.write(&facts)?;
-        let (made, folder) = (self.made.take(), self.folder.clone());
+        let (made, folder, lock) = (self.made.take(), self.folder.clone(), self.lock.take());
         let work = move || {
             let made = made.map(JoinHandle::join);
             let mut made = match made {
@@ -136,8 +156,11 @@ impl Draft {
             if let Some(picture) = &mut made.picture {
                 ring(picture, at);
                 // The one without the ring is there already, if this fails.
-                let _ = encode_small(picture, &folder.join("ring.tmp"))
+                let ringed = encode_small(picture, &folder.join("ring.tmp"))
                     .and_then(|()| Ok(fs::rename(folder.join("ring.tmp"), folder.join("picture.png"))?));
+                if let Err(fault) = ringed {
+                    made.missing.push(format!("the ring in the picture: {}", fault.cause));
+                }
             }
             if let (Some(facts), Some(more)) = (facts.as_object_mut(), made.facts.as_object()) {
                 facts.extend(more.clone());
@@ -147,16 +170,19 @@ impl Draft {
             }
             disk::replace_json(&folder.join(NOTE), facts.to_string().as_bytes())?;
             let _ = fs::remove_file(folder.join(DRAFT));
+            drop(lock);
+            let _ = fs::remove_file(folder.join(LOCK));
             Ok(())
         };
         let thread = std::thread::Builder::new().name("note".into()).spawn(work)?;
-        Ok(Writing { number: self.number, patience: self.patience.clone(), thread: Some(thread) })
+        Ok(Writing { number: self.number, is_quiet, patience: self.patience.clone(), thread: Some(thread) })
     }
 }
 
 /// A note that is being finished.
 pub struct Writing {
     pub number: u32,
+    pub is_quiet: bool,
     patience: Patience,
     thread: Option<JoinHandle<Result<()>>>,
 }
@@ -184,6 +210,23 @@ fn nothing(fault: &Fault) -> Made {
     Made { picture: None, facts: json!({}), missing: vec![fault.to_string()] }
 }
 
+/// So many values of the game itself are told, and no long ones.
+const VALUES: usize = 24;
+const LONG: usize = 80;
+
+/// What a game counts beside its world, such as lives and the score.
+fn counted(state: &[u8]) -> Value {
+    let saved: Value = serde_json::from_slice(state).unwrap_or_default();
+    let all = saved["state"].as_object().into_iter().flatten();
+    let short = |value: &Value| match value {
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::String(text) => text.len() < LONG,
+        _ => false,
+    };
+    let some = all.filter(|(_, value)| short(value)).take(VALUES);
+    Value::Object(some.map(|(key, value)| (key.clone(), value.clone())).collect())
+}
+
 fn make(folder: &Path, moment: Moment) -> Made {
     let mut made = Made { picture: None, facts: json!({}), missing: Vec::new() };
     let mut lacks = |what: &str, fault: &Fault| made.missing.push(format!("{what}: {}", fault.cause));
@@ -201,6 +244,7 @@ fn make(folder: &Path, moment: Moment) -> Made {
             lacks(name, &e.into());
         }
     }
+    made.facts["state"] = counted(&moment.state);
     let recorded = moment.record.and_then(|record| record()).and_then(|(replay, before)| {
         fs::write(folder.join("before.state"), before)?;
         fs::write(folder.join("last.replay"), replay.to_bytes())?;

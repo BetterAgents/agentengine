@@ -11,6 +11,7 @@ mod kits;
 mod mcp;
 mod mods;
 mod new;
+mod notes;
 mod play;
 mod processes;
 #[cfg(target_os = "macos")]

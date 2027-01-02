@@ -308,6 +308,12 @@ impl SimSide for Game {
                     false => json!({"steps": 1, "unfinished": true}),
                 })
             }
+            // The moment of an odd note is three ticks later. That of any other does not fit.
+            "note" if args["go"].as_u64().is_some_and(|number| number % 2 == 1) => {
+                (0..3).for_each(|_| self.step());
+                Ok(json!({"played": true, "said": ["the floor is new"]}))
+            }
+            "note" => Err(Fault::new("the saved state does not fit this game")),
             "where" => {
                 let late = std::env::var_os(agentengine_remote::LATE_CARD).is_some();
                 let aside = std::env::var_os(agentengine_remote::ASIDE).is_some();

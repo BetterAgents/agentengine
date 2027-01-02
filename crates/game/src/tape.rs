@@ -263,6 +263,18 @@ impl<G: Game> Tape<G> {
     pub fn is_up_to(&self, session: &Session<G>) -> bool {
         self.edits == session.edits && session.broken.is_none()
     }
+    /// These ticks were those of a recording. Its commands become those of the hands, so that nothing of it is left and
+    /// whoever goes back to one of them plays on.
+    #[cfg(not(feature = "packaged"))]
+    pub fn take_from_recording(&mut self, commands: impl Fn(Tick) -> Vec<G::Command>) {
+        for run in &mut self.runs {
+            run.start.set_free();
+            for (i, hands) in run.hands.iter_mut().enumerate() {
+                hands.controls.given = true;
+                hands.commands = commands(Tick(run.start.tick.0 + 1 + i as u64));
+            }
+        }
+    }
     /// How many of the last ticks nobody has interrupted, up to `most`. Those can be recorded.
     #[cfg(not(feature = "packaged"))]
     pub fn unbroken(&self, live: &Session<G>, most: usize) -> usize {

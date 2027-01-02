@@ -23,9 +23,12 @@ points at wolf
   beast {bite: 4, speed: 9}  assets/prefabs/wolf.toml:6
   transform {position: [31.2, 0, 4.5]}  from the code
 they play hero
-  ...
+  legs {speed: 5}  assets/scenes/wood.toml:12
+  and animator, character, model: note.json has them
+the game counts {hearts: 2, score: 40}
 scene wood, tick 5204, seed 1
 keys, by seconds before it: -3.40 jump (space) down; -3.31 space up; -0.62 f (no action) down
+told 1.4 s before it: the wolf has seen you
 .x/notes/3/picture.png  (the ring is where they point)
 .x/notes/3/hands.txt  (all keys and sticks)
 a game stands at that moment, tick 5204 (process 812, without a window, held); the window of the player goes on ..
@@ -37,6 +40,12 @@ have just done. Then repair it, and say so:
 ```sh
 agentengine notes 3 --done "speed of the wolf 9 to 6"
 ```
+
+The game of the next note takes the place of this one, and `--done` ends it. `--beside` keeps several. Nobody else's is
+touched: each client of `agentengine mcp` has its own.
+
+After a repair the same input leads elsewhere. Then the game stands at the kept state, which has the values of that
+time, and says from which second on it went another way.
 
 What somebody has told you in a chat can be a note too: `agentengine notes add "too fast" --at 640,360`.
 

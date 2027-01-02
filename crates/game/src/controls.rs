@@ -559,6 +559,8 @@ pub struct Controls {
     /// Of a split screen. Then the eye and the flat world are those of the first view.
     pub(crate) views: Vec<crate::picture::split::Window>,
     pub(crate) asks: Shared<Asks>,
+    /// The commands of this tick lie beside these hands, as those of a recording. So nobody asks what the hands send.
+    pub(crate) given: bool,
     /// What the game does not hear of, for somebody who asks why. Mostly nothing, and these hands are copied in every tick.
     #[cfg(not(feature = "packaged"))]
     pub(crate) aside: Option<Box<acts::Aside>>,
@@ -599,6 +601,7 @@ impl Controls {
             flat: None,
             views: Vec::new(),
             asks: Shared::default(),
+            given: false,
             #[cfg(not(feature = "packaged"))]
             aside: None,
         })
@@ -851,6 +854,7 @@ impl Controls {
         self.turned = std::mem::take(&mut self.motion);
         (self.wheel, self.last) = (Vec2::ZERO, None);
         self.text.clear();
+        self.given = false;
         self.places.get().end_tick();
         #[cfg(not(feature = "packaged"))]
         {
@@ -1253,6 +1257,15 @@ impl Controls {
         let all = self.bindings.actions.iter().chain(&self.bindings.axes);
         let names: Vec<&str> = all.filter(|(_, sources)| has(sources)).map(|(name, _)| name.as_str()).collect();
         if names.is_empty() { by + finger } else { format!("{by}{} ({finger})", names.join(", ")) }
+    }
+    /// Which way a key of an axis goes: -1 or 1. `None` for one that belongs to no axis, or is a stick.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn way(&self, finger: &str) -> Option<i8> {
+        let (_, finger) = self.whose(finger);
+        let is = |one: &str| one == finger || Source::find(one).is_some_and(|source| source.name() == finger);
+        let pairs = self.bindings.axes.values().flatten().filter_map(|one| one.split_once('/'));
+        let mut ways = pairs.filter_map(|(back, on)| is(back).then_some(-1).or(is(on).then_some(1)));
+        ways.next()
     }
     /// How far the mouse has moved since the last tick, or in it.
     pub(crate) fn turning(&self) -> bool {

@@ -38,6 +38,17 @@ pub(crate) enum Place {
 }
 
 impl Place {
+    /// Whether others play there too.
+    #[cfg(not(feature = "packaged"))]
+    pub fn is_room(self) -> bool {
+        match self {
+            Self::Alone => false,
+            #[cfg(feature = "p2p")]
+            Self::Menu => false,
+            #[cfg(feature = "p2p")]
+            Self::Host | Self::Guest => true,
+        }
+    }
     /// Whether a game can go on here that was played alone.
     pub fn is_free(self) -> bool {
         match self {

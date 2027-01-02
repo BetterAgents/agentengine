@@ -1078,7 +1078,10 @@ impl<G: Game> Screen<G> {
         // Animations go on while the game stands still.
         self.host.menu.clock += elapsed.as_secs_f64();
         #[cfg(not(feature = "packaged"))]
-        let held = self.host.tend_notes(self.live.is_some(), elapsed) || held;
+        let held = {
+            let place = self.live.as_ref().map_or(Place::Alone, |live| live.place());
+            self.host.tend_notes(place, elapsed) || held
+        };
         if self.host.menu.waits && self.host.session.broken.is_none() {
             // What was clicked belongs to the next tick.
             let size = self.host.size;
@@ -1199,6 +1202,8 @@ impl<G: Game> Screen<G> {
         let waits = host.session.settings.pauses && !host.session.controls.focused();
         // A room goes on for the others while there is no card.
         let (asks, pending) = (self.offer.is_some(), self.again.is_pending());
+        #[cfg(not(feature = "packaged"))]
+        let pending = pending || host.notes.is_open();
         let stands = |place| asks || pending && place == Place::Alone;
         // What spoken lines keep time with.
         let lines;

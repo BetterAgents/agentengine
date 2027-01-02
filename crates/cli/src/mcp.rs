@@ -11,7 +11,7 @@ use crate::words::Word;
 use crate::{help, launch, notes, show};
 use agentengine_remote::entries;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,7 +73,7 @@ pub fn serve(context: Context) -> Result<()> {
     let (calls, waiting) = channel::<Call>();
     let own = shared.clone();
     let worker = std::thread::spawn(move || {
-        Session { shared: own, game: context.game, moment: None, started: Vec::new(), told: String::new() }
+        Session { shared: own, game: context.game, started: Vec::new(), folders: BTreeSet::new(), told: String::new() }
             .work(&waiting)
     });
     for line in std::io::stdin().lock().split(b'\n') {
@@ -189,10 +189,10 @@ fn refuse(id: &Value, code: i32, message: &str) {
 struct Session {
     shared: Arc<Shared>,
     game: Option<String>,
-    /// The process of the game that shows the moment of a note. The calls after that are for it.
-    moment: Option<String>,
     /// The games without a window that this server has started.
     started: Vec<(PathBuf, u32)>,
+    /// Where it has worked.
+    folders: BTreeSet<PathBuf>,
     /// The commands of the game that the client has seen.
     told: String,
 }
@@ -203,7 +203,8 @@ impl Session {
         for call in calls {
             let mut context = Context::new(lock(&self.shared.folder).clone(), None, PATIENCE);
             context.cancelled = call.cancelled.clone();
-            context.game = self.chosen(&context);
+            context.by = me();
+            context.game = moment(&context.folder).map(|game| game.entry.pid.to_string()).or_else(|| self.game.clone());
             context.collect();
             let result = self.answer(&mut context, &call.name, &call.args);
             if call.name != "notes"
@@ -211,6 +212,7 @@ impl Session {
             {
                 context.say(&news);
             }
+            self.folders.insert(context.folder.clone());
             lock(&self.shared.open).retain(|(id, _)| *id != call.id);
             if call.cancelled.load(Ordering::Acquire) {
                 // The protocol wants no answer then.
@@ -218,6 +220,7 @@ impl Session {
             }
             reply(&call.id, content(&mut context, result.err(), &mut seen), call.alone);
         }
+        self.folders.iter().for_each(|folder| end_moments(folder));
         // A window can still be in use by a person.
         for (root, pid) in self.started {
             for entry in entries(&root).into_iter().filter(|entry| entry.pid == pid) {
@@ -228,15 +231,6 @@ impl Session {
                 }
             }
         }
-    }
-
-    /// The game that the calls are for, while it is there.
-    fn chosen(&mut self, context: &Context) -> Option<String> {
-        let is_there = |pid: &str| games::all(&context.folder).0.iter().any(|game| game.entry.pid.to_string() == pid);
-        if self.moment.as_ref().is_some_and(|pid| !is_there(pid)) {
-            self.moment = None;
-        }
-        self.moment.clone().or_else(|| self.game.clone())
     }
 
     fn answer(&mut self, context: &mut Context, name: &str, args: &Value) -> Result<()> {
@@ -260,21 +254,9 @@ impl Session {
         }
         let (command, words) = command(name, args)?;
         let before = context.folder.clone();
-        if name == "notes" && args["number"].is_number() && args["done"].is_null() {
-            let went = crate::calls::execute(context, &command, words);
-            // The window of the player runs too, and the next calls are for this one.
-            let games = games::all(&before).0;
-            let number = args["number"].as_u64().unwrap_or_default();
-            let is_it = |game: &&games::Game| game.record.as_ref().is_some_and(|r| u64::from(r.note) == number);
-            if let Some(game) = games.iter().find(is_it) {
-                self.started.push((game.root.clone(), game.entry.pid));
-                self.moment = Some(game.entry.pid.to_string());
-            }
-            return went;
-        }
-        if name == "game" && matches!(command.as_str(), "run" | "quit") || name == "notes" {
-            // Back to the one that is played.
-            self.moment = None;
+        if name == "game" && command == "run" {
+            // It begins anew, so nobody is at a note any more.
+            end_moments(&context.folder);
             context.game.clone_from(&self.game);
         }
         let started = if command == "wait" && words.is_empty() {
@@ -303,6 +285,25 @@ impl Session {
         }
         *lock(&self.shared.folder) = folder.to_owned();
     }
+}
+
+/// What the games that this client has asked for carry.
+fn me() -> String {
+    format!("mcp-{}", std::process::id())
+}
+/// The games that show a moment to this client. Somebody else can be at another one.
+fn moments(folder: &Path) -> impl Iterator<Item = games::Game> {
+    games::all(folder).0.into_iter().filter(|game| game.record.as_ref().is_some_and(|record| record.is_note_of(&me())))
+}
+/// The one that came last. The calls are for it as long as it is there.
+fn moment(folder: &Path) -> Option<games::Game> {
+    let began =
+        |game: &games::Game| Record::file(&game.root, game.entry.pid).metadata().and_then(|data| data.modified()).ok();
+    moments(folder).max_by_key(began)
+}
+fn end_moments(folder: &Path) {
+    // One that does not listen ends by itself later.
+    moments(folder).for_each(|game| drop(launch::end(game)));
 }
 
 /// The commands of a running game, or nothing.
@@ -341,6 +342,7 @@ fn checked(name: &str, args: &Value) -> Result<()> {
     let fits = |value: &Value, kind: &Value| match kind.as_str() {
         Some("boolean") => value.is_boolean(),
         Some("number") => value.is_number(),
+        Some("integer") => value.as_f64().is_some_and(|number| number >= 1. && number.fract() == 0.),
         _ => value.is_string() || value.is_number(),
     };
     // Some clients fill in everything that they leave out.
@@ -360,7 +362,11 @@ fn checked(name: &str, args: &Value) -> Result<()> {
             fits(value, kind)
         };
         if !good {
-            let kind = if list { format!("a list, each a {}", text(item)) } else { format!("a {}", text(kind)) };
+            let kind = match text(kind) {
+                "array" => format!("a list, each a {}", text(item)),
+                "integer" => "a whole number from 1 on".into(),
+                kind => format!("a {kind}"),
+            };
             return Err(Problem::usage(format!("`{key}` has to be {kind}, not {value}")));
         }
         // The description begins with what the argument is for, such as `run: ` or `log: `.
@@ -715,7 +721,7 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
         }
         "notes" => {
             words.extend((args["wait"] == true).then(|| "--wait".into()));
-            words.extend(text("number").map(|number| number.as_str().into()));
+            words.extend(args["number"].as_f64().map(|number| (number as u64).to_string().as_str().into()));
             option(&mut words, "--done", text("done"));
             words.extend(text("script").map(|script| (script + "\n").as_str().into()));
             "notes".into()
@@ -945,7 +951,7 @@ fn tools(commands: &str) -> Value {
             "folder": folder,
         })),
         tool("notes", "What the player has said in the window while playing, each with what they point at, a picture and the moment itself. Without an argument a line for each that is open. With `number` all that is known of one: values with the lines of the files they come from, the keys, and a game without a window at that moment, which the next calls are for. Repair it, try it, and say so with `done`.".into(), false, &[], json!({
-            "number": number("The note to go to"),
+            "number": json!({"type": "integer", "minimum": 1, "description": "The note to go to"}),
             "script": text("With `number`: steps to play at that moment, as in `play`"),
             "done": text("With `number`: it is repaired. Say what you have changed"),
             "wait": flag("Until the player says something new, up to `timeout`"),

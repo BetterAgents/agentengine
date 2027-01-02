@@ -11,6 +11,8 @@ pub const WORDS: [&str; 8] =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Do {
     Keep,
+    /// The same, and an empty card goes away.
+    End,
     Drop,
     /// The card goes to the other edge, because it covers something.
     Turn,
@@ -26,6 +28,8 @@ pub struct Page {
     pub name: String,
     /// What the pointer is on now, with its place.
     pub over: Option<(String, Rect2)>,
+    /// Where a stick has moved the point, which no pointer shows.
+    pub aim: Option<Vec2>,
     pub is_above: bool,
     /// They hold a gamepad.
     pub pad: bool,
@@ -56,6 +60,9 @@ impl Page {
         }
         let at = self.at * f64::from(1. / scale);
         target(ui, at, accent);
+        if let Some(aim) = self.aim {
+            cross(ui, aim * f64::from(1. / scale));
+        }
         let width = (window.x - 20.).min(620.);
         let low = window.y < 400.;
         ui.anchor(if self.is_above { Anchor::Top } else { Anchor::Bottom }).id("note");
@@ -89,7 +96,7 @@ impl Page {
             if std::mem::take(&mut self.to_field) {
                 ui.focus("note/text");
             }
-            if !low {
+            if !low || self.pad {
                 ui.id("words").gap(4).wrap().row(|ui| {
                     for (i, word) in WORDS.into_iter().enumerate() {
                         let is_there = self.text.contains(word);
@@ -154,6 +161,21 @@ fn target(ui: &mut Ui, at: Vec2, accent: Color) {
         let middle = size * 0.5;
         canvas.draw_circle(middle, 22., Color { a: 0.7, ..Color::BLACK }, false, 6., true);
         canvas.draw_circle(middle, 22., accent, false, 2.5, true);
+    });
+}
+
+/// A small cross, for hands that have no mouse.
+fn cross(ui: &mut Ui, at: Vec2) {
+    const SIDE: f64 = 28.;
+    let margin = ui.theme().space.margin;
+    ui.anchor(Anchor::TopLeft).offset(at.x - margin - SIDE as f32 / 2., at.y - margin - SIDE as f32 / 2.).id("aim");
+    ui.canvas(SIDE, SIDE, |canvas, size| {
+        let middle = size * 0.5;
+        for (color, width) in [(Color { a: 0.7, ..Color::BLACK }, 5.), (Color::WHITE, 2.)] {
+            for way in [Vec2::new(1., 0.), Vec2::new(-1., 0.), Vec2::new(0., 1.), Vec2::new(0., -1.)] {
+                canvas.draw_polyline(&[middle + way * 4., middle + way * 12.], color, width, true);
+            }
+        }
     });
 }
 

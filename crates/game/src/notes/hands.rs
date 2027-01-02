@@ -28,7 +28,12 @@ pub fn told<'a, G: Game>(hands: impl ExactSizeIterator<Item = &'a Hands<G>>) -> 
             if old.is_none_or(|old| (old - value).abs() >= STEP) {
                 let what = controls.meaning(name);
                 // Often the very thing that somebody misses.
-                let what = if what.contains(" (") { what } else { format!("{what} (no action)") };
+                let what = match controls.way(name) {
+                    // `walk -1 (a)`: the same axis has another key for the other way.
+                    Some(way) => what.replacen(" (", &format!(" {way} ("), 1),
+                    None if what.contains(" (") => what,
+                    None => format!("{what} (no action)"),
+                };
                 parts.push(if is_whole { format!("{what} down") } else { format!("{what} {value:.2}") });
                 before.insert(name.clone(), *value);
             }
@@ -48,7 +53,7 @@ pub fn told<'a, G: Game>(hands: impl ExactSizeIterator<Item = &'a Hands<G>>) -> 
             }
         }
         let at = controls.pointer();
-        if !controls.captured() && pointer.is_none_or(|old| (at - old).length() > WAY) {
+        if !controls.captured() && (at - *pointer.get_or_insert(at)).length() > WAY {
             parts.push(format!("pointer at {:.0},{:.0}", at.x, at.y));
             pointer = Some(at);
         }

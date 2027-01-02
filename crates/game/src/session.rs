@@ -921,6 +921,12 @@ impl Session<dyn AnyGame> {
         self.script.is_some()
     }
 
+    /// The recording that is played has led to another state than it did.
+    #[cfg(not(feature = "packaged"))]
+    pub fn is_astray(&self) -> bool {
+        self.script.as_ref().is_some_and(|script| script.differs)
+    }
+
     /// The last tick for which a recording gives the commands.
     #[cfg(not(feature = "packaged"))]
     pub fn played_until(&self) -> Option<Tick> {
@@ -1405,7 +1411,7 @@ impl Session<dyn AnyGame> {
                     script.next += 1;
                 }
             }
-            None if sample => self.state.game.controls(&self.controls, commands),
+            None if sample && !self.controls.given => self.state.game.controls(&self.controls, commands),
             None => {}
         }
         #[cfg(not(feature = "packaged"))]

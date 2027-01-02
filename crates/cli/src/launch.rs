@@ -250,6 +250,7 @@ fn launch(context: &Context, built: &Built, start: &Start, once: &[String]) -> R
     let program = own_copy(built)?;
     let mut command = Command::new(&program.path);
     command.args(&start.args).args(once).arg("--root").arg(root).current_dir(root);
+    command.env(agentengine_remote::BUILT, json!(start.build).to_string());
     process::detach(&mut command);
     let mut child = spawn(&mut command, &log, start.keep)?;
     let record = Record {
@@ -263,6 +264,7 @@ fn launch(context: &Context, built: &Built, start: &Start, once: &[String]) -> R
         starter: std::process::id(),
         beside: start.beside,
         note: start.note,
+        by: if start.note > 0 { context.by.clone() } else { String::new() },
     };
     // The rest of `program` protects the copy until this record is there. Cleanup can then rely on it.
     let game = record.write(root).and_then(|()| wait(context, &mut child, root, &record));
@@ -464,7 +466,8 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
     if window && !start.window {
         start.args.retain(|arg| arg != "--headless" && arg != "--hold" && arg != "--no-gpu");
         start.args.insert(0, "--window".into());
-        (start.window, start.keep) = (true, KEEP_WINDOW.as_secs());
+        // From here on a person plays it, and nobody takes it away for another note.
+        (start.window, start.keep, start.note) = (true, KEEP_WINDOW.as_secs(), 0);
     }
     // The state brings its own scene and its own random numbers.
     for option in ["--state", "--scene", "--seed"] {

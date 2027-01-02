@@ -713,10 +713,11 @@ tune --undo [PATH], --redo, --compare (as before, and back), --forget (all), --c
     ("notes", "\
 notes [--all]              what the player has said and nobody has answered; --all also what is done
 notes N [SCRIPT]           what they said and point at, with values and the line of the file that each comes from, the
-                           files of picture and keys. Then a game without a window goes to that moment and plays SCRIPT
+                           files of picture and keys. Then a game without a window goes to that moment and plays
+                           SCRIPT. It replaces the one that you sent to a note before; --beside keeps both
 notes --wait               until there is a new one. Ends after --timeout (100 s) with exit code 6, or when the
                            window is gone with 3. Every other command tells of a new one at the end of its answer too
-notes N --done \"TEXT\"     it is repaired: say what you have changed
+notes N --done \"TEXT\"     it is repaired: say what you have changed. A second time adds to it, and the last one is shown
 notes add \"TEXT\" [--at X,Y]     keep one of the running game yourself, such as what was said in a chat
   The player opens the card in the window with F7, or with Select and Start of a gamepad. The game stands still, a
   click points at a thing, and the words may be few. `settings.note_key = \"f6\"` takes another key and \"\" none; a game
