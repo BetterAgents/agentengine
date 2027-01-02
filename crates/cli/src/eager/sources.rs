@@ -122,7 +122,7 @@ pub(super) fn paths(game: &Path, dependencies: &Path) -> Option<Vec<PathBuf>> {
 }
 
 /// Cargo's dep-info is one makefile rule, with spaces escaped in paths.
-pub(super) fn rule(game: &Path, line: &str) -> Option<Vec<PathBuf>> {
+pub(crate) fn rule(game: &Path, line: &str) -> Option<Vec<PathBuf>> {
     let (_, inputs) = line.split_once(": ")?;
     let mut paths = Vec::new();
     let mut path = String::new();
