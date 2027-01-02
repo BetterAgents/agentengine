@@ -397,6 +397,7 @@ pub struct Ui {
     pub(crate) space_used: bool,
     pub(crate) last_click: Option<(u64, f64, Vec2, u8)>,
     longer: bool,
+    mirror: bool,
     /// The dialog that is being described shall close.
     pub(crate) closes: bool,
     pub(crate) seek: Option<Seek>,
@@ -472,13 +473,14 @@ impl Ui {
             space_used: false,
             last_click: None,
             longer: false,
+            mirror: true,
             closes: false,
             seek: None,
             shown: None,
             ask: None,
             asked: Default::default(),
             screen: Screen::new(1280, 720, 0.),
-            area: Area { size: [1280., 720.], inset: [0.; 4], scale: 1. },
+            area: Area { size: [1280., 720.], inset: [0.; 4], scale: 1., rtl: false },
             views: Vec::new(),
             now: 0.,
             step: 0.,
@@ -519,7 +521,7 @@ impl Ui {
         canvas: &mut Canvas,
         mut describe: impl FnMut(&mut Ui),
     ) -> Result<()> {
-        self.start(screen);
+        self.start(screen, fonts.rtl() && self.mirror);
         self.measure.trim(fonts);
         let mut looked = false;
         for pass in 1.. {
@@ -547,7 +549,7 @@ impl Ui {
         Ok(())
     }
 
-    fn start(&mut self, screen: &Screen) {
+    fn start(&mut self, screen: &Screen, rtl: bool) {
         let time = if screen.time.is_finite() { screen.time } else { self.now };
         self.step = if self.frame == 0 { 0. } else { (time - self.now).clamp(0., 1e6) as f32 };
         if std::mem::take(&mut self.still) {
@@ -564,6 +566,7 @@ impl Ui {
             size: [screen.size.x / scale, screen.size.y / scale],
             inset: screen.safe.map(|edge| edge / scale + margin),
             scale,
+            rtl,
         };
         self.asked.swap(0, 1);
         self.asked[0].clear();
@@ -593,6 +596,7 @@ impl Ui {
 
     /// `true` if the description has to run again, because it could not know what the layout found.
     fn end_pass(&mut self, fonts: &mut Fonts) -> Result<bool> {
+        self.area.rtl = fonts.rtl() && self.mirror;
         self.describe_toasts();
         self.each_seat(Self::describe_tip);
         // A container that a panic or an early return left open would be a bug of this crate.
@@ -677,16 +681,8 @@ impl Ui {
                 }
                 Look::Rich(range, ..) => {
                     let runs = &scene.runs[range.start as usize..range.end as usize];
-                    let [width, _] = flow_runs(
-                        measure,
-                        fonts,
-                        &scene.text,
-                        runs,
-                        f32::INFINITY,
-                        1.,
-                        Align::Start,
-                        &mut |_, _, _| (),
-                    )?;
+                    let [width, _] =
+                        flow_runs(measure, fonts, &scene.text, runs, f32::INFINITY, 1., Align::Start, &mut |_| ())?;
                     Some(([width, 0.], width.min(80.)))
                 }
                 _ => None,
@@ -708,7 +704,7 @@ impl Ui {
                 }
                 Look::Rich(range, align, _) => {
                     let runs = &runs[range.start as usize..range.end as usize];
-                    flow_runs(measure, fonts, text, runs, width, theme.text.line_height, *align, &mut |_, _, _| ())
+                    flow_runs(measure, fonts, text, runs, width, theme.text.line_height, *align, &mut |_| ())
                         .map(|size| size[1])
                 }
                 Look::Image(image, _) => {
@@ -945,6 +941,12 @@ impl Ui {
     pub fn lengthen(&mut self, longer: bool) {
         self.longer = longer;
     }
+    /// By default an interface in a right-to-left language mirrors its layout.
+    /// Use `ui.mirror(false)` to keep fixed positions over game art.
+    /// Text shaping always follows the language and the text.
+    pub fn mirror(&mut self, enabled: bool) {
+        self.mirror = enabled;
+    }
     /// Positions again, after a scroll area was moved.
     pub(crate) fn rearrange(&mut self) {
         self.solver.place(&mut self.scene.nodes, self.area);
@@ -1113,7 +1115,106 @@ impl Ui {
 /// Room that a key in rich text has around its name.
 pub(crate) const KEY_PAD: f32 = 14.;
 
-/// Put the words of rich text into lines. `put` gets a run, its words, their corner and the width. Returns the size.
+/// A piece of a line. Adjacent spans of a joining script can share a shape
+/// even when one of them has a different color.
+pub(crate) struct Placed {
+    pub run: usize,
+    pub bytes: Range<u32>,
+    pub at: Vec2,
+    pub rtl: Option<bool>,
+}
+
+fn line_start(align: Align, width: f32, used: f32) -> f32 {
+    let free = if width.is_finite() { width - used } else { 0. };
+    match align {
+        Align::Center => free * 0.5,
+        Align::End => free,
+        _ => 0.,
+    }
+}
+
+/// Resolve levels across style boundaries before reordering each wrapped line.
+/// A badge behaves like one neutral object. Keep its original byte count so
+/// that the positions still refer directly to the text stored in the scene.
+fn place_directional(
+    fonts: &mut Fonts,
+    text: &str,
+    runs: &[Piece],
+    lines: impl Iterator<Item = Range<u32>>,
+    width: f32,
+    advance: f32,
+    align: Align,
+    put: &mut dyn FnMut(Placed),
+) -> Result<f32> {
+    let offset = runs[0].text.start;
+    let mut paragraph = std::borrow::Cow::Borrowed(&text[offset as usize..runs.last().unwrap().text.end as usize]);
+    for run in runs.iter().filter(|r| r.key) {
+        let badge = (run.text.start - offset) as usize..(run.text.end - offset) as usize;
+        paragraph.to_mut().replace_range(badge.clone(), &"~".repeat(badge.len()));
+    }
+    let directions = fonts.directions(&paragraph);
+    let mut most = 0_f32;
+    let mut placed = Vec::new();
+    for (row, bytes) in lines.enumerate() {
+        let start = (bytes.start - offset) as usize;
+        let line = paragraph[start..(bytes.end - offset) as usize].trim_end();
+        let mut x = 0.;
+        for (part, rtl) in directions.visual_runs(start..start + line.len()) {
+            let mut from = offset + part.start as u32;
+            let end = offset + part.end as u32;
+            let mut i = runs.partition_point(|run| run.text.end <= from);
+            let first = placed.len();
+            while from < end {
+                let run = &runs[i];
+                let mut to = run.text.end.min(end);
+                let mut next = i + 1;
+                // Color boundaries inside an Arabic word must not disconnect the letters.
+                while rtl
+                    && !run.key
+                    && to < end
+                    && !runs[next].key
+                    && runs[next].ink.size == run.ink.size
+                    && runs[next].ink.font == run.ink.font
+                    && !text[..to as usize].ends_with(char::is_whitespace)
+                    && !text[to as usize..].starts_with(char::is_whitespace)
+                {
+                    to = runs[next].text.end.min(end);
+                    next += 1;
+                }
+                let value = &text[from as usize..to as usize];
+                let glyphs = if run.key {
+                    fonts.shape(run.ink.font, value, run.ink.size)?
+                } else {
+                    fonts.shape_run(run.ink.font, value, run.ink.size, rtl)?
+                };
+                let size = glyphs.iter().map(|g| g.advance).sum::<f32>() + if run.key { KEY_PAD } else { 0. };
+                let at = Vec2::new(0., row as f32 * advance);
+                placed.push((Placed { run: i, bytes: from..to, at, rtl: (!run.key).then_some(rtl) }, size));
+                from = to;
+                i = next;
+            }
+            let pieces = &mut placed[first..];
+            if rtl {
+                pieces.reverse();
+            }
+            for (piece, size) in pieces {
+                piece.at.x = x;
+                x += *size;
+            }
+        }
+        let left = line_start(align, width, x);
+        // Reveal letters in logical order even though their positions are visual.
+        placed.sort_unstable_by_key(|(piece, _)| piece.bytes.start);
+        for (mut piece, _) in placed.drain(..) {
+            piece.at.x += left;
+            put(piece);
+        }
+        most = most.max(x.ceil());
+    }
+    Ok(most)
+}
+
+/// Put the words of rich text into lines. Return the size.
 pub(crate) fn flow_runs(
     measure: &mut Measure,
     fonts: &mut Fonts,
@@ -1122,8 +1223,30 @@ pub(crate) fn flow_runs(
     width: f32,
     line_height: f32,
     align: Align,
-    put: &mut dyn FnMut(usize, Range<u32>, Vec2),
+    put: &mut dyn FnMut(Placed),
 ) -> Result<[f32; 2]> {
+    let align = align.for_text(fonts.rtl());
+    let Some(run) = runs.first() else {
+        return Ok([0., 0.]);
+    };
+    let content = &text[run.text.start as usize..runs.last().unwrap().text.end as usize];
+    let directional = fonts.rtl() || agentengine_canvas::has_rtl(content);
+    if directional
+        && runs.iter().all(|other| !other.key && other.ink.font == run.ink.font && other.ink.size == run.ink.size)
+    {
+        let height = measure.height(fonts, run.ink.font, run.ink.size)?;
+        let lines = measure.lines(fonts, run.ink.font, run.ink.size, content, width.max(2.))?;
+        let ranges = lines.iter().map(|(r, _)| run.text.start + r.start..run.text.start + r.end);
+        let most = if runs.len() == 1 && lines.len() == 1 {
+            let used = lines[0].1;
+            let at = Vec2::new(line_start(align, width, used), 0.);
+            put(Placed { run: 0, bytes: run.text.clone(), at, rtl: None });
+            used
+        } else {
+            place_directional(fonts, text, runs, ranges, width, height * line_height, align, put)?
+        };
+        return Ok([most, height * (1. + (lines.len() as f32 - 1.).max(0.) * line_height)]);
+    }
     struct Word {
         run: usize,
         bytes: Range<u32>,
@@ -1179,17 +1302,262 @@ pub(crate) fn flow_runs(
         lines.push((start..words.len(), solid));
     }
     let advance = rise * line_height;
-    for (row, (range, used)) in lines.iter().enumerate() {
-        let mut x = match align {
-            Align::Center => (width - used) * 0.5,
-            Align::End => width - used,
-            _ => 0.,
-        };
-        for word in &words[range.clone()] {
-            put(word.run, word.bytes.clone(), Vec2::new(x, row as f32 * advance));
-            x += word.width;
+    let most = if directional {
+        let ranges = lines.iter().map(|(r, _)| words[r.start].bytes.start..words[r.end - 1].bytes.end);
+        place_directional(fonts, text, runs, ranges, width, advance, align, put)?
+    } else {
+        for (row, (range, used)) in lines.iter().enumerate() {
+            let mut x = line_start(align, width, *used);
+            for word in &words[range.clone()] {
+                let at = Vec2::new(x, row as f32 * advance);
+                put(Placed { run: word.run, bytes: word.bytes.clone(), at, rtl: None });
+                x += word.width;
+            }
         }
-    }
-    let most = lines.iter().fold(0., |most: f32, line| most.max(line.1));
+        lines.iter().fold(0., |most: f32, line| most.max(line.1))
+    };
     Ok([most, rise + advance * (lines.len() as f32 - 1.).max(0.)])
+}
+
+#[cfg(test)]
+mod rtl_tests {
+    use super::*;
+    use crate::Run;
+
+    #[test]
+    fn row_order_follows_language_and_paths_survive() -> Result<()> {
+        let mut fonts = Fonts::new()?;
+        let mut ui = Ui::new(Faces::bundled(&mut fonts)?);
+        let mut canvas = Canvas::default();
+        let mut clicked = false;
+        for (language, mirror) in [("en", true), ("ar", true), ("ar", false)] {
+            fonts.set_language(language);
+            ui.mirror(mirror);
+            let mut frame = |ui: &mut Ui, clicked: &mut bool| {
+                ui.frame(&Screen::new(1280, 720, 0.), &mut fonts, &mut canvas, |ui| {
+                    ui.anchor(Anchor::TopLeft).width(360).row(|ui| {
+                        let label = if language == "ar" { "مرحبا" } else { "Hello" };
+                        *clicked |= ui.default_id("hello").button(label).clicked();
+                        let _ = ui.id("back").default_id("different").button("Back").clicked();
+                    });
+                })
+            };
+            frame(&mut ui, &mut clicked)?;
+            let hello = ui.get("hello")?.rect;
+            let back = ui.get("back")?.rect;
+            let rtl = language == "ar" && mirror;
+            assert_eq!(hello.position.x > back.position.x, rtl);
+            assert_eq!(hello.position.x > 640., rtl);
+            if rtl {
+                ui.input(Event::Pointer(hello.get_center()));
+                ui.input(Event::Button { button: Button::Left, down: true });
+                ui.input(Event::Button { button: Button::Left, down: false });
+                frame(&mut ui, &mut clicked)?;
+                assert!(clicked);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rtl_slider_increases_to_the_left_for_keys_and_pointer() -> Result<()> {
+        let mut fonts = Fonts::new()?;
+        fonts.set_language("ar");
+        let mut ui = Ui::new(Faces::bundled(&mut fonts)?);
+        let mut canvas = Canvas::default();
+        let mut level = 3_i32;
+        let mut draw = |ui: &mut Ui, level: &mut i32| {
+            ui.frame(&Screen::new(1280, 720, 0.), &mut fonts, &mut canvas, |ui| {
+                ui.width(400).track("level", level, 0..=10);
+            })
+        };
+        draw(&mut ui, &mut level)?;
+        ui.input(Event::key(Key::Left));
+        ui.input(Event::key_up(Key::Left));
+        draw(&mut ui, &mut level)?;
+        assert_eq!(level, 4);
+        let rect = ui.get("level")?.rect;
+        ui.input(Event::Pointer(Vec2::new(rect.position.x + 2., rect.get_center().y)));
+        ui.input(Event::Button { button: Button::Left, down: true });
+        ui.input(Event::Button { button: Button::Left, down: false });
+        draw(&mut ui, &mut level)?;
+        assert_eq!(level, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn rtl_field_keeps_the_caret_and_pointer_in_the_same_space() -> Result<()> {
+        let mut fonts = Fonts::new()?;
+        fonts.set_language("ar");
+        let mut ui = Ui::new(Faces::bundled(&mut fonts)?);
+        let mut canvas = Canvas::default();
+        let mut text = "مرحباً".to_owned();
+        let mut draw = |ui: &mut Ui, text: &mut String| {
+            ui.frame(&Screen::new(1280, 720, 0.), &mut fonts, &mut canvas, |ui| {
+                ui.id("name").width(400).text_field("", text);
+            })
+        };
+        draw(&mut ui, &mut text)?;
+        let rect = ui.get("name")?.rect;
+        let end = ui.caret().unwrap().position.x;
+        assert!(end > rect.get_center().x);
+        ui.input(Event::key(Key::Right));
+        ui.input(Event::key_up(Key::Right));
+        draw(&mut ui, &mut text)?;
+        assert!(ui.caret().unwrap().position.x > end);
+        ui.input(Event::Pointer(Vec2::new(rect.end().x - 4., rect.get_center().y)));
+        ui.input(Event::Button { button: Button::Left, down: true });
+        ui.input(Event::Button { button: Button::Left, down: false });
+        draw(&mut ui, &mut text)?;
+        ui.input(Event::Text("ABC ".to_owned()));
+        draw(&mut ui, &mut text)?;
+        assert_eq!(text, "ABC مرحباً");
+        Ok(())
+    }
+
+    /// Read the visual glyph order from the commands as the renderer would.
+    fn visual_text(fonts: &mut Fonts, canvas: &Canvas) -> Result<Vec<String>> {
+        let mut letters = Vec::new();
+        for command in canvas.resolved() {
+            if let agentengine_canvas::Draw::Text { font, size, position, outline: 0, options, .. } = command.draw {
+                let mut x = position.x;
+                let glyphs = match options.run_rtl {
+                    Some(rtl) => fonts.shape_run(font, command.text, size, rtl)?,
+                    None => fonts.shape(font, command.text, size)?,
+                };
+                for g in glyphs {
+                    let ch = command.text[g.cluster..].chars().next().unwrap();
+                    if ch.is_alphanumeric() {
+                        letters.push((position.y, x, ch));
+                    }
+                    x += g.advance;
+                }
+            }
+        }
+        letters.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        Ok(letters.chunk_by(|a, b| a.0 == b.0).map(|row| row.iter().map(|p| p.2).collect()).collect())
+    }
+
+    #[test]
+    fn rich_spans_resolve_together_before_placing_badges_words_and_digits() -> Result<()> {
+        let mut fonts = Fonts::new()?;
+        let mut ui = Ui::new(Faces::bundled(&mut fonts)?);
+        for (language, runs, expected) in [
+            ("ar", vec![Run::new("القطار "), Run::new("New York").strong()], "NewYorkراطقلا"),
+            ("ar", vec![Run::new("A"), Run::new("12").strong()], "A12"),
+            ("ar", vec![], "NewGameEnter"),
+            ("en", vec![Run::new("Train "), Run::new("مرحبا بكم").strong()], "Trainمكبابحرم"),
+        ] {
+            fonts.set_language(language);
+            let mut canvas = Canvas::default();
+            ui.frame(&Screen::new(1280, 720, 0.), &mut fonts, &mut canvas, |ui| {
+                ui.width(400);
+                if runs.is_empty() {
+                    ui.prompt(Key::Enter, Pad::A, "New Game");
+                } else {
+                    ui.rich(&runs);
+                }
+            })?;
+            assert_eq!(visual_text(&mut fonts, &canvas)?, [expected]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paragraph_keeps_its_base_direction_after_a_soft_break() -> Result<()> {
+        let mut fonts = Fonts::new()?;
+        let faces = Faces::bundled(&mut fonts)?;
+        let mut ui = Ui::new(faces);
+        let mut canvas = Canvas::default();
+        let size = ui.theme.text.body as u16;
+        let mut measure = Measure::default();
+        let width = measure.width(&mut fonts, faces.body, size, "مرحبا بكم في")?.max(measure.width(
+            &mut fonts,
+            faces.body,
+            size,
+            "Boston العزيزة",
+        )?) + 2.;
+        ui.frame(&Screen::new(1280, 720, 0.), &mut fonts, &mut canvas, |ui| {
+            ui.width(width).paragraph("مرحبا بكم في Boston العزيزة");
+        })?;
+        let expected = ["يفمكبابحرم", "ةزيزعلاBoston"];
+        assert_eq!(visual_text(&mut fonts, &canvas)?, expected);
+        let mut canvas = Canvas::default();
+        let mut draft = "مرحبا بكم في Boston العزيزة".to_owned();
+        ui.frame(&Screen::new(1280, 720, 0.), &mut fonts, &mut canvas, |ui| {
+            ui.id("message").width(width + 24.).text_area("", &mut draft);
+        })?;
+        assert_eq!(visual_text(&mut fonts, &canvas)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn joining_across_a_color_change_preserves_both_tones() -> Result<()> {
+        let mut fonts = Fonts::new()?;
+        fonts.set_language("ar");
+        let mut ui = Ui::new(Faces::bundled(&mut fonts)?);
+        let mut canvas = Canvas::default();
+        ui.frame(&Screen::new(1280, 720, 0.), &mut fonts, &mut canvas, |ui| {
+            ui.width(400).rich(&[Run::new("م").color(Tone::Good), Run::new("رحبا").color(Tone::Bad)]);
+        })?;
+        let colors: Vec<_> = canvas
+            .resolved()
+            .filter_map(|command| {
+                if let agentengine_canvas::Draw::Text { color, outline: 0, .. } = command.draw {
+                    assert_eq!(command.text, "مرحبا");
+                    Some(color)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(colors, [ui.theme.colors.good, ui.theme.colors.bad]);
+        Ok(())
+    }
+
+    #[test]
+    fn waving_arabic_moves_each_grapheme_and_its_clip_together() -> Result<()> {
+        use agentengine_canvas::Draw;
+        let mut fonts = Fonts::new()?;
+        fonts.set_language("ar");
+        let mut ui = Ui::new(Faces::bundled(&mut fonts)?);
+        let mut canvas = Canvas::default();
+        let word = "مرحباً";
+        ui.frame(&Screen::new(1280, 720, 0.), &mut fonts, &mut canvas, |ui| {
+            ui.width(400).rich(&[Run::new(word).waves()]);
+        })?;
+        let mut clip = None;
+        let mut letters = Vec::new();
+        for command in canvas.resolved() {
+            match command.draw {
+                Draw::Clip(rect) => clip = rect,
+                Draw::Text { position, outline: 0, .. } => {
+                    assert_eq!(command.text, word);
+                    letters.push((position.y, clip.unwrap().position.y));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(letters.len(), 5);
+        assert_ne!(letters[0].0, letters[1].0);
+        let (baseline, top) = letters[0];
+        for (y, clip_y) in letters {
+            assert!(((y - baseline) - (clip_y - top)).abs() < 0.001);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rich_text_shapes_a_whole_line_and_reveals_without_splitting_letters() -> Result<()> {
+        let mut fonts = Fonts::new()?;
+        fonts.set_language("ar");
+        let mut ui = Ui::new(Faces::bundled(&mut fonts)?);
+        let mut canvas = Canvas::default();
+        let line = "مرحبا 12 ABC";
+        ui.frame(&Screen::new(1280, 720, 0.), &mut fonts, &mut canvas, |ui| {
+            ui.width(400).letters(2.5).rich(&[Run::new(line)]);
+        })?;
+        assert!(canvas.strings.contains(line));
+        Ok(())
+    }
 }

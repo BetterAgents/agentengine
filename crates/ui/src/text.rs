@@ -1,5 +1,6 @@
 //! Measuring and breaking text. Texts rarely change from frame to frame, so the results are kept.
-use agentengine_canvas::{Align, Canvas, Font, Fonts, TextOptions};
+use crate::edit::Row;
+use agentengine_canvas::{Align, Canvas, Directions, Font, Fonts, Glyph, TextOptions, has_rtl};
 use agentengine_core::{Color, Result, Vec2};
 use std::{
     collections::HashMap,
@@ -7,6 +8,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The fonts of an interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +142,22 @@ impl Measure {
         if self.width(fonts, font, size, text)? <= width + 1. {
             return Ok(None);
         }
+        if fonts.rtl() || has_rtl(text) {
+            // Work in logical order, and shape the actual prefix. Joining and bidi
+            // context can change when an ellipsis takes the place of the rest.
+            let ends: Vec<_> = boundaries(text).collect();
+            let (mut low, mut high) = (0, ends.len());
+            while low + 1 < high {
+                let mid = (low + high) / 2;
+                let shown = format!("{}…", text[..ends[mid]].trim_end());
+                if self.width(fonts, font, size, &shown)? <= width {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            return Ok(Some(text[..ends[low]].trim_end().len()));
+        }
         let room = width - self.width(fonts, font, size, "…")?;
         let mut used = 0.;
         for glyph in fonts.shape(font, text, size)? {
@@ -149,6 +167,52 @@ impl Measure {
             }
         }
         Ok(Some(text.len()))
+    }
+
+    /// Keep logical byte offsets for edits and the visual edges for hit testing.
+    pub fn row(
+        &mut self,
+        fonts: &mut Fonts,
+        font: Font,
+        size: u16,
+        text: &str,
+        start: u32,
+        width: f32,
+        paragraph: Option<(&Directions<'_>, bool)>,
+    ) -> Result<Row> {
+        let rtl = fonts.rtl();
+        let mut row = if let Some((paragraph, base)) = paragraph {
+            let from = start as usize;
+            let mut runs = Vec::new();
+            let mut glyphs = Vec::new();
+            let mut x = 0.;
+            for (bytes, backwards) in paragraph.visual_runs(from..from + text.len()) {
+                let local = bytes.start - from..bytes.end - from;
+                runs.push((bytes, x, backwards));
+                for mut glyph in fonts.shape_run(font, &text[local.clone()], size, backwards)?.iter().copied() {
+                    glyph.cluster += local.start;
+                    x += glyph.advance;
+                    glyphs.push(glyph);
+                }
+            }
+            let mut row = directional_row(text, &glyphs, base);
+            row.runs = runs;
+            row
+        } else if rtl || has_rtl(text) {
+            let base = fonts.paragraph_rtl(text);
+            directional_row(text, fonts.shape(font, text, size)?, base)
+        } else {
+            let stops = self.stops(fonts, font, size, text)?;
+            Row { width: stops.last().map_or(0., |p| p.1), stops, ..Row::default() }
+        };
+        if rtl {
+            row.left = (width - row.width - 2.).max(0.);
+        }
+        for (at, x) in &mut row.stops {
+            *at += start;
+            *x += row.left;
+        }
+        Ok(row)
     }
 
     /// Where the cursor can stand in one line: byte offsets with their distance from the start.
@@ -180,22 +244,66 @@ impl Measure {
     }
 }
 
+/// Group glyphs by logical grapheme start. One ligature can span several graphemes,
+/// and a grapheme (for instance, a letter with marks) can contain several glyphs.
+pub(crate) fn directional_row(text: &str, glyphs: &[Glyph], rtl: bool) -> Row {
+    let mut stops: Vec<_> = boundaries(text).map(|at| (at as u32, 0.)).collect();
+    let mut cells: Vec<Option<(f32, f32, bool)>> = vec![None; stops.len()];
+    let mut width = 0.;
+    for glyph in glyphs {
+        let start = stops.partition_point(|&(at, _)| at as usize <= glyph.cluster).saturating_sub(1);
+        if let Some(cell) = cells.get_mut(start) {
+            let edges = cell.get_or_insert((width, width, glyph.rtl));
+            edges.1 += glyph.advance;
+        }
+        width += glyph.advance;
+    }
+    let mut spans = Vec::with_capacity(stops.len());
+    let mut i = 0;
+    while i < cells.len() {
+        let (left, right, backwards) = cells[i].unwrap_or((0., 0., rtl));
+        let mut end = i + 1;
+        while end < cells.len() && cells[end].is_none() {
+            end += 1;
+        }
+        let (start, finish) = if backwards { (right, left) } else { (left, right) };
+        let step = (finish - start) / (end - i) as f32;
+        for at in 0..end - i {
+            spans.push((start + at as f32 * step, start + (at + 1) as f32 * step));
+        }
+        i = end;
+    }
+    // A boundary between runs has two possible positions. Use the one from
+    // the paragraph direction for the caret, both edges for selection.
+    let mixed = spans.iter().any(|(a, b)| a > b) && spans.iter().any(|(a, b)| a < b);
+    for (i, (_, x)) in stops.iter_mut().enumerate() {
+        let (a, b) = spans[i];
+        *x = if !mixed || (a > b) == rtl {
+            a
+        } else if i == 0 {
+            if rtl { width } else { 0. }
+        } else {
+            spans[i - 1].1
+        };
+    }
+    let end = match spans.last() {
+        Some(&(a, b)) if mixed && (a > b) != rtl => {
+            if rtl {
+                0.
+            } else {
+                width
+            }
+        }
+        Some(&(_, b)) => b,
+        None => 0.,
+    };
+    stops.push((text.len() as u32, end));
+    Row { stops, spans, width, ..Row::default() }
+}
+
 /// Where letters start, as a reader sees them: marks, joined emoji and flags stay together.
 pub(crate) fn boundaries(text: &str) -> impl Iterator<Item = usize> + '_ {
-    let mut before = None;
-    let mut flags = 0;
-    text.char_indices().filter_map(move |(at, c)| {
-        let joined = before.is_some_and(|b| b == '\u{200d}' || (b == '\r' && c == '\n'));
-        let flag = ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
-        let mark = matches!(c as u32, 0x300..=0x36f | 0x483..=0x489 | 0x591..=0x5bd | 0x610..=0x61a | 0x64b..=0x65f
-            | 0x93c | 0x941..=0x94d | 0xe31 | 0xe34..=0xe3a | 0xe47..=0xe4e | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff
-            | 0x200d | 0x20d0..=0x20ff | 0x3099 | 0x309a | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0x1f3fb..=0x1f3ff
-            | 0xe0020..=0xe007f | 0xe0100..=0xe01ef);
-        let second = flag && flags % 2 == 1;
-        flags = if flag { flags + 1 } else { 0 };
-        before = Some(c);
-        (at == 0 || !(joined || mark || second)).then_some(at)
-    })
+    text.grapheme_indices(true).map(|(at, _)| at)
 }
 
 /// Text with an optional thickening and a dark edge. `at` is the start of the baseline.
@@ -209,15 +317,34 @@ pub(crate) fn draw(
     strong: bool,
     edge: bool,
 ) {
+    draw_span(canvas, font, size, at, text, color, strong, edge, None);
+}
+
+pub(crate) fn draw_span(
+    canvas: &mut Canvas,
+    font: Font,
+    size: u16,
+    at: Vec2,
+    text: &str,
+    color: Color,
+    strong: bool,
+    edge: bool,
+    rtl: Option<bool>,
+) {
+    let mut paint = |at, color, outline| match rtl {
+        Some(rtl) => canvas.draw_run(font, at, text, size, color, outline, rtl),
+        None if outline > 0 => canvas.draw_string_outline(font, at, text, Align::Left, -1., size, outline, color),
+        None => canvas.draw_string(font, at, text, Align::Left, -1., size, color),
+    };
     if edge {
         let dark = Color { r: 0., g: 0., b: 0., a: 0.5 * color.a };
-        canvas.draw_string_outline(font, at + Vec2::new(0., 1.), text, Align::Left, -1., size, 8, dark);
+        paint(at + Vec2::new(0., 1.), dark, 8);
     }
     if strong {
         // An outline of a sixteenth of the size is about the next heavier weight.
-        canvas.draw_string_outline(font, at, text, Align::Left, -1., size, (size / 16).max(1), color);
+        paint(at, color, (size / 16).max(1));
     }
-    canvas.draw_string(font, at, text, Align::Left, -1., size, color);
+    paint(at, color, 0);
 }
 
 /// A part of a path from a label: `New Game!` becomes `new-game`.
@@ -256,6 +383,34 @@ mod tests {
         assert_eq!(boundaries("e\u{301}a").collect::<Vec<_>>(), [0, 3]);
         assert_eq!(boundaries("👩‍🚀x").collect::<Vec<_>>(), [0, 11]);
         assert_eq!(boundaries("🇩🇪🇫🇷").collect::<Vec<_>>(), [0, 8]);
+    }
+
+    fn glyph(cluster: usize, rtl: bool) -> Glyph {
+        Glyph { font: Font(0), id: 1, cluster, advance: 10., offset: Vec2::ZERO, rtl }
+    }
+
+    #[test]
+    fn arabic_ligature_and_vowels_are_graphemes_for_the_editor() {
+        // Lam with dagger alef and alef share one ligature. The following letter is at the left.
+        let row = directional_row("لٰاب", &[glyph(6, true), glyph(0, true)], true);
+        assert_eq!(row.stops, [(0, 20.), (4, 15.), (6, 10.), (8, 0.)]);
+    }
+
+    #[test]
+    fn mixed_selection_has_two_pieces_and_arrows_are_visual() {
+        use crate::edit::{Edit, Op, Step};
+        let mut text = "אב12ג".to_owned();
+        let glyphs = [glyph(6, true), glyph(4, false), glyph(5, false), glyph(2, true), glyph(0, true)];
+        let row = directional_row(&text, &glyphs, true);
+        assert_eq!(row.selection(2..5), [(10., 20.), (30., 40.)]);
+        let mut edit = Edit::default();
+        edit.rows.push(row);
+        assert_eq!(edit.at(Vec2::new(40., 0.)), 2);
+        assert_eq!(edit.place(5).x, 20.);
+        edit.apply(&mut text, Op::Move(Step::Left, false), false, &|_| true);
+        assert_eq!(edit.cursor, 2);
+        edit.apply(&mut text, Op::Remove(Step::Left), false, &|_| true);
+        assert_eq!(text, "ב12ג");
     }
 
     #[test]

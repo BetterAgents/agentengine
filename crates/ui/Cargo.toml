@@ -15,6 +15,7 @@ workspace = true
 agentengine-core.workspace = true
 agentengine-canvas.workspace = true
 agentengine-reflect.workspace = true
+unicode-segmentation = "1.12"
 
 [dev-dependencies]
 agentengine-testkit.workspace = true

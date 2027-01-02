@@ -70,6 +70,11 @@ serde.workspace = true
 serde_json.workspace = true
 png.workspace = true
 toml.workspace = true
+# Catalog lookup and number formatting are presentation only.
+sys-locale = "0.3"
+icu_locale_core = "2"
+icu_plurals = "2"
+icu_decimal = "2"
 wgpu.workspace = true
 winit.workspace = true
 

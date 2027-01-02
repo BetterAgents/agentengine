@@ -1,6 +1,9 @@
 //! Horizontal text layout and a paged, incremental coverage atlas.
+mod bidi;
 use super::{geometry::corners, safe, *};
 use agentengine_core::{Fault, Result};
+pub(crate) use bidi::Writing;
+pub use bidi::{Directions, has_rtl};
 use freetype::{Library, RenderMode, StrokerLineCap, StrokerLineJoin, face::LoadFlag};
 use harfbuzz_rs as hb;
 use skrifa::MetadataProvider;
@@ -17,6 +20,8 @@ pub struct TextOptions {
     pub breaks: u32,
     /// Zero inherits the viewport's oversampling.
     pub oversampling: f32,
+    /// Direction already resolved for one styled span by [Canvas::draw_run].
+    pub run_rtl: Option<bool>,
 }
 impl TextOptions {
     pub const MANDATORY: u32 = 1;
@@ -29,7 +34,7 @@ impl TextOptions {
 }
 impl Default for TextOptions {
     fn default() -> Self {
-        Self { breaks: 3, oversampling: 0. }
+        Self { breaks: 3, oversampling: 0., run_rtl: None }
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +43,8 @@ pub struct Glyph {
     pub id: u32,
     /// Byte offset in the supplied UTF-8 string.
     pub cluster: usize,
+    /// Whether this cluster is read from its right edge.
+    pub rtl: bool,
     pub advance: f32,
     pub offset: Vec2,
 }
@@ -287,7 +294,7 @@ pub struct Fonts {
     shaped: Vec<Shaped>,
     glyphs: Vec<Glyph>,
     lines: Vec<Line>,
-    rtl_runs: Vec<Range<usize>>,
+    rtl: bool,
     slots: HashMap<Key, Option<Slot>>,
     /// Glyphs of untrusted fonts that cannot be drawn.
     refused: HashMap<Key, Fault>,
@@ -310,7 +317,7 @@ const _: () = {
     moves::<HashMap<(PathBuf, u32), Font>>();
     moves::<cache::Shapes>();
     moves::<(safe::Face, Vec<Shaped>)>();
-    moves::<(Vec<Glyph>, Vec<Line>, Vec<Range<usize>>)>();
+    moves::<(Vec<Glyph>, Vec<Line>)>();
     moves::<(HashMap<Key, Option<Slot>>, HashMap<Key, Fault>, Vec<Atlas>)>();
 };
 impl Fonts {
@@ -333,7 +340,7 @@ impl Fonts {
             shaped: Vec::new(),
             glyphs: Vec::new(),
             lines: Vec::new(),
-            rtl_runs: Vec::new(),
+            rtl: false,
             slots: HashMap::new(),
             refused: HashMap::new(),
             counted: false,
@@ -406,6 +413,7 @@ impl Fonts {
             return;
         }
         language.clone_into(&mut self.spoken);
+        self.rtl = bidi::right_to_left(language);
         self.language = language.parse().ok().filter(|_| !language.is_empty());
         self.untrusted().for_each(|face| face.set_language(language));
         self.forget();
@@ -555,7 +563,7 @@ impl Fonts {
         self.has_char(font, ch).ok()?.then_some(font)
     }
     fn resolve(&mut self, f: Font, ch: char) -> Font {
-        if ch.is_control() || is_silent(ch) || self.faces[f.0 as usize].index(ch).is_some() {
+        if ch.is_control() || self.faces[f.0 as usize].index(ch).is_some() {
             return f;
         }
         if let Some(&font) = self.resolved.get(&(f, ch)) {
@@ -594,7 +602,7 @@ impl Fonts {
         };
         Ok(if size > 20 { pixels.round() } else { pixels })
     }
-    fn run(&mut self, f: Font, s: &str, start: usize, size: u16, mut remainder: f32) -> Result<f32> {
+    fn run(&mut self, f: Font, s: &str, start: usize, size: u16, mut remainder: f32, writing: Writing) -> Result<f32> {
         match &mut self.faces[f.0 as usize] {
             Face::Trusted(face) => {
                 let scale = size as i32 * 64;
@@ -602,6 +610,10 @@ impl Fonts {
                 let mut buf = self.buffer.take().unwrap_or_default().add_str(s);
                 if let Some(language) = self.language {
                     buf = buf.set_language(language);
+                }
+                buf = buf.set_direction(if writing.rtl { hb::Direction::Rtl } else { hb::Direction::Ltr });
+                if let Some(script) = writing.script {
+                    buf = buf.set_script(hb::Tag(u32::from_be_bytes(script.tag().to_be_bytes())));
                 }
                 let buf = buf.guess_segment_properties();
                 let shaped = hb::shape(&face.hb, buf, &[]);
@@ -617,7 +629,7 @@ impl Fonts {
                 }));
                 self.buffer = Some(shaped.clear());
             }
-            Face::Untrusted(face) => face.shape(s, size, &mut self.shaped),
+            Face::Untrusted(face) => face.shape(s, size, writing, &mut self.shaped),
         }
         let face = &mut self.faces[f.0 as usize];
 
@@ -670,12 +682,14 @@ impl Fonts {
                 font: f,
                 id: if ch.is_control() { 0 } else { id },
                 cluster: start + cluster,
+                rtl: writing.rtl,
                 advance,
                 offset: Vec2::new(x, (-pos.y as f32 / 64.).round()),
             });
         }
         Ok(remainder)
     }
+    /// Glyphs in visual order, leftmost first. Each cluster points into the original UTF-8.
     pub fn shape(&mut self, f: Font, s: &str, size: u16) -> Result<&[Glyph]> {
         self.face(f)?;
         self.glyphs.clear();
@@ -684,6 +698,18 @@ impl Fonts {
             self.glyphs.extend_from_slice(glyphs);
             return Ok(&self.glyphs);
         }
+        if self.rtl || has_rtl(s) {
+            self.visual(f, s, self.directions(s).visual_runs(0..s.len()), size)?;
+        } else {
+            self.left_to_right(f, s, size)?;
+        }
+        let kept = if matches!(self.face(f)?, Face::Untrusted(_)) { KEPT_UNTRUSTED } else { KEPT };
+        if s.len() <= kept {
+            self.cache.insert(hash, f, size, s, &self.glyphs);
+        }
+        Ok(&self.glyphs)
+    }
+    fn left_to_right(&mut self, f: Font, s: &str, size: u16) -> Result<()> {
         let mut start = 0;
         let mut font = f;
         let mut script = None;
@@ -697,7 +723,14 @@ impl Fonts {
             let next = if is_silent(ch) { font } else { self.resolve(f, ch) };
             if split || font != next {
                 if i > start {
-                    let rem = self.run(font, &s[start..i], start, size, if font == f { remainder } else { 0. })?;
+                    let rem = self.run(
+                        font,
+                        &s[start..i],
+                        start,
+                        size,
+                        if font == f { remainder } else { 0. },
+                        Writing::default(),
+                    )?;
                     if font == f {
                         remainder = rem
                     }
@@ -711,13 +744,9 @@ impl Fonts {
             script = strong.or(script);
         }
         if start < s.len() {
-            self.run(font, &s[start..], start, size, if font == f { remainder } else { 0. })?;
+            self.run(font, &s[start..], start, size, if font == f { remainder } else { 0. }, Writing::default())?;
         }
-        let kept = if matches!(self.face(f)?, Face::Untrusted(_)) { KEPT_UNTRUSTED } else { KEPT };
-        if s.len() <= kept {
-            self.cache.insert(hash, f, size, s, &self.glyphs);
-        }
-        Ok(&self.glyphs)
+        Ok(())
     }
     pub fn get_string_size(&mut self, f: Font, s: &str, _align: Align, width: f32, size: u16) -> Result<Vec2> {
         if s.is_empty() {
@@ -768,35 +797,27 @@ impl Fonts {
     /// Lines retain their original byte ranges, including break spaces.
     pub fn line_breaks(&mut self, f: Font, s: &str, width: f32, size: u16, flags: u32) -> Result<&[Line]> {
         self.shape(f, s, size)?;
-        self.wrap(s, width, flags);
+        self.wrap(f, s, width, size, flags)?;
         Ok(&self.lines)
     }
-    fn wrap(&mut self, s: &str, width: f32, flags: u32) {
-        // HarfBuzz emits each RTL run in visual order. Break in logical
-        // order, then restore visual order separately inside each line.
-        self.rtl_runs.clear();
-        let mut i = 1;
-        while i < self.glyphs.len() {
-            let start = i - 1;
-            while i < self.glyphs.len() && self.glyphs[i].cluster < self.glyphs[i - 1].cluster {
-                i += 1;
-            }
-            if i > start + 1 {
-                self.glyphs[start..i].reverse();
-                self.rtl_runs.push(start..i);
-            }
-            i += 1;
+    fn wrap(&mut self, font: Font, s: &str, width: f32, size: u16, flags: u32) -> Result<()> {
+        if flags == 0 || !(self.rtl || has_rtl(s)) {
+            self.wrap_logical(s, width, flags);
+            return Ok(());
         }
+        // Measure logical clusters first. Shape each line anew so contextual forms
+        // at the wrap see the ends of their line, with the original paragraph levels.
+        self.glyphs.sort_by_key(|glyph| glyph.cluster);
         self.wrap_logical(s, width, flags);
-        for run in &self.rtl_runs {
-            for line in &self.lines {
-                let start = run.start.max(line.glyphs.start);
-                let end = run.end.min(line.glyphs.end);
-                if start < end {
-                    self.glyphs[start..end].reverse()
-                }
-            }
+        let paragraph = self.directions(s);
+        self.glyphs.clear();
+        for i in 0..self.lines.len() {
+            let start = self.glyphs.len();
+            self.visual(font, s, paragraph.visual_runs(self.lines[i].bytes.clone()), size)?;
+            self.lines[i].glyphs = start..self.glyphs.len();
+            self.lines[i].width = self.glyphs[start..].iter().map(|g| g.advance).sum::<f32>().ceil();
         }
+        Ok(())
     }
     fn wrap_logical(&mut self, s: &str, width: f32, flags: u32) {
         self.lines.clear();
@@ -809,7 +830,7 @@ impl Fonts {
         };
         let full_width = || glyphs.iter().map(|g| g.advance).sum::<f32>();
         if flags == 0 || glyphs.is_empty() {
-            self.lines.push(make_line(0..glyphs.len(), full_width()));
+            self.lines.push(Line { bytes: 0..s.len(), glyphs: 0..glyphs.len(), width: full_width().ceil() });
             return;
         }
         let mut breaks = linebreaks(s).peekable();
@@ -1057,11 +1078,13 @@ impl Fonts {
         if let TextMode::Character(ch) = mode {
             let (font, id) = self.scalar(font, ch)?;
             self.glyphs.clear();
-            self.glyphs.push(Glyph { font, id, cluster: 0, advance: 0., offset: Vec2::ZERO });
+            self.glyphs.push(Glyph { font, id, cluster: 0, rtl: false, advance: 0., offset: Vec2::ZERO });
+        } else if let (TextMode::Line, Some(rtl)) = (mode, opts.run_rtl) {
+            self.shape_run(font, text, size, rtl)?;
         } else {
             self.shape(font, text, size)?;
         }
-        self.wrap(text, width, if max_lines.is_some() { opts.breaks } else { 0 });
+        self.wrap(font, text, width, size, if max_lines.is_some() { opts.breaks } else { 0 })?;
         let height = if self.lines.len() > 1 { self.get_height(font, size)? } else { 0. };
         let os = if opts.oversampling > 0. { opts.oversampling } else { scale };
         let os = (os.clamp(0.1, 100.) * 64.).floor() / 64.;

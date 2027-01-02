@@ -1,5 +1,6 @@
 //! `tune`: a person tries out values in the window, and an agent reads what came of it.
 mod lift;
+pub(crate) use lift::texts;
 
 use crate::launch::{self, Start};
 use crate::out::Context;

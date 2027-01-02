@@ -12,6 +12,8 @@ pub(crate) struct Area {
     pub inset: [f32; 4],
     /// Device pixels per logical pixel. Edges are rounded to device pixels.
     pub scale: f32,
+    /// Place controls and text from the right edge.
+    pub rtl: bool,
 }
 
 /// One child in the direction of its container.
@@ -422,12 +424,18 @@ impl Solver {
             children!(nodes, i, c, {
                 nodes[c].clip = inside;
                 if !flows(&nodes[c]) {
-                    place_floating(nodes, i, c);
+                    place_floating(nodes, i, c, area.rtl);
                     if nodes[c].is(is::LAYER) {
                         nodes[c].clip = nodes[nodes[c].home as usize].rect();
                     } else if let Place::At(view) = nodes[c].layout.place {
                         nodes[c].clip = view;
                     }
+                } else if area.rtl && nodes[i].role != crate::Role::Radial {
+                    // Reflect the unrounded coordinates inside this parent. Keep the physical
+                    // safe area of the window or a split view on its own side.
+                    let safe =
+                        if i == 0 || matches!(layout.place, Place::At(_)) { layout.pad[0] - layout.pad[2] } else { 0. };
+                    nodes[c].position[0] = 2. * at[0] + size[0] + safe - nodes[c].position[0] - nodes[c].size[0];
                 }
             });
         }
@@ -562,12 +570,21 @@ fn floating(nodes: &[Node], parent: usize, child: usize, axis: usize) -> f32 {
     limit(node, axis, size)
 }
 
-fn place_floating(nodes: &mut [Node], parent: usize, child: usize) {
+fn place_floating(nodes: &mut [Node], parent: usize, child: usize, rtl: bool) {
     let room = room_for(nodes, parent, child);
     let layout = nodes[child].layout;
     let size = nodes[child].size;
     let anchored = |anchor: Anchor| -> [f32; 2] {
-        let part = anchor.part();
+        let mut part = anchor.part();
+        // Locations directly over game art are in physical coordinates.
+        if rtl
+            && !matches!(
+                nodes[child].look,
+                crate::node::Look::Canvas(_) | crate::node::Look::Skin(crate::node::Skin::Bare)
+            )
+        {
+            part[0] = 1. - part[0];
+        }
         std::array::from_fn(|axis| {
             // An offset leads away from the edge that the anchor names.
             let offset = if part[axis] == 1. { -layout.offset[axis] } else { layout.offset[axis] };
@@ -591,7 +608,8 @@ fn place_floating(nodes: &mut [Node], parent: usize, child: usize) {
             let below = target.end().y + gap;
             let above = target.position.y - gap - size[1];
             let y = if below + size[1] > end.y && above >= room.position.y { above } else { below };
-            let x = target.position.x + (target.size.x - size[0]) * part(layout.align_self.unwrap_or_default());
+            let x = target.position.x
+                + (target.size.x - size[0]) * part(layout.align_self.unwrap_or_default().for_text(rtl));
             [into(x, 0), into(y, 1)]
         }
     };
@@ -618,7 +636,7 @@ mod tests {
     }
     use crate::node::Layout;
     fn solve(nodes: &mut [Node], width: f32, height: f32) -> Vec<[f32; 4]> {
-        let area = Area { size: [width, height], inset: [0.; 4], scale: 1. };
+        let area = Area { size: [width, height], inset: [0.; 4], scale: 1., rtl: false };
         Solver::default().solve(nodes, area, |_, _, _| None);
         nodes.iter().map(|n| [n.position[0], n.position[1], n.size[0], n.size[1]]).collect()
     }
@@ -697,7 +715,7 @@ mod tests {
             .chain([52., 51., 33.].map(|wide| (1, Layout::default(), [wide, 20.])))
             .collect();
         let mut nodes = tree(&list);
-        let area = Area { size: [400., 20.], inset: [0.; 4], scale: 1.5 };
+        let area = Area { size: [400., 20.], inset: [0.; 4], scale: 1.5, rtl: false };
         let mut solver = Solver::default();
         solver.solve(&mut nodes, area, |_, _, _| None);
         let wide = |nodes: &[Node]| nodes.iter().map(|node| node.rect()).collect::<Vec<_>>();
@@ -727,7 +745,7 @@ mod tests {
         let menu = Layout { place: Place::Beside(1), offset: Vec2::new(0., 2.), ..Layout::default() };
         let root = Layout { pad: [8.; 4], ..Layout::default() };
         let mut nodes = tree(&[(0, root, [0.; 2]), (1, corner, [20., 10.]), (1, menu, [5., 30.])]);
-        let area = Area { size: [200., 100.], inset: [8., 8., 8., 8.], scale: 1. };
+        let area = Area { size: [200., 100.], inset: [8., 8., 8., 8.], scale: 1., rtl: false };
         Solver::default().solve(&mut nodes, area, |_, _, _| None);
         assert_eq!(nodes[1].position, [200. - 8. - 20. - 3., 100. - 8. - 10. - 4.]);
         assert_eq!(nodes[2].position, [169., 78. - 2. - 30.], "above, because there is no room below");
@@ -738,7 +756,7 @@ mod tests {
     fn edges_are_whole_device_pixels_without_gaps() {
         let thirds = sized(Length::Grow(1.), Length::Px(10.));
         let mut nodes = tree(&[(0, row(), [0.; 2]), (1, thirds, [0.; 2]), (1, thirds, [0.; 2]), (1, thirds, [0.; 2])]);
-        let area = Area { size: [100., 10.], inset: [0.; 4], scale: 1.5 };
+        let area = Area { size: [100., 10.], inset: [0.; 4], scale: 1.5, rtl: false };
         Solver::default().solve(&mut nodes, area, |_, _, _| None);
         for pair in nodes[1..].windows(2) {
             assert_eq!(pair[0].position[0] + pair[0].size[0], pair[1].position[0]);

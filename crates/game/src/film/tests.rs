@@ -35,8 +35,8 @@ impl Game for Court {
         self.open = step.commands.last().copied().unwrap_or(self.open);
         self.ticks += 1;
         if self.ticks == 81 || (82..=85).contains(&self.ticks) {
-            let (label, line) = if self.ticks == 81 { ("knock", "Who is there?") } else { ("answer", "A friend.") };
-            step.told.scene_caption = Some((label.into(), line.into()));
+            let (label, line) = if self.ticks == 81 { ("knock", "$question") } else { ("answer", "A friend.") };
+            step.told.scene_caption = Some((label.into(), String::new(), line.into()));
             step.told.scene_dark = self.ticks > 83;
         }
         let part = (self.ticks as f32 - 10.).clamp(0., 20.) / 20.;
@@ -244,6 +244,9 @@ fn beats_survive_a_still_picture_and_the_gap_between_samples() {
     for _ in 0..80 {
         host.step();
     }
+    static EN: crate::Tuning<crate::Messages> = crate::Tuning::new("en.toml", "question = 'Who is there?'");
+    static TEXTS: crate::Languages = crate::Languages::new(&[("en", &EN)]);
+    TEXTS.register(&mut host.session.settings);
     let path = root.path().join("beats.png");
     host.film_verb(&json!({"start":true, "ticks":60, "frames":2})).unwrap();
     for _ in 0..5 {
@@ -264,4 +267,16 @@ fn changes_fill_the_remaining_places_and_beats_have_a_limit() {
     assert_eq!(with_beats(vec![1, 4], vec![0, 1, 4, 5, 7], 4), [0, 1, 4, 7]);
     assert_eq!(with_beats(vec![1, 4], vec![0], 2), [1, 4]);
     assert_eq!(with_beats(vec![1, 3, 4, 7, 9], vec![0], 3), [1, 4, 9]);
+}
+
+#[test]
+fn the_time_and_label_read_left_to_right_in_an_arabic_film() {
+    let (_root, mut host) = host(None);
+    let fonts = host.composer.fonts().unwrap();
+    let cell = Pixels { width: 320, height: 1, rgba: vec![0; 1280] };
+    let cells = [(cell, "+12.03 s  reply".to_string(), String::new())];
+    let latin = together(&cells, 1, LABEL, fonts).unwrap();
+    fonts.set_language("ar");
+    let arabic = together(&cells, 1, LABEL, fonts).unwrap();
+    assert!(latin.rgba == arabic.rgba);
 }

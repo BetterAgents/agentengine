@@ -41,6 +41,51 @@ pub(crate) enum Op {
 pub(crate) struct Row {
     /// Byte offsets where the cursor can stand, and how far they are from the left.
     pub stops: Vec<(u32, f32)>,
+    /// Leading and trailing edges per grapheme, in logical order, relative to left.
+    /// Empty for ordinary left-to-right rows.
+    pub spans: Vec<(f32, f32)>,
+    /// Wrapped lines keep the paragraph's visual runs for drawing.
+    pub runs: Vec<(std::ops::Range<usize>, f32, bool)>,
+    pub left: f32,
+    pub width: f32,
+}
+
+impl Row {
+    /// A single logical selection may cover several disjoint pieces of a mixed line.
+    pub fn selection(&self, range: std::ops::Range<usize>) -> Vec<(f32, f32)> {
+        let mut parts: Vec<_> = self
+            .spans
+            .iter()
+            .zip(&self.stops)
+            .filter(|(_, (at, _))| range.contains(&(*at as usize)))
+            .map(|(&(a, b), _)| (self.left + a.min(b), self.left + a.max(b)))
+            .collect();
+        parts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut joined: Vec<(f32, f32)> = Vec::new();
+        for (a, b) in parts {
+            if let Some(last) = joined.last_mut()
+                && a <= last.1 + 0.01
+            {
+                last.1 = last.1.max(b);
+            } else {
+                joined.push((a, b));
+            }
+        }
+        joined
+    }
+
+    fn visual(&self, at: usize, right: bool) -> Option<usize> {
+        if self.spans.is_empty() {
+            return None;
+        }
+        let here = self.stops.iter().find(|(byte, _)| *byte as usize == at)?;
+        let order = |a: &(u32, f32), b: &(u32, f32)| {
+            let order = a.1.total_cmp(&b.1).then(a.0.cmp(&b.0));
+            if right { order } else { order.reverse() }
+        };
+        let next = self.stops.iter().filter(|s| order(s, here).is_gt()).min_by(|a, b| order(a, b));
+        next.map(|(byte, _)| *byte as usize)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -138,10 +183,21 @@ impl Edit {
             Op::Move(step, select) => {
                 // Without Shift the cursor first goes to the end of the selection.
                 let selected = self.selection();
-                self.cursor = match step {
-                    Step::Left if !select && !selected.is_empty() => selected.start,
-                    Step::Right if !select && !selected.is_empty() => selected.end,
-                    step => self.target(text, step),
+                let horizontal = matches!(step, Step::Left | Step::Right);
+                let right = step == Step::Right;
+                self.cursor = if horizontal && !select && !selected.is_empty() {
+                    let (a, b) = (self.place(selected.start), self.place(selected.end));
+                    if right != (a.y == b.y && a.x > b.x) { selected.end } else { selected.start }
+                } else if horizontal && let Some(row) = self.rows.get(self.row()).filter(|row| !row.spans.is_empty()) {
+                    if let Some(to) = row.visual(self.cursor, right) {
+                        text.floor_char_boundary(to.min(text.len()))
+                    } else {
+                        // Crossing a line break follows the reading direction.
+                        let backwards = row.stops.first().zip(row.stops.last()).is_some_and(|(a, b)| a.1 > b.1);
+                        if right != backwards { following(text, self.cursor) } else { previous(text, self.cursor) }
+                    }
+                } else {
+                    self.target(text, step)
                 };
                 if !select {
                     self.anchor = self.cursor;
@@ -349,7 +405,10 @@ mod tests {
 
     #[test]
     fn moving_through_lines_keeps_the_column() {
-        let row = |from: u32, count: u32| Row { stops: (0..=count).map(|i| (from + i, i as f32 * 10.)).collect() };
+        let row = |from: u32, count: u32| Row {
+            stops: (0..=count).map(|i| (from + i, i as f32 * 10.)).collect(),
+            ..Row::default()
+        };
         // "abcd\nx\nabcd"
         let mut text = "abcd\nx\nabcd".to_owned();
         let mut edit = Edit {

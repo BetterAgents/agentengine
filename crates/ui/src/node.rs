@@ -41,6 +41,16 @@ pub enum Align {
     /// As wide or high as there is room.
     Stretch,
 }
+impl Align {
+    /// Which physical edge starts a line of text.
+    pub(crate) fn for_text(self, rtl: bool) -> Self {
+        match (self, rtl) {
+            (Self::Start | Self::Stretch, true) => Self::End,
+            (Self::End, true) => Self::Start,
+            _ => self,
+        }
+    }
+}
 
 /// Where the children are along the direction of their container.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]

@@ -611,7 +611,7 @@ impl Ui {
             }
             Grab::Bar(_, held) => {
                 let node = &self.scene.nodes[i];
-                let (track, bar) = bar_of(node);
+                let (track, bar) = bar_of(node, self.area.rtl);
                 let free = (track.size.y - bar.size.y).max(1.);
                 let part = ((at.y - held - track.position.y) / free).clamp(0., 1.);
                 let offset = part * (node.content[1] - node.size[1]).max(0.);
@@ -643,6 +643,7 @@ impl Ui {
         // The knob is as wide as this, and its middle is what counts.
         let inset = crate::paint::KNOB;
         let part = (at.x - track.position.x - inset) / (track.size.x - inset * 2.).max(1.);
+        let part = if self.area.rtl { 1. - part } else { part };
         self.tell(id, Told::Slide(part.clamp(0., 1.)));
     }
 
@@ -669,8 +670,9 @@ impl Ui {
             node.scrolls(1) && node.visible().has_point(at)
         })?;
         let node = &self.scene.nodes[found];
-        let (_, bar) = bar_of(node);
-        let on_bar = at.x >= node.rect().end().x - BAR;
+        let (_, bar) = bar_of(node, self.area.rtl);
+        let on_bar =
+            if self.area.rtl { at.x <= node.rect().position.x + BAR } else { at.x >= node.rect().end().x - BAR };
         let inside = |mut i: usize| loop {
             if i == found {
                 return true;
@@ -696,8 +698,9 @@ impl Ui {
                 if !scrolls[axis] || lines[axis] == 0. {
                     continue;
                 }
+                let by = if axis == 0 && self.area.rtl { -lines[axis] } else { lines[axis] };
                 let memory = self.recall(id);
-                let target = (memory.target[axis] - lines[axis] * LINE).clamp(0., most);
+                let target = (memory.target[axis] - by * LINE).clamp(0., most);
                 if (target - memory.target[axis]).abs() > 0.01 {
                     memory.target[axis] = target;
                     return;
@@ -811,7 +814,7 @@ impl Ui {
             }
             Pad::LeftShoulder | Pad::RightShoulder => {
                 self.use_device(Device::Gamepad);
-                self.turn_tab(button == Pad::RightShoulder);
+                self.turn_tab((button == Pad::RightShoulder) != self.area.rtl);
             }
             _ => {}
         }
@@ -955,10 +958,10 @@ impl Ui {
 }
 
 /// The track of a scroll bar and the bar itself.
-pub(crate) fn bar_of(node: &Node) -> (Rect2, Rect2) {
+pub(crate) fn bar_of(node: &Node, rtl: bool) -> (Rect2, Rect2) {
     let rect = node.rect();
     let track = Rect2 {
-        position: Vec2::new(rect.end().x - 7., rect.position.y + 2.),
+        position: Vec2::new(if rtl { rect.position.x + 2. } else { rect.end().x - 7. }, rect.position.y + 2.),
         size: Vec2::new(5., (rect.size.y - 4.).max(1.)),
     };
     let most = (node.content[1] - node.size[1]).max(0.001);

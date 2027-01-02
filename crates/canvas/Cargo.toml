@@ -17,7 +17,9 @@ bytemuck.workspace = true
 agentengine-freetype.workspace = true
 harfbuzz_rs.workspace = true
 harfrust.workspace = true
+icu_properties = "2"
 skrifa.workspace = true
+unicode-bidi = "0.3.18"
 unicode-linebreak.workspace = true
 
 [dev-dependencies]

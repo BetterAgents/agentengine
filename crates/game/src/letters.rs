@@ -74,7 +74,7 @@ const WRONG: [(&str, &str); 19] = [
 ];
 
 /// All names of a language that count, from `zh-tw` over `zh-hant` to `zh`, and the one for shapes and for the system.
-fn spoken(language: &str) -> Result<(Vec<String>, String)> {
+pub(crate) fn spoken(language: &str) -> Result<(Vec<String>, String)> {
     // As much as a standard asks everybody to take. A name can come from a save.
     if language.len() > 35 {
         let begin: String = language.chars().take(12).collect();

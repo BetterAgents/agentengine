@@ -103,6 +103,49 @@ fn lines_from_right_to_left_keep_their_order() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn bidi_arabic_joins_across_letters_and_keeps_latin_and_digits_in_order() -> Result<()> {
+    let mut fonts = Fonts::new()?;
+    let latin = fonts.add(INTER.into(), 0)?;
+    // The font has no Arabic rules. Give it beh and its four Unicode presentation
+    // forms (isolated, final, initial, medial) so both shapers can choose the forms.
+    let bytes = with(&[(b"cmap", cmap(&[[0x628, 0x628, 20], [0xfe8f, 0xfe92, 21]]))]);
+    let trusted = fonts.add(bytes.clone().into(), 0)?;
+    let safe = fonts.add_untrusted(&bytes, 0)?;
+    // Compare with standalone punctuation before setting the RTL language. Inter
+    // substitutes different parentheses beside uppercase Latin letters.
+    let open = fonts.shape(latin, "(", 16)?[0].id;
+    for font in [trusted, safe] {
+        fonts.set_language("ar-EG");
+        assert!(fonts.rtl());
+        fonts.fall_back(latin, &[font])?;
+        let text = "ببب ABC 123 ببب";
+        let glyphs = fonts.shape(latin, text, 16)?;
+        let visual: String = glyphs.iter().map(|g| text[g.cluster..].chars().next().unwrap()).collect();
+        assert_eq!(visual, "ببب ABC 123 ببب");
+        assert_eq!(glyphs[0].cluster, text.len() - 2);
+        let forms: Vec<_> = glyphs.iter().filter(|g| g.font == font).map(|g| (g.id, g.rtl)).collect();
+        assert_eq!(forms, [(22, true), (24, true), (23, true)].repeat(2));
+        assert!(glyphs[4..11].iter().all(|g| !g.rtl));
+        let text = "ب 123 بب";
+        let glyphs = fonts.shape(latin, text, 16)?;
+        let visual: String = glyphs.iter().map(|g| text[g.cluster..].chars().next().unwrap()).collect();
+        assert_eq!(visual, "بب 123 ب");
+        assert_eq!(fonts.line_breaks(latin, text, 100., 16, 0)?[0].bytes, 0..text.len());
+        // Latin stays left to right inside matched punctuation, which mirrors exactly once.
+        let glyphs = fonts.shape(latin, "ب (AB) بب", 16)?;
+        assert_eq!((glyphs[3].cluster, glyphs[3].id), (6, open));
+        assert_eq!((glyphs[4].cluster, glyphs[5].cluster), (4, 5));
+        fonts.set_language("ar-Latn");
+        assert!(!fonts.rtl());
+        assert_eq!(fonts.shape(latin, "ABC بب", 16)?[0].cluster, 0);
+        fonts.set_language("az-Arab");
+        assert!(fonts.rtl());
+        assert_eq!(fonts.shape(latin, "ABC بب", 16)?[0].cluster, 6);
+    }
+    Ok(())
+}
+
 /// A font with CFF outlines, in which A is a square from (100, 0) to (600, 500) of 1000.
 fn postscript() -> Vec<u8> {
     let index = |items: &[&[u8]]| {
@@ -473,6 +516,11 @@ fn a_font_whose_rules_took_too_long_gets_plain_letters_from_then_on() -> Result<
             f.shape(font, &format!("{i} BAB").repeat(20), 16)?;
         }
         assert_eq!(f.shape(font, "BB", 16)?[0].id as usize == a, stays, "{times}");
+        // A plain font must mirror the parentheses just as the shaper did.
+        let brackets: Vec<_> = f.shape(plain, "()", 16)?.iter().map(|g| g.id).collect();
+        let mixed = f.shape(font, "(نور)", 16)?;
+        assert_eq!((mixed[0].cluster, mixed.last().unwrap().cluster), (7, 0));
+        assert_eq!([mixed[0].id, mixed.last().unwrap().id], brackets.as_slice(), "{times}");
     }
     Ok(())
 }

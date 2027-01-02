@@ -1,16 +1,16 @@
 //! Drawing. All that depends on hover, press, focus and time is decided here, after the layout, so a picture never
 //! lags behind it.
 use crate::{
-    edit::{Edit, Row},
+    edit::Edit,
     icon::Icon,
     input::Device,
     layout::Area,
     node::*,
     route::{BAR, bar_of},
     seats::Seat,
-    text::{Measure, draw, hash},
+    text::{Measure, directional_row, draw, draw_span, hash},
     theme::{Plate, Theme, Tone},
-    ui::{Carry, KEY_PAD, Memory, Press, Scene, Ui, flow_runs},
+    ui::{Carry, KEY_PAD, Memory, Placed, Press, Scene, Ui, flow_runs},
     widgets::ring_of,
 };
 use agentengine_canvas::{Canvas, Draw, Fonts, Image, StyleBox};
@@ -459,16 +459,21 @@ impl Painter<'_> {
                 draw(self.canvas, style.font, style.size, at, shown, color, style.strong, style.edge);
             }
             Look::Paragraph(text, style) => {
+                let bytes = text;
                 let text = scene.read(text);
                 let color = tone_of(theme, style, *ink);
                 *ink = color;
+                if self.fonts.rtl() || agentengine_canvas::has_rtl(text) {
+                    let part = Piece { text: bytes.clone(), ink: *style, key: false, sway: Sway::Still };
+                    return self.rich(rect, &[part], style.align, f32::INFINITY, color);
+                }
                 let lines = self.measure.lines(self.fonts, style.font, style.size, text, rect.size.x.max(2.))?;
                 let [up, down] = self.measure.metrics(self.fonts, style.font, style.size)?;
                 for (row, (bytes, width)) in lines.iter().enumerate() {
                     let line = text[bytes.start as usize..bytes.end as usize].trim_end();
                     let y = self.snap(row as f32 * (up + down) * theme.text.line_height) + up;
                     let free = rect.size.x - width;
-                    let x = match style.align {
+                    let x = match style.align.for_text(self.fonts.rtl()) {
                         Align::Center => self.snap(free * 0.5),
                         Align::End => self.snap(free),
                         _ => 0.,
@@ -507,7 +512,7 @@ impl Painter<'_> {
                 self.pictured(&pictures.switch, rect, state, WHITE);
                 self.pictured(&pictures.switched, rect, state, alpha(WHITE, on));
                 let half = self.natural(&pictures.knob) * 0.5;
-                let x = half.x + on * (rect.size.x - 2. * half.x);
+                let x = half.x + self.side(on) * (rect.size.x - 2. * half.x);
                 self.knob(rect.position + Vec2::new(x, rect.size.y * 0.5), state);
             }
             Look::Tick(_) if self.shows(&theme.pictures.tick) => {
@@ -524,7 +529,7 @@ impl Painter<'_> {
                 let edge = mix(mix(colors.line, colors.text, 0.25 + state.hover * 0.3), colors.accent, on);
                 self.plate(rect, base, edge, 1.5, rect.size.y * 0.5);
                 let radius = rect.size.y * 0.5 - 5. + state.press;
-                let x = radius + 5. + on * (rect.size.x - 2. * (radius + 5.));
+                let x = radius + 5. + self.side(on) * (rect.size.x - 2. * (radius + 5.));
                 let center = rect.position + Vec2::new(x, rect.size.y * 0.5);
                 self.canvas.draw_circle(center, radius, mix(colors.muted, colors.on_accent, on), true, -1., true);
             }
@@ -567,7 +572,7 @@ impl Painter<'_> {
         (v * self.area.scale).round() / self.area.scale
     }
     fn aligned(&mut self, style: &Ink, text: &str, width: f32) -> Result<f32> {
-        if matches!(style.align, Align::Start | Align::Stretch) {
+        if matches!(style.align.for_text(self.fonts.rtl()), Align::Start | Align::Stretch) {
             return Ok(0.);
         }
         let free = width - self.measure.width(self.fonts, style.font, style.size, text)?;
@@ -914,6 +919,10 @@ impl Painter<'_> {
         }
     }
 
+    fn side(&self, part: f32) -> f32 {
+        if self.area.rtl { 1. - part } else { part }
+    }
+
     fn track(&mut self, rect: Rect2, part: f32, mark: Option<f32>, color: Color, state: State) {
         let c = &self.theme.colors;
         let y = rect.position.y + rect.size.y * 0.5;
@@ -922,17 +931,19 @@ impl Painter<'_> {
             let line =
                 Rect2 { position: Vec2::new(rect.position.x, self.snap(y - 6.)), size: Vec2::new(rect.size.x, 12.) };
             self.well(line, (KNOB + length * part) / rect.size.x.max(1.), color);
-            self.knob(Vec2::new(from + length * part, y), state);
+            self.knob(Vec2::new(from + length * self.side(part), y), state);
             return;
         }
         let line = Rect2 { position: Vec2::new(from - 3., y - 3.), size: Vec2::new(length + 6., 6.) };
         self.plate(line, c.sunken, mix(c.line, c.text, 0.15), 1., 3.);
-        let x = self.snap(from + length * part);
+        let x = self.snap(from + length * self.side(part));
         if part > 0. {
-            self.plate(Rect2 { size: Vec2::new(x - line.position.x, 6.), ..line }, color, CLEAR, 0., 3.);
+            let (start, width) =
+                if self.area.rtl { (x, line.end().x - x) } else { (line.position.x, x - line.position.x) };
+            self.plate(Rect2::new(Vec2::new(start, line.position.y), Vec2::new(width, 6.)), color, CLEAR, 0., 3.);
         }
         if let Some(mark) = mark {
-            let at = self.snap(from + length * mark.clamp(0., 1.));
+            let at = self.snap(from + length * self.side(mark.clamp(0., 1.)));
             let size = Vec2::new(2., 12.);
             self.plate(Rect2 { position: Vec2::new(at - 1., y - 6.), size }, alpha(c.text, 0.75), CLEAR, 0., 1.);
         }
@@ -951,6 +962,13 @@ impl Painter<'_> {
         self.pictured(&self.theme.pictures.track, rect, State::NONE, WHITE);
         self.filled(rect, part, color);
     }
+    fn fill_area(&self, inner: Rect2, width: f32) -> Rect2 {
+        let mut part = Rect2 { size: Vec2::new(width, inner.size.y), ..inner };
+        if self.area.rtl {
+            part.position.x = inner.end().x - width;
+        }
+        part
+    }
     fn filled(&mut self, rect: Rect2, part: f32, color: Color) {
         let mut plate = self.theme.pictures.fill;
         let scale = 1. / self.theme.pictures.density.max(0.01);
@@ -963,7 +981,7 @@ impl Painter<'_> {
         plate.out = [0.; 4];
         let width = inner.size.x * part;
         if width >= 1. {
-            self.pictured(&plate, Rect2 { size: Vec2::new(width, inner.size.y), ..inner }, State::NONE, color);
+            self.pictured(&plate, self.fill_area(inner, width), State::NONE, color);
         }
     }
 
@@ -984,7 +1002,7 @@ impl Painter<'_> {
         let mut fill = |part: f32, color: Color| -> Option<Rect2> {
             let width = inner.size.x * part;
             (width >= 1.).then(|| {
-                let part = Rect2 { size: Vec2::new(width, inner.size.y), ..inner };
+                let part = self.fill_area(inner, width);
                 self.plate(part, color, CLEAR, 0., radius - 1.);
                 part
             })
@@ -1008,20 +1026,13 @@ impl Painter<'_> {
             rise = rise.max(metrics[0]);
             heights.push(metrics);
         }
-        let mut words: Vec<(usize, Range<u32>, Vec2)> = Vec::new();
-        flow_runs(
-            measure,
-            self.fonts,
-            &scene.text,
-            runs,
-            rect.size.x,
-            theme.text.line_height,
-            align,
-            &mut |run, bytes, at| words.push((run, bytes, at)),
-        )?;
+        let mut words = Vec::new();
+        flow_runs(measure, self.fonts, &scene.text, runs, rect.size.x, theme.text.line_height, align, &mut |word| {
+            words.push(word)
+        })?;
         let c = &theme.colors;
         let mut letter = 0;
-        for (which, bytes, at) in words {
+        for Placed { run: which, bytes, at, rtl } in words {
             let run = &runs[which];
             let text = scene.read(&bytes);
             let first = letter as f32;
@@ -1052,9 +1063,50 @@ impl Painter<'_> {
                 color = if contrast(c.text, c.raised) < 4.5 { readable(theme, c.raised) } else { c.text };
             }
             let Ink { font, size, strong, edge, .. } = run.ink;
-            let text = text.trim_end();
-            if run.sway == Sway::Still && letter as f32 <= shown {
-                draw(canvas, font, size, at, text, color, strong, edge);
+            let text = if rtl.is_some() { text } else { text.trim_end() };
+            if run.sway == Sway::Still && letter as f32 <= shown && bytes.end <= run.text.end {
+                draw_span(canvas, font, size, at, text, color, strong, edge, rtl);
+                continue;
+            }
+            if rtl.is_some() || self.fonts.rtl() || agentengine_canvas::has_rtl(text) {
+                // Draw the original joined shape through each style's visible region.
+                let line = match rtl {
+                    Some(direction) => {
+                        directional_row(text, self.fonts.shape_run(font, text, size, direction)?, direction)
+                    }
+                    None => measure.row(self.fonts, font, size, text, 0, 0., None)?,
+                };
+                let end = text.char_indices().nth((shown - first).ceil() as usize).map_or(text.len(), |p| p.0);
+                for span in runs[which..].iter().take_while(|r| r.text.start < bytes.end) {
+                    let start = span.text.start.saturating_sub(bytes.start) as usize;
+                    let stop = end.min((span.text.end - bytes.start) as usize);
+                    let color = if span.key { color } else { tone_of(theme, &span.ink, ink) };
+                    let mut draw_part = |left, right, movement: Vec2, color| {
+                        let part = Rect2::new(
+                            Vec2::new(at.x + left, rect.position.y) + movement + self.shift,
+                            Vec2::new(right - left, rect.size.y),
+                        );
+                        canvas.clip(Some(self.clip.map_or(part, |before| before.intersection(part))));
+                        draw_span(canvas, font, size, at + movement, text, color, span.ink.strong, span.ink.edge, rtl);
+                    };
+                    if span.sway == Sway::Still {
+                        for (left, right) in line.selection(start..stop) {
+                            draw_part(left, right, Vec2::ZERO, color);
+                        }
+                    } else {
+                        // The phase follows reading order. Move each visible grapheme
+                        // with its marks, retaining the contextual form of the whole word.
+                        let begin = line.stops.partition_point(|&(byte, _)| (byte as usize) < start);
+                        let end = line.stops.partition_point(|&(byte, _)| (byte as usize) < stop);
+                        for i in begin..end {
+                            let (a, b) = line.spans[i];
+                            let number = first + i as f32;
+                            let movement = sway(span.sway, *now, number, f32::from(size));
+                            draw_part(a.min(b), a.max(b), movement, color);
+                        }
+                    }
+                }
+                canvas.clip(self.clip);
                 continue;
             }
             // Letter by letter: some are not there yet, or each goes its own way.
@@ -1089,24 +1141,47 @@ impl Painter<'_> {
         let rect = node.rect();
         let [up, down] = self.measure.metrics(self.fonts, style.font, style.size)?;
         let height = if multiline { ((up + down) * self.theme.text.line_height).round() } else { up + down };
-        let made_of = hash(u64::from(rect.size.x.to_bits()) ^ u64::from(style.size) << 40, text.as_bytes());
+        let made_of = hash(
+            self.fonts.edition() ^ u64::from(rect.size.x.to_bits()) ^ u64::from(style.size) << 40,
+            text.as_bytes(),
+        );
         if edit.made_of != made_of || edit.rows.is_empty() {
             edit.rows.clear();
             if multiline {
+                let paragraph =
+                    (self.fonts.rtl() || agentengine_canvas::has_rtl(text)).then(|| self.fonts.directions(text));
+                let mut base = false;
                 for (bytes, _) in
                     self.measure.lines(self.fonts, style.font, style.size, text, rect.size.x.max(2.))?.iter()
                 {
+                    if paragraph.is_some() && (bytes.start == 0 || text[..bytes.start as usize].ends_with('\n')) {
+                        base = self.fonts.paragraph_rtl(text[bytes.start as usize..].split('\n').next().unwrap_or(""));
+                    }
                     // Spaces at the end of a line belong to it, but the cursor stays before them.
                     let line = text[bytes.start as usize..bytes.end as usize].trim_end_matches('\n');
-                    let mut stops = self.measure.stops(self.fonts, style.font, style.size, line)?;
-                    stops.iter_mut().for_each(|(at, _)| *at += bytes.start);
-                    edit.rows.push(Row { stops });
+                    edit.rows.push(self.measure.row(
+                        self.fonts,
+                        style.font,
+                        style.size,
+                        line,
+                        bytes.start,
+                        rect.size.x,
+                        paragraph.as_ref().map(|p| (p, base)),
+                    )?);
                 }
                 if text.is_empty() || text.ends_with('\n') {
-                    edit.rows.push(Row { stops: vec![(text.len() as u32, 0.)] });
+                    edit.rows.push(self.measure.row(
+                        self.fonts,
+                        style.font,
+                        style.size,
+                        "",
+                        text.len() as u32,
+                        rect.size.x,
+                        None,
+                    )?);
                 }
             } else {
-                edit.rows.push(Row { stops: self.measure.stops(self.fonts, style.font, style.size, text)? });
+                edit.rows.push(self.measure.row(self.fonts, style.font, style.size, text, 0, rect.size.x, None)?);
             }
             edit.made_of = made_of;
         }
@@ -1114,7 +1189,7 @@ impl Painter<'_> {
         let cursor = edit.place(edit.cursor + edit.compose.len());
         // Scroll so that the cursor stays inside.
         let extent = [
-            edit.rows.iter().filter_map(|row| row.stops.last()).fold(0., |most: f32, stop| most.max(stop.1)) + 2.,
+            edit.rows.iter().fold(0., |most: f32, row| most.max(row.left + row.width)) + 2.,
             edit.rows.len() as f32 * height,
         ];
         let at = [cursor.x, cursor.y];
@@ -1130,11 +1205,12 @@ impl Painter<'_> {
             rect.position + Vec2::new(0., middle) - Vec2::new(self.snap(edit.scroll.x), self.snap(edit.scroll.y));
         self.set_clip(Some(grown(rect, 1.).intersection(node.clip)));
         if text.is_empty() {
+            let x = if self.fonts.rtl() { self.aligned(&style, hint, rect.size.x)? } else { 0. };
             draw(
                 self.canvas,
                 style.font,
                 style.size,
-                origin + Vec2::new(0., up),
+                origin + Vec2::new(x, up),
                 hint,
                 alpha(c.muted, 0.8),
                 false,
@@ -1150,7 +1226,12 @@ impl Painter<'_> {
             }
             let (Some((from, _)), Some((to, end))) = (line.stops.first(), line.stops.last()) else { continue };
             let (from, to) = (*from as usize, *to as usize);
-            if !selection.is_empty() && selection.start <= to && selection.end >= from {
+            if !selection.is_empty() && !line.spans.is_empty() {
+                for (left, right) in line.selection(selection.clone()) {
+                    let part = Rect2::new(origin + Vec2::new(left, y), Vec2::new(right - left, height));
+                    self.canvas.draw_rect(part, alpha(c.accent, if focused { 0.38 } else { 0.2 }), true, -1., false);
+                }
+            } else if !selection.is_empty() && selection.start <= to && selection.end >= from {
                 let x =
                     |at: usize| line.stops.iter().rev().find(|stop| stop.0 as usize <= at).map_or(0., |stop| stop.1);
                 let left = x(selection.start.max(from));
@@ -1159,14 +1240,30 @@ impl Painter<'_> {
                     Rect2 { position: origin + Vec2::new(left, y), size: Vec2::new((right - left).max(0.), height) };
                 self.canvas.draw_rect(part, alpha(c.accent, if focused { 0.38 } else { 0.2 }), true, -1., false);
             }
-            let at = origin + Vec2::new(0., y + up);
-            draw(self.canvas, style.font, style.size, at, &text[from..to], c.text, style.strong, false);
+            let at = origin + Vec2::new(line.left, y + up);
+            if line.runs.is_empty() {
+                draw(self.canvas, style.font, style.size, at, &text[from..to], c.text, style.strong, false);
+            } else {
+                for (bytes, x, rtl) in &line.runs {
+                    draw_span(
+                        self.canvas,
+                        style.font,
+                        style.size,
+                        at + Vec2::new(*x, 0.),
+                        &text[bytes.clone()],
+                        c.text,
+                        style.strong,
+                        false,
+                        Some(*rtl),
+                    );
+                }
+            }
         }
         if !edit.compose.is_empty() {
             let start = edit.place(edit.cursor);
             let line = Rect2 {
-                position: origin + Vec2::new(start.x, start.y + up + 2.),
-                size: Vec2::new((cursor.x - start.x).max(1.), 1.),
+                position: origin + Vec2::new(start.x.min(cursor.x), start.y + up + 2.),
+                size: Vec2::new((cursor.x - start.x).abs().max(1.), 1.),
             };
             self.canvas.draw_rect(line, c.accent, true, -1., false);
         }
@@ -1223,7 +1320,7 @@ impl Painter<'_> {
     fn scroll_bar(&mut self, i: usize) {
         let node = &self.scene.nodes[i];
         self.set_clip(None);
-        let (track, bar) = bar_of(node);
+        let (track, bar) = bar_of(node, self.area.rtl);
         let c = &self.theme.colors;
         self.plate(track, alpha(c.text, 0.06), CLEAR, 0., 2.5);
         self.plate(bar, alpha(c.text, 0.34), CLEAR, 0., 2.5);

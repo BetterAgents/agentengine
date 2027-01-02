@@ -119,7 +119,7 @@ impl Ui {
             response.note(&told);
             let now = value.to_f64();
             let by = match told {
-                // The left arrow goes down, everything right of the middle and a key go up.
+                // The first arrow goes down, the other arrow and a key go up.
                 Told::Click(_) => {
                     let boxed = self
                         .old
@@ -127,7 +127,11 @@ impl Ui {
                         .and_then(|i| self.old.below(i).find(|k| self.old.nodes[*k].look == Look::Skin(Skin::Field)));
                     let middle = boxed.map(|k| self.old.nodes[k].rect().get_center().x);
                     let pointer = self.pointer.filter(|_| self.seat.device == crate::Device::Mouse);
-                    if pointer.zip(middle).is_some_and(|(at, middle)| at.x < middle) { -1. } else { 1. }
+                    if pointer.zip(middle).is_some_and(|(at, middle)| (at.x < middle) != self.area.rtl) {
+                        -1.
+                    } else {
+                        1.
+                    }
                 }
                 Told::Adjust(by) => f64::from(by),
                 Told::Set(to) => {
@@ -155,10 +159,11 @@ impl Ui {
             let tone = if live { Tone::Text } else { Tone::Color(faint) };
             ui.part(Look::Icon(icon, 18., tone), side, [18.; 2]);
         };
-        arrow(self, Icon::Left, now > min);
+        let (less, more) = if self.area.rtl { (Icon::Right, Icon::Left) } else { (Icon::Left, Icon::Right) };
+        arrow(self, less, now > min);
         let text = number_text(now, step, N::WHOLE) + self.scene.read(&next.unit);
         self.value_text(&text, 0., Align::Center);
-        arrow(self, Icon::Right, now < max);
+        arrow(self, more, now < max);
         self.end(field);
         self.end(index);
         response
