@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish = false
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 description = "Runs the test programs of this repository side by side"
 
