@@ -1367,10 +1367,17 @@ impl World {
             }
             flush(start, &mut rows);
         }
-        for (lamp_data, src) in self.lamps.iter_mut().zip(&batch.lamps) {
-            *lamp_data = lamp(src)
-        }
         self.upload(gpu);
+    }
+
+    pub fn move_lamps(&mut self, batch: &Batch) {
+        if self.lamps.len() != batch.lamps.len() {
+            self.lit.clear();
+            self.lit.extend(0..batch.lamps.len().min(LAMPS));
+            self.strength.clear();
+        }
+        self.lamps.clear();
+        self.lamps.extend(batch.lamps.iter().map(lamp));
     }
     pub fn motion(&self, graph: &mut agentengine_gpu::Graph) {
         if let Some(motion) = &self.motion {

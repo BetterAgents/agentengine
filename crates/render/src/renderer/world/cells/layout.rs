@@ -10,6 +10,7 @@ pub(super) struct Member {
     /// None outside cells. The door flag affects upload priority.
     door: Option<bool>,
     lamp: bool,
+    surface: bool,
 }
 
 #[derive(Default)]
@@ -49,7 +50,8 @@ impl Layout {
                 stable = None;
                 scene.cell(id).map(|c| c.door)
             };
-            members.push(Member { id, pose, revision, door, lamp });
+            let surface = !lamp && !matches!(node.content, Content::Group);
+            members.push(Member { id, pose, revision, door, lamp, surface });
         });
         if let Some(old) = stable.filter(|p| p.members.len() == members.len()) {
             return (Self { members, groups: old.groups.clone() }, untouched);
@@ -97,9 +99,23 @@ impl Layout {
 }
 
 impl Frame {
-    /// Scene order before filtering for an individual camera.
-    pub(in crate::renderer) fn members(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.layout.members.iter().map(|m| m.id)
+    /// A lamp can enter or leave without changing the order of any surfaces.
+    /// Check both scene order (ties in a blend) and membership within cells.
+    pub(in crate::renderer) fn same_surfaces(&self, next: &Self) -> bool {
+        fn cells(layout: &Layout) -> impl Iterator<Item = (&str, NodeId)> {
+            layout.groups.cells.iter().flat_map(move |(name, group)| {
+                group.iter().filter_map(move |&i| {
+                    let member = &layout.members[i];
+                    member.surface.then_some((name.as_ref(), member.id))
+                })
+            })
+        }
+        self.surfaces().eq(next.surfaces()) && cells(&self.layout).eq(cells(&next.layout))
+    }
+
+    /// Scene order without lamps, before filtering for an individual camera.
+    pub(in crate::renderer) fn surfaces(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.layout.members.iter().filter(|m| m.surface).map(|m| m.id)
     }
 
     pub(in crate::renderer) fn visit(
