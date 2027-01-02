@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 pub const FOLDER: &str = ".x";
 /// The folders in `.x` that commands and games make again, or that only tell what one of them did. What is not here,
 /// such as a new name, stays.
-const AGAIN: [&str; 20] = [
+const AGAIN: [&str; 21] = [
     "alone",
     "aside",
+    "ask",
     "assets",
     "bin",
     "critic",

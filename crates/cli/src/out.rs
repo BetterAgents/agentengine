@@ -29,6 +29,8 @@ pub struct Context {
     pub cancelled: Arc<AtomicBool>,
     /// The answer as text, when it is not printed at once.
     collected: Option<String>,
+    /// In MCP, the recent answers belong to this client, independently of any terminal session.
+    pub answers: Option<std::collections::VecDeque<(Instant, u64)>>,
     /// The pictures of this call.
     pub pictures: Vec<PathBuf>,
     /// Those that `shot` has taken, with what a sheet writes below them.
@@ -60,6 +62,7 @@ impl Context {
             works: false,
             cancelled: Arc::default(),
             collected: None,
+            answers: None,
             pictures: Vec::new(),
             shots: Vec::new(),
             unread: false,

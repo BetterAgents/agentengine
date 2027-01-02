@@ -72,7 +72,8 @@ pub fn serve(context: Context) -> Result<()> {
     let (calls, waiting) = channel::<Call>();
     let own = shared.clone();
     let worker = std::thread::spawn(move || {
-        Session { shared: own, game: context.game, started: Vec::new(), told: String::new() }.work(&waiting)
+        Session { shared: own, game: context.game, started: Vec::new(), told: String::new(), answers: VecDeque::new() }
+            .work(&waiting)
     });
     for line in std::io::stdin().lock().split(b'\n') {
         let Ok(line) = line else { break };
@@ -191,6 +192,7 @@ struct Session {
     started: Vec<(PathBuf, u32)>,
     /// The commands of the game that the client has seen.
     told: String,
+    answers: VecDeque<(std::time::Instant, u64)>,
 }
 
 impl Session {
@@ -241,6 +243,12 @@ impl Session {
             context.most = usize::MAX;
         }
         let (command, words) = command(name, args)?;
+        if command == "ask" {
+            context.answers = Some(std::mem::take(&mut self.answers));
+            let result = crate::calls::execute(context, &command, words);
+            self.answers = context.answers.take().unwrap_or_default();
+            return result;
+        }
         let before = context.folder.clone();
         let started = if command == "wait" && words.is_empty() {
             crate::calls::wait(context)?
@@ -610,6 +618,11 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
             words.extend(text("words").iter().flat_map(|words| words.split_whitespace()).map(Word::from));
             "kits".into()
         }
+        "ask" => {
+            option(&mut words, "--page", text("page"));
+            words.extend(text("words").map(|text| Word { text, quoted: true }));
+            "ask".into()
+        }
         "recipes" => {
             words.extend(text("words").iter().flat_map(|words| words.split_whitespace()).map(Word::from));
             "recipes".into()
@@ -863,6 +876,11 @@ fn tools(commands: &str) -> Value {
             "update": flag("Instead: bring the pieces of the game up to date with its engine"),
             "folder": folder,
         })),
+        tool("ask", "One short answer from code, recipes, pieces, pages and commands. Repeats give a pointer unless all.".into(), true, &[], json!({
+            "words": text("Step sound, double jump, or a question"),
+            "page": text("Instead, a linked engine page such as crates/render/Tone.md"),
+            "folder": folder,
+        })),
         tool("recipes", "How games do what they need, such as a locked door, a dash, a boss with phases or high scores: the lines for the scene and the code with their places, tested. The best answer comes whole.".into(), true, &[], json!({
             "words": text("A question or some words, also those of other engines, such as `coroutine` or `NavMeshAgent`; the name of one; `ten things` for the lines that most games need. Without it the names of all"),
             "folder": folder,
@@ -1084,6 +1102,8 @@ mod tests {
         assert_eq!(line("kits", json!({"update": true})), "add");
         assert_eq!(line("kits", json!({"update": true, "preview":true})), "add|--preview");
         assert_eq!(line("kits", json!({"add":["light/studio"],"patch":"dawn"})), "add|--patch|dawn|light/studio");
+        assert_eq!(line("ask", json!({"words":"Step sound"})), "ask|Step sound");
+        assert_eq!(line("ask", json!({"page":"docs/Interface.md"})), "ask|--page|docs/Interface.md");
         assert_eq!(line("recipes", json!({"words": "door key"})), "recipes|door|key");
         assert_eq!(
             line("watch", json!({"scene": "crypt", "seed": 3, "set": ["choice/hero=mage", "gold=5"]})),

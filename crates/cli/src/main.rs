@@ -80,6 +80,7 @@ impl From<agentengine_core::Fault> for Problem {
 
 /// Every documented command that is not a step of a script.
 const COMMANDS: &[&str] = &[
+    "ask", // Searches the rest of this list as well as the source.
     "new", "run", "restart", "do", "try", "check", "cook", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
     "hook", "help", "echo", "voice", "mod", "motions", "mouths",
@@ -224,6 +225,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             args.end()?;
             new::run(context, &name, &wish)
         }
+        "ask" => told::ask::run(context, &mut args),
         "kits" => {
             let sheet = args.flag("--sheet");
             let mut words: Vec<String> = args.rest()?.into_iter().map(|word| word.text).collect();

@@ -419,6 +419,9 @@ impl<'a> Player<'a> {
                 let answer = self.call(verb, json!({"about": about}))?;
                 let text = brief::told(self.context, show::anything(&answer.value), about, part)?;
                 let text = told::linked_for(self.context, about, text);
+                if part.is_some() && !self.context.json && text.len() < self.context.most {
+                    told::ask::remember(&self.game.root, &text.join("\n"));
+                }
                 Ok(Done {
                     tick: answer.tick,
                     value: answer.value,
