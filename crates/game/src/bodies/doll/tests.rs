@@ -843,6 +843,32 @@ fn following_a_falling_figure_leaves_other_actors_items_alone() {
     }
 }
 
+#[test]
+fn somebody_who_lies_there_does_not_stop_the_waves() {
+    let figures = single();
+    let depths = |lies: bool| {
+        let mut scene = Scene::new();
+        if lies {
+            sleeping(&mut scene, &figures);
+        }
+        let (lake, hero) = (scene.world.spawn("lake"), scene.world.spawn("hero"));
+        scene
+            .world
+            .with(lake, Transform::at(Vec3::new(60., 0., 0.)))
+            .with(lake, crate::Water { waves: Some(0.4), ..crate::Water::default() })
+            .with(hero, Transform::at(Vec3::new(60., -1.5, 0.)))
+            .with(hero, Character::default())
+            .with(hero, Collider { offset: Vec3::UP * 0.9, ..Collider::capsule(0.3, 1.8) })
+            .with(hero, crate::physics::Agile::default());
+        let depth = |tick| {
+            step(&mut scene.world, &mut scene.solver, &figures, false, tick);
+            scene.world.get::<crate::physics::Agile>(hero).unwrap().depth
+        };
+        (0..120).map(depth).collect::<Vec<_>>()
+    };
+    assert_eq!(depths(true), depths(false));
+}
+
 fn sleeping(scene: &mut Scene, figures: &animation::Library) -> (Entity, Entity) {
     let figure = scene.figure("move");
     scene.world.get_mut::<Character>(figure).unwrap().velocity = Vec3::ZERO;

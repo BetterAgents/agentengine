@@ -23,6 +23,7 @@ mod rig;
 mod skeleton;
 mod space;
 mod steps;
+mod traverse;
 pub mod twist;
 mod value;
 
@@ -42,6 +43,7 @@ pub use poses::Poses;
 pub use review::{Finding, Picture, Remedy, Review, review, review_text, solid};
 pub use rig::{Rig, Shown};
 pub use skeleton::{Bone, Local, Mask, Pose, Skeleton};
+pub use traverse::{Moment, Motion, Traversal};
 pub use value::{Amount, Beginning, Names, Parameter, Spot, Times};
 
 use agentengine_assets::{Model, read_gltf};

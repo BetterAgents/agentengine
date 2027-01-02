@@ -4,10 +4,13 @@ use agentengine_core::{Quat, Vec2, Vec3};
 use agentengine_physics::{
     Agile, Body, Character, Climbable, Collider, Ladder, Mode, Physics, Pool, Shape, Surroundings,
 };
-use agentengine_world::{Entity, Transform, World};
+use agentengine_reflect::{Reader, load_with, save, state_hash};
+use agentengine_world::{Entity, Transform, Types, World};
+use std::sync::Arc;
 
 const AHEAD: Vec3 = Vec3::new(0., 0., -4.);
 const RIGHT: Vec3 = Vec3::new(4., 0., 0.);
+const DOWN: Vec3 = Vec3::new(0., -2., -2.);
 
 fn hero(scene: &mut Scene, x: f32, y: f32, z: f32) -> Entity {
     let collider = Collider::capsule(0.3, 1.8).at(Vec3::new(0., 0.9, 0.));
@@ -437,21 +440,190 @@ fn who_holds_still_keeps_its_place() {
     assert_eq!(scene.world.get::<Agile>(hero).unwrap().mode, before.mode);
 }
 
+/// Saved as text and loaded again.
+fn again(scene: &Scene) -> (World, Physics) {
+    let mut all = Types::new();
+    agentengine_physics::types(all.add::<Transform>());
+    let all = Arc::new(all);
+    let (world, notes) =
+        load_with::<World>(&save(&scene.world), Reader::tolerant().give(all.clone())).expect("the world");
+    assert_eq!(notes, [""; 0]);
+    let (physics, notes) = load_with::<Physics>(&save(&scene.physics), Reader::tolerant().give(all)).unwrap();
+    assert_eq!(notes, [""; 0]);
+    (world, physics)
+}
+
 #[test]
-fn a_save_in_the_middle_of_it_goes_on_in_the_same_way() {
-    let mut scene = Scene::with_floor();
-    shelf(&mut scene);
-    let hero = hero(&mut scene, 0., 0., -1.);
-    hang(&mut scene, hero);
-    let (mut world, mut physics): (World, Physics) = (scene.world.clone(), scene.physics.clone());
-    jump(&mut scene, hero);
-    world.get_mut::<Character>(hero).unwrap().jump = 5.;
-    for _ in 0..90 {
-        scene.run(1);
-        physics.step(&mut world);
-        assert_eq!(world.get::<Agile>(hero), scene.world.get::<Agile>(hero));
+fn a_file_saved_in_any_mode_goes_on_in_the_same_way() {
+    let water = lake(-9., Vec3::new(0.2, 0., 0.));
+    let mut modes = std::collections::BTreeSet::new();
+    // On a lift that rises and turns, by a ladder, at a ledge, over a fence and through the water.
+    for (start, way) in
+        [([0., 0., -1.], AHEAD), ([2.8, 0., 3.2], AHEAD), ([9., 0., -1.], AHEAD), ([-9., -1., -3.], DOWN)]
+    {
+        let mut scene = Scene::new();
+        block(&mut scene, "floor", [5., -0.5, 0.], [20., 1., 20.]);
+        shelf(&mut scene);
+        block(&mut scene, "fence", [9., 0.5, -3.], [3., 1., 0.2]);
+        let size = Vec3::new(1., 4., 1.);
+        let lift = scene.add("lift", at(2.8, 2., 1.), Some(Body::kinematic()), Collider::cuboid(size));
+        let ladder = scene.world.spawn("ladder");
+        scene.world.with(ladder, at(0., -2., 0.55)).with(ladder, Ladder { size: Vec2::new(0.5, 4.) });
+        scene.world.attach(ladder, Some(lift)).unwrap();
+        let [x, y, z] = start;
+        let hero = hero(&mut scene, x, y, z);
+        for tick in 0..260 {
+            walk(&mut scene, hero, if tick > 200 { way * -0.5 } else { way });
+            scene.body(lift).velocity = Vec3::new(0., 0.1, 0.);
+            scene.body(lift).spin = Vec3::new(0., 15., 0.);
+            if tick == 22 {
+                jump(&mut scene, hero);
+            }
+            swim(&mut scene, &water, 1);
+            if tick % 9 != 0 || !modes.insert(format!("{:?}{x}", mode(&scene, hero))) {
+                continue;
+            }
+            let (mut world, mut physics) = again(&scene);
+            let (mut own, mut solver) = (scene.world.clone(), scene.physics.clone());
+            for _ in 0..40 {
+                let around = Surroundings { water: Some(&water), ..Default::default() };
+                solver.step_in(&mut own, &around);
+                physics.step_in(&mut world, &around);
+                assert_eq!(state_hash(&world), state_hash(&own), "{modes:?}");
+            }
+        }
     }
-    assert_eq!(world.get::<Transform>(hero), scene.world.get::<Transform>(hero));
+    for mode in ["Dive", "Swim", "Hang", "PullUp", "Ladder", "Vault"] {
+        assert!(modes.iter().any(|seen| seen.starts_with(mode)), "{modes:?}");
+    }
+}
+
+#[test]
+fn what_is_gone_or_forbidden_holds_nobody() {
+    for way in 0..3 {
+        let mut scene = Scene::with_floor();
+        let shelf = shelf(&mut scene);
+        let hero = hero(&mut scene, 0., 0., -1.);
+        hang(&mut scene, hero);
+        match way {
+            0 => drop(scene.world.remove::<Collider>(shelf)),
+            1 => drop(scene.world.insert(shelf, Climbable { wall: true, ledge: false })),
+            // The game takes it off, and its walk still goes there.
+            _ => {
+                walk(&mut scene, hero, AHEAD);
+                scene.world.get_mut::<Agile>(hero).unwrap().mode = Mode::Free;
+            }
+        }
+        scene.run(3);
+        let agile = scene.world.get::<Agile>(hero).unwrap();
+        assert_eq!((agile.mode, agile.on, agile.hold), (Mode::Free, None, Vec3::ZERO), "{way}");
+        scene.run(60);
+        near(scene.place(hero).y, 0., 0.03);
+    }
+    let mut scene = Scene::with_floor();
+    let cliff = block(&mut scene, "cliff", [0., 5., -4.], [6., 10., 4.]);
+    scene.world.insert(cliff, Climbable::default());
+    let hero = hero(&mut scene, 0., 0., -1.);
+    walk(&mut scene, hero, AHEAD);
+    until(&mut scene, hero, Mode::Wall, 90);
+    scene.run(60);
+    scene.world.insert(cliff, Climbable { wall: false, ledge: true });
+    scene.run(2);
+    assert_eq!(mode(&scene, hero), Mode::Free);
+}
+
+#[test]
+fn a_ladder_is_not_climbed_through_a_wall_and_needs_no_ledges() {
+    let scene = |wall: bool| {
+        let mut scene = Scene::with_floor();
+        block(&mut scene, "roof", [0., 2., -4.], [6., 4., 4.]);
+        if wall {
+            block(&mut scene, "pane", [0., 2., -1.8], [6., 4., 0.1]);
+        }
+        let ladder = scene.add("ladder", at(0., 0., -1.95), None, Collider::cuboid(Vec3::new(0.5, 8., 0.05)));
+        scene.world.insert(ladder, Ladder { size: Vec2::new(0.5, 4.) });
+        let hero = hero(&mut scene, 0., 0., 0.);
+        scene.world.get_mut::<Agile>(hero).unwrap().ledge = false;
+        walk(&mut scene, hero, AHEAD);
+        (scene, hero)
+    };
+    let (mut behind, hero) = scene(true);
+    behind.run(120);
+    assert_eq!(mode(&behind, hero), Mode::Free);
+    let (mut free, hero) = scene(false);
+    until(&mut free, hero, Mode::Ladder, 60);
+    until(&mut free, hero, Mode::PullUp, 300);
+    until(&mut free, hero, Mode::Free, 120);
+    free.run(10);
+    near(free.place(hero).y, 4., 0.03);
+}
+
+#[test]
+fn it_climbs_as_fast_as_it_is_told() {
+    let mut scene = Scene::with_floor();
+    let ladder = scene.world.spawn("ladder");
+    scene.world.with(ladder, at(0., 0., -2.)).with(ladder, Ladder { size: Vec2::new(0.5, 20.) });
+    let hero = hero(&mut scene, 0., 0., -1.4);
+    scene.world.get_mut::<Agile>(hero).unwrap().climb_speed = 4.;
+    walk(&mut scene, hero, AHEAD);
+    until(&mut scene, hero, Mode::Ladder, 60);
+    scene.run(20);
+    let before = scene.place(hero).y;
+    scene.run(60);
+    near(scene.place(hero).y - before, 4., 0.1);
+}
+
+#[test]
+fn breath_counts_from_the_head_of_now() {
+    let under = |crouch: Option<f32>, mirror: f32, depth: f32| {
+        let mut scene = Scene::with_floor();
+        let hero = hero(&mut scene, 0., 0., -3.);
+        scene.world.get_mut::<Transform>(hero).unwrap().scale = Vec3::new(mirror, 1., 1.);
+        scene.world.get_mut::<Character>(hero).unwrap().crouch = crouch;
+        scene.world.get_mut::<Agile>(hero).unwrap().swim = false;
+        let water = move |_: &World, at: Vec3| (at.y <= depth).then_some(Pool { height: depth, flow: Vec3::ZERO });
+        swim(&mut scene, &water, 30);
+        scene.world.get::<Agile>(hero).unwrap().under > 0
+    };
+    for mirror in [1., -1.] {
+        assert!(!under(None, mirror, 1.));
+        assert!(under(None, mirror, 1.79));
+        assert!(under(Some(0.8), mirror, 1.));
+        assert!(!under(Some(0.8), mirror, 0.6));
+    }
+}
+
+#[test]
+fn numbers_out_of_the_world_stay_numbers() {
+    for huge in [1e30, f32::MAX, f32::NAN] {
+        let mut scene = Scene::new();
+        let hero = hero(&mut scene, 0., -3., -3.);
+        let water = move |_: &World, _: Vec3| Some(Pool { height: 0., flow: Vec3::new(huge, 0., -huge) });
+        let (agile, character) = (Agile { swim_speed: huge, ..Agile::default() }, Character::default());
+        scene.world.insert(hero, agile);
+        scene.world.insert(hero, Character { walk: Vec3::new(huge, huge, 0.), ..character });
+        swim(&mut scene, &water, 30);
+        let agile = scene.world.get::<Agile>(hero).unwrap();
+        assert!(agile.gone.is_finite() && agile.depth.is_finite(), "{agile:?}");
+        assert!(scene.place(hero).is_finite());
+    }
+    let (physics, _) = load_with::<Physics>(b"{\"unit\": -1}", Reader::tolerant()).unwrap();
+    assert_eq!(physics.unit, 1.);
+    let fault = load_with::<Physics>(b"{\"unit\": -1}", Reader::strict()).err().unwrap();
+    assert!(fault.to_string().contains("out of range"), "{fault}");
+}
+
+#[test]
+fn only_who_dived_grows_around_its_middle() {
+    let mut scene = Scene::with_floor();
+    let hero = hero(&mut scene, 0., 0., 0.);
+    scene.world.remove::<Agile>(hero);
+    scene.world.get_mut::<Character>(hero).unwrap().crouch = Some(0.8);
+    scene.run(5);
+    // Something else of the game puts the middle back, for a reason of its own.
+    scene.world.get_mut::<Collider>(hero).unwrap().offset.y = 0.9;
+    scene.run(1);
+    near(scene.world.get::<Collider>(hero).unwrap().offset.y, 0.9, 0.);
 }
 
 /// Somebody who wants something else all the time, among crooked rocks, ladders, a lift and water.

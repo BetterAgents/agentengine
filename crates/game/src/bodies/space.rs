@@ -2,8 +2,8 @@
 use super::{Solid, Toward, Turns};
 use crate::library::Library;
 use crate::look::Mesh;
-use crate::physics::{Agile, Body, BodyKind, Character, Collider, Physics, Pool, Shape, Surroundings};
-use agentengine_animation::{Animator, Attached, Doll, Feet, Parameter, Wish};
+use crate::physics::{Agile, Body, BodyKind, Character, Collider, Ladder, Mode, Physics, Pool, Shape, Surroundings};
+use agentengine_animation::{Animator, Attached, Doll, Feet, Moment, Motion, Parameter, Traversal, Wish};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Tick, Transform3D, Vec3};
 use agentengine_nav::Walker;
@@ -217,7 +217,8 @@ pub(super) fn step_with_suspended(
     physics.step_in(world, &Surroundings { water, still: &still, suspended });
     for (entity, character, _, _, frozen) in before {
         match world.get_mut::<Character>(entity) {
-            Some(now) if frozen => *now = character,
+            // What the height of its collider was goes with the collider, and that is not put back.
+            Some(now) if frozen => *now = Character { tall: now.tall, ..character },
             Some(now) => now.walk = character.walk,
             None => {}
         }
@@ -356,6 +357,56 @@ pub fn tell(world: &mut World, figures: &agentengine_animation::Library) {
         if let Some(animator) = world.get_mut::<Animator>(entity) {
             animator.heading = heading.or(animator.heading);
             animator.tallest = tallest.or(animator.tallest);
+        }
+    }
+}
+
+/// Let figures swim, climb and hang as the character does that they belong to. Everything about it is in [`Agile`], so the
+/// picture says nothing that the physics does not know.
+pub fn traverse(world: &mut World) {
+    if world.first::<Agile>().is_none() {
+        return;
+    }
+    let mut news = Vec::new();
+    for (entity, animator) in world.all::<Animator>() {
+        let Some(body) = [Some(entity), world.parent(entity)].into_iter().flatten().find(|e| world.has::<Agile>(*e))
+        else {
+            continue;
+        };
+        let (Some(agile), Some(character)) = (world.get::<Agile>(body), world.get::<Character>(body)) else { continue };
+        if animator.paused > 0 || agile.mode == Mode::Free && animator.traversal.is_none() {
+            continue;
+        }
+        let on = agile.on.filter(|on| world.contains(*on)).map(|on| world.global(on));
+        let (mut gone, mut above) = (agile.gone, 0.);
+        if let (Mode::Ladder, Some(on)) = (agile.mode, &on) {
+            // The rungs belong to the ladder, so its foot counts.
+            let size = on.basis.column(1).length() as f32;
+            gone.x = agile.hold.y * size;
+            above = agile.on.and_then(|on| world.get::<Ladder>(on)).map_or(0., |ladder| ladder.size.y * size - gone.x);
+        }
+        let now = Moment {
+            motion: match agile.mode {
+                Mode::Free => Motion::Free,
+                Mode::Swim => Motion::Swim,
+                Mode::Dive => Motion::Dive,
+                Mode::Ladder => Motion::Ladder,
+                Mode::Wall => Motion::Climb,
+                Mode::Hang => Motion::Hang,
+                Mode::PullUp => Motion::PullUp,
+                Mode::Vault => Motion::Vault,
+            },
+            hold: on.map_or(agile.hold, |on| on * agile.hold),
+            away: agile.away,
+            gone,
+            above,
+            velocity: character.velocity,
+        };
+        news.push((entity, Traversal::next(animator.traversal, now, Tick::DT)));
+    }
+    for (entity, traversal) in news {
+        if let Some(animator) = world.get_mut::<Animator>(entity) {
+            animator.traversal = traversal;
         }
     }
 }
@@ -586,4 +637,36 @@ fn who_climbs_looks_at_the_wall_and_a_freeze_holds_it_there() {
     world.get_mut::<Animator>(hero).unwrap().paused = 0;
     go(&mut world, 30);
     assert!(high(&world) > before + 0.5);
+}
+
+#[test]
+fn a_diver_who_is_frozen_for_a_moment_grows_again_afterwards() {
+    let figures = agentengine_animation::Library::with_mannequin();
+    let (mut world, mut physics) = (World::new(), Physics::new());
+    let (lake, hero) = (world.spawn("lake"), world.spawn("hero"));
+    world
+        .with(lake, Transform::default())
+        .with(lake, crate::Water { waves: Some(0.), ..crate::Water::default() })
+        .with(hero, Transform::at(Vec3::new(0., -1.5, 0.)))
+        .with(hero, Character::default())
+        .with(hero, Collider::capsule(0.3, 1.8).at(Vec3::new(0., 0.9, 0.)))
+        .with(hero, Agile::default())
+        .with(hero, Animator { model: "mannequin".into(), ..Animator::default() });
+    let mut go = |world: &mut World, y: f32, paused: u32, steps: usize| {
+        world.get_mut::<Character>(hero).unwrap().walk = Vec3::new(0., y, 0.);
+        world.get_mut::<Animator>(hero).unwrap().paused = paused;
+        for _ in 0..steps {
+            step(world, &mut physics, &figures, 0.);
+        }
+        (world.get::<Agile>(hero).unwrap().mode, height(&world.get::<Collider>(hero).unwrap().shape).unwrap())
+    };
+    go(&mut world, 0., 0, 30);
+    // In the very step in which it gets small.
+    while go(&mut world, -2., 0, 1).0 != Mode::Dive {}
+    let (mode, small) = go(&mut world, -2., 9, 9);
+    assert!(mode == Mode::Dive && small < 0.7, "{mode:?} {small}");
+    go(&mut world, -2., 0, 60);
+    let (mode, tall) = go(&mut world, 2., 0, 240);
+    assert_eq!(mode, Mode::Swim);
+    assert!((tall - 1.8).abs() < 1e-5, "{tall}");
 }

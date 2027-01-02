@@ -51,7 +51,7 @@ pub struct Agile {
     /// On ladders and walls. Along a ledge it is a little slower.
     #[reflect(min = 0)]
     pub climb_speed: f32,
-    /// What it does now. Set by the physics. To end it, use `drop` of the character.
+    /// What it does now. Set by the physics. `free` lets go at once, as `drop` of the character does.
     #[reflect(live)]
     pub mode: Mode,
     /// What it holds. Set by the physics.
@@ -83,6 +83,9 @@ pub struct Agile {
     /// For how many steps it holds on to nothing new.
     #[reflect(memory)]
     pub rest: u32,
+    /// It is still as small as a diver, around its middle.
+    #[reflect(memory)]
+    pub small: bool,
 }
 
 impl Default for Agile {
@@ -106,6 +109,7 @@ impl Default for Agile {
             under: 0,
             place: Vec3::ZERO,
             rest: 0,
+            small: false,
         }
     }
 }

@@ -64,7 +64,8 @@ if drowned {
 ```
 
 `player/agile/mode` tells what it does: `free`, `swim` or `dive`. The `flow` of the water takes it along, and `waves`
-lift it. In a lake the collider of a diver is as low as it is wide, so it fits through a cave.
+lift it. Arms and legs swim by themselves, or by clips with the names `swim` and `dive`. In a lake the collider of a
+diver is as low as it is wide, so it fits through a cave.
 
 ```sh
 agentengine run 'set world/friend/walker/goal {"point": [-7, 0, -4]}; set world/player/transform/position [0, 0, -10]; axis ahead 1; until world/player/agile/mode == swim; step 60; hold dive; until world/player/agile/under > 120; release dive; shot; hold jump; until world/player/agile/mode == swim; release jump; until world/player/transform/position/z < -36; expect world/player/character/on_ground == true' --eye 4,-1,-11 --target 0,-2.2,-15

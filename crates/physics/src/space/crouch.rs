@@ -30,9 +30,12 @@ impl Physics {
     /// around the middle, all others with their feet where they are.
     pub(super) fn duck(&self, world: &mut World) {
         let mut news: Vec<(Entity, Collider, Option<[f32; 2]>, f32)> = Vec::new();
+        let mut small: Vec<(Entity, bool)> = Vec::new();
+        let agile = world.first::<Agile>().is_some();
         for (entity, character) in world.all::<Character>() {
-            let dives = || world.get::<Agile>(entity).is_some_and(|agile| agile.mode == Mode::Dive);
-            if character.crouch.is_none() && character.tall.is_none() && !dives() {
+            let agile = if agile { world.get::<Agile>(entity) } else { None };
+            let dives = agile.is_some_and(|agile| agile.mode == Mode::Dive);
+            if character.crouch.is_none() && character.tall.is_none() && !dives {
                 continue;
             }
             let Some(mut collider) = world.get::<Collider>(entity).cloned() else { continue };
@@ -41,20 +44,22 @@ impl Physics {
             let Some(now) = height(&mut collider.shape) else { continue };
             let old = *now;
             let [tall, usual] = character.tall.unwrap_or([old, middle]);
-            if dives() {
+            if dives {
                 let wanted = least.max(0.35 * tall).min(tall);
                 if wanted != old || middle != usual {
                     // Around its middle of now, or the feet of somebody who crouches would go through the ground.
                     *now = wanted;
                     collider.offset.y = usual;
                     news.push((entity, collider, Some([tall, usual]), middle - usual));
+                    small.push((entity, true));
                 }
                 continue;
             }
             let wanted = character.crouch.map_or(tall, |low| low.max(least).min(tall));
             // After a dive its middle is where that of somebody who stands is. The first place counts where there is room,
             // and without one it goes on with its feet at the lower end.
-            if old < tall && middle == usual {
+            if agile.is_some_and(|agile| agile.small) {
+                small.push((entity, false));
                 let apart = (tall - old) * 0.5;
                 let mut low = collider.clone();
                 height(&mut low.shape).into_iter().for_each(|height| *height = wanted);
@@ -81,6 +86,9 @@ impl Physics {
             if !rises || self.has_room(world, entity, &collider) {
                 news.push((entity, collider, (wanted < tall).then_some([tall, usual]), 0.));
             }
+        }
+        for (entity, is_small) in small {
+            world.get_mut::<Agile>(entity).into_iter().for_each(|agile| agile.small = is_small);
         }
         for (entity, collider, tall, rise) in news {
             world.insert(entity, collider);

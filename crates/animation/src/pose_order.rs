@@ -134,18 +134,22 @@ impl Machine {
     fn body(&self, animator: &Animator, own: &Own, pitch: f64, pose: &mut Pose) {
         let skeleton = &self.rig.skeleton;
         let figure = self.graph.figure;
-        if figure.scale != 1.0 || figure.turn != 0.0 {
-            let turn = Quat::from_axis_angle(Vec3::UP, figure.turn.to_radians());
-            for (_, own) in skeleton.bones.iter().zip(&mut pose.bones).filter(|(bone, _)| bone.parent.is_none()) {
-                own.position = space::turn(turn, own.position).by(figure.scale as f32);
-                own.rotation = space::unit(turn * own.rotation);
-                own.scale = own.scale.by(figure.scale as f32);
-            }
-        }
         let Own { feet, build, place, .. } = own;
-        if let Some(build) = build.filter(|build| **build != Build::default()) {
-            self.parts.build(skeleton, build, pose);
-        }
+        let build = build.filter(|build| **build != Build::default());
+        let fit = |pose: &mut Pose| {
+            if figure.scale != 1.0 || figure.turn != 0.0 {
+                let turn = Quat::from_axis_angle(Vec3::UP, figure.turn.to_radians());
+                for (_, own) in skeleton.bones.iter().zip(&mut pose.bones).filter(|(bone, _)| bone.parent.is_none()) {
+                    own.position = space::turn(turn, own.position).by(figure.scale as f32);
+                    own.rotation = space::unit(turn * own.rotation);
+                    own.scale = own.scale.by(figure.scale as f32);
+                }
+            }
+            if let Some(build) = build {
+                self.parts.build(skeleton, build, pose);
+            }
+        };
+        fit(pose);
         if pitch != 0.0 {
             let up = Quat::from_axis_angle(Vec3::RIGHT, pitch.clamp(-80.0, 80.0).to_radians());
             self.parts.bend(skeleton, up, pose);
@@ -155,6 +159,9 @@ impl Machine {
         }
         if let Some(feet) = feet {
             crate::feet::stand(&self.rig, feet, build.map_or(1.0, |build| build.legs), place, pose);
+        }
+        if let Some(traversal) = &animator.traversal {
+            crate::traverse::apply(self, own, traversal, &fit, pose);
         }
         // A look turns the chest and a long chain the arms, so hands and feet come last.
         let mut goals: Vec<_> = animator.goals.iter().collect();
@@ -172,7 +179,7 @@ impl Machine {
     }
 
     /// The clips of a state, blended by weight. `pose` is the rest pose before.
-    fn sample(&self, playing: &Playing, state: &Ready, mix: &Mix, pose: &mut Pose) {
+    pub(crate) fn sample(&self, playing: &Playing, state: &Ready, mix: &Mix, pose: &mut Pose) {
         let ends = playing.once || state.once;
         let mut sum = 0.0;
         // Half a step to the side by half of a turn of each joint is not half as far. Where the way over the ground

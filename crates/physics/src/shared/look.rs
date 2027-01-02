@@ -339,6 +339,10 @@ impl Reflect for Physics {
         let map = reader.map(NAME, &FIELDS, false, value)?;
         let mut new = Self::new();
         new.unit = reader.field(&map, "unit", &[], || Some(new.unit))?;
+        reader.range(&new.unit, Some(1e-3), Some(1e6));
+        if !(1e-3..=1e6).contains(&new.unit) {
+            new.unit = 1.;
+        }
         let gravity = Self::with_unit(new.unit).gravity;
         new.gravity = reader.field(&map, "gravity", &[], || Some(gravity))?;
         new.iterations = reader.field(&map, "iterations", &[], || Some(new.iterations))?;

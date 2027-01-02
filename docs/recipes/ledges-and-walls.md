@@ -5,7 +5,8 @@
 
 `agile` does it for every `solid`, without a mark on each edge. In the air and walking towards an edge at the height of
 the hands it holds on, `walk` along it shimmies, also around corners, and a jump or walking on towards it pulls it up.
-What is lower it climbs at once, and over what is low and thin it vaults. Only walls have to be named: `climbable`.
+What is lower it climbs after a jump in front of it, and with a jump at a run it vaults over what is low and thin. Only
+walls have to be named: `climbable`.
 
 ```toml
 [entities.house]
@@ -57,8 +58,11 @@ self.world.each::<(&mut Player, &mut Character, &Agile)>(|_, (player, character,
 });
 ```
 
-Each ability has a switch that may change in every tick: `agile.climb = has_gloves`. `player/agile` tells the `mode`,
-what it is `on` and the place of its `hold` seen from there. On what moves and turns it goes along.
+Every figure of a person does all that without a clip, with its hands at the edge. One of its own with the name `climb`,
+`hang`, `pull_up` or `vault` takes its place. Each ability has a switch that may change in every tick: `agile.climb =
+has_gloves`. `player/agile` tells the `mode`, what it is `on` and the place of its `hold` seen from there. On what moves
+and turns it goes along. To take somebody off, such as after a hit, set `character.drop = true` or `agile.mode =
+physics::Mode::Free`: for 0.4 s it holds on to nothing new.
 
 ```sh
 agentengine run 'set world/friend/walker/goal {"point": [-7, 0, -4]}; set world/player/transform/position [-10, 0, 5]; axis ahead 1; step 20; press jump --for 20; until world/player/agile/mode == hang; axis ahead 0; step 30; axis right 1; step 60; shot; axis right 0; press jump; until world/player/agile/mode == free; step 20; expect world/player/transform/position/y > 3.1' --eye -6,3.5,9 --target -9,2,4

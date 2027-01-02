@@ -289,6 +289,8 @@ impl<C> crate::Step<'_, C> {
         self.base.library.prepare(world);
         #[cfg(feature = "physics")]
         crate::bodies::tell(world, &self.base.library.figures());
+        #[cfg(feature = "physics")]
+        crate::bodies::traverse(world);
         let wishes = self.match_motions(world);
         self.animate_speech(world);
         let _ready = animate(world, &self.base.library, self.tick, &wishes);

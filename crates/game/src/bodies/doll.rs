@@ -539,7 +539,7 @@ fn fire(world: &mut World, entity: Entity, doll: &mut Doll, animated: bool, name
 /// A set of resting figures with their own carriers needs no motor or pose
 /// edits. A wake still goes through the usual admission below.
 /// Return whether all remained asleep, or None if the solver has yet to run.
-fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::Library) -> Option<bool> {
+fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::Library, tick: u64) -> Option<bool> {
     let mut suspended = Vec::new();
     let mut count = 0;
     for (entity, doll) in world.all::<Doll>() {
@@ -581,7 +581,7 @@ fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::L
     }) {
         return None;
     }
-    super::space::step_with_suspended(world, physics, figures, &suspended, 0.);
+    super::space::step_with_suspended(world, physics, figures, &suspended, Tick(tick).seconds());
     let asleep = physics.active_groups().next().is_none()
         || world.all::<Doll>().all(|(_, doll)| doll.limbs.iter().all(|&e| physics.is_asleep(e)));
     // A moving platform can pass below the hips without waking a single limb.
@@ -601,7 +601,7 @@ fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::L
 
 fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, animated: bool, tick: u64) {
     let stepped = if world.first::<Doll>().is_some_and(|(_, d)| d.phase == DollPhase::Lying) {
-        step_resting(world, physics, figures)
+        step_resting(world, physics, figures, tick)
     } else {
         None
     };

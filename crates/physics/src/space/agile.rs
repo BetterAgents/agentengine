@@ -6,7 +6,7 @@
 use super::Physics;
 use super::dim::*;
 use super::events::one_way;
-use super::moves::{Agile, Climbable, Ladder, Mode, Surroundings};
+use super::moves::{Agile, Climbable, Ladder, Mode, Pool, Surroundings};
 use super::parts::Character;
 use super::round::{Near, Round};
 use super::walk::{Walker, Way, each_part};
@@ -36,6 +36,8 @@ mod part {
 const REST: u32 = 24;
 /// Nobody holds on to anything at more metres per second than this.
 const FASTEST: f32 = 12.;
+/// No wish, current or speed counts for more than this, in metres per second.
+const MOST: f32 = 200.;
 /// Who is farther away from the hold than this after a step has been put somewhere else.
 const TORN: f32 = 0.5;
 
@@ -135,6 +137,15 @@ impl Climber<'_> {
     }
     fn is_wall(&self, solid: ColliderHandle) -> bool {
         matches!(self.rule(solid), Some((_, Some(rule))) if rule.wall)
+    }
+    /// Whether it is a ladder, or something with walls to climb.
+    fn is_climbed(&self, on: Option<Entity>) -> bool {
+        let above = |entity: &Entity| self.world.parent(*entity);
+        let rule = |entity: Entity| self.world.get::<Climbable>(entity);
+        on.is_some_and(|on| {
+            self.world.has::<Ladder>(on)
+                || std::iter::successors(Some(on), above).find_map(rule).is_some_and(|rule| rule.wall)
+        })
     }
     fn is_ledge(&self, agile: &Agile, solid: ColliderHandle) -> bool {
         self.rule(solid).is_some_and(|(_, rule)| rule.map_or(!agile.marked, |rule| rule.ledge))
@@ -290,27 +301,28 @@ impl Physics {
         let way = self.way(body, handle, character, walker, &nothing);
         let (pose, unit) = (way.pose, self.unit);
         let up = way.up;
-        if character.gravity_scale == 0. || up == Vector::ZERO || !pose.is_finite() {
+        let is_sound = pose.is_finite() && unit.is_finite() && unit > 0.;
+        if character.gravity_scale == 0. || up == Vector::ZERO || !is_sound {
             agile.end();
             return None;
         }
         // While it is low the collider tells nothing of how tall it is.
-        let scale = world.global(entity).basis.get_scale().y;
+        let scale = world.global(entity).basis.get_scale().y.abs();
         let bounds = way.form.compute_aabb(&(Pose::from_parts(Vector::ZERO, pose.rotation) * way.offset));
+        let (half, middle) = (bounds.half_extents().dot(up.abs()), bounds.center().dot(up));
         let (feet, height) = match character.tall {
             Some([tall, middle]) => ((middle - tall * 0.5) * scale, tall * scale),
-            None => {
-                let (half, middle) = (bounds.half_extents().dot(up.abs()), bounds.center().dot(up));
-                (middle - half, 2. * half)
-            }
+            None => (middle - half, 2. * half),
         };
+        // Of somebody who crouches or dives it is lower.
+        let head = (middle + (2. * part::HEAD - 1.) * half - feet) / height;
         let across = bounds.half_extents() - up.abs() * bounds.half_extents().dot(up.abs());
         let radius = across.max_element();
         let keep = radius + 0.06 * unit;
         let mut climber = Climber { way, physics: self, world, feet, height, radius, keep };
 
-        let finite = |v: Vec3| if v.is_finite() { inward(v) } else { Vector::ZERO };
-        let wish = finite(character.walk);
+        let most = MOST * unit;
+        let wish = tame(character.walk, most);
         let drops = character.drop;
         let stays = around.still.contains(&entity);
         if !stays {
@@ -320,12 +332,12 @@ impl Physics {
 
         let pool = |climber: &Climber, part: f32| {
             let at = climber.way.pose.translation + up * (climber.feet + part * climber.height);
-            around.water?(world, outward(at)).filter(|pool| pool.height.is_finite() && pool.flow.is_finite())
+            let pool = around.water?(world, outward(at)).filter(|pool| pool.height.is_finite())?;
+            Some(Pool { flow: outward(tame(pool.flow, most)), ..pool })
         };
         let low = climber.low();
         let mut water = pool(&climber, 0.5).or_else(|| pool(&climber, 0.02));
-        agile.depth = water.map_or(0., |pool| (pool.height - low).max(0.));
-        let head = if agile.mode == Mode::Dive { 0.62 } else { part::HEAD };
+        agile.depth = water.map_or(0., |pool| (pool.height - low).clamp(0., 1e6 * unit));
         let is_under = agile.depth > head * height && pool(&climber, head).is_some();
         if !stays {
             agile.under = if is_under { agile.under.saturating_add(1) } else { 0 };
@@ -340,7 +352,9 @@ impl Physics {
             Mode::Swim => water.is_some(),
             Mode::Dive => agile.dive && water.is_some(),
             Mode::Ladder | Mode::Wall => agile.climb && !drops,
-            Mode::Hang | Mode::PullUp => agile.ledge && !drops,
+            Mode::Hang => agile.ledge && !drops,
+            // Also the end of what it climbs.
+            Mode::PullUp => (agile.ledge || agile.climb && climber.is_climbed(agile.on)) && !drops,
             Mode::Vault => agile.vault && !drops,
         };
         if !may {
@@ -353,6 +367,11 @@ impl Physics {
             agile.begin();
         }
 
+        if agile.mode == Mode::Free && agile.on.is_some() {
+            // The game has taken it off.
+            agile.begin();
+            agile.rest = REST;
+        }
         if agile.mode == Mode::Free {
             if stays {
                 return None;
@@ -415,10 +434,15 @@ impl Agile {
     }
 }
 
+/// A speed with which one can go on counting.
+fn tame(speed: Vec3, most: f32) -> Vector {
+    if speed.is_finite() { inward(speed).clamp_length_max(most) } else { Vector::ZERO }
+}
+
 // Water.
 impl Climber<'_> {
     /// Whether somebody who walks or falls has got into water that carries it.
-    fn goes_under(&self, agile: &Agile, character: &Character, water: Option<super::Pool>) -> bool {
+    fn goes_under(&self, agile: &Agile, character: &Character, water: Option<Pool>) -> bool {
         let rises = inward(character.velocity).dot(self.up()) > 0.;
         water.is_some() && agile.depth >= part::SWIMS * self.height && !(agile.rest > 0 && rises)
     }
@@ -438,7 +462,7 @@ impl Climber<'_> {
         agile: &mut Agile,
         character: &mut Character,
         walker: &mut Walker,
-        pool: super::Pool,
+        pool: Pool,
         wish: Vector,
         stays: bool,
     ) -> Pose {
@@ -451,12 +475,11 @@ impl Climber<'_> {
             return self.way.pose;
         }
         self.way.free(None);
-        let most = agile.swim_speed.max(0.);
+        let most = agile.swim_speed.clamp(0., MOST * unit);
         let sinks = wish.dot(up);
         let down = sinks < -0.1 * unit && sinks < -0.15 * wish.length();
         let flow = inward(pool.flow);
-        let velocity = inward(character.velocity);
-        let velocity = if velocity.is_finite() { velocity } else { Vector::ZERO };
+        let velocity = tame(character.velocity, MOST * unit);
         let (mut rise, mut level) = (velocity.dot(up), self.level(velocity));
         // How far the feet are from where it floats. Above 0 it is too deep.
         let deep = agile.depth - part::FLOATS * self.height;
@@ -635,8 +658,24 @@ impl Climber<'_> {
                 return (stood && goes && (-1.2 * unit..=self.keep).contains(&off)).then(begin)?;
             }
             let climbs = into > 0.4 || (!stood && wish.dot(up).abs() > 0.3 * unit);
-            (climbs && (-0.1 * unit..=self.keep + 0.25 * unit).contains(&off)).then(begin)?
+            let is_near = climbs && (-0.1 * unit..=self.keep + 0.25 * unit).contains(&off);
+            (is_near && self.is_reached(entity, &rail, high)).then(begin)?
         })
+    }
+
+    /// Whether nothing stands between its chest and a ladder, beside what belongs to that.
+    fn is_reached(&self, ladder: Entity, rail: &Rail, high: f32) -> bool {
+        let chest = self.way.pose.translation + self.up() * (self.feet + 0.6 * self.height);
+        let rung = rail.foot + rail.along * high + self.up() * 0.6 * self.height + rail.away * 0.08 * self.unit();
+        let way = rung - chest;
+        let Some(ahead) = way.try_normalize() else { return true };
+        let owns = |solid: &Solid| {
+            let entity = Entity::from_bits(solid.user_data as u64);
+            std::iter::successors(Some(entity), |entity| self.world.parent(*entity)).any(|entity| entity == ladder)
+        };
+        let fits = |_: ColliderHandle, solid: &Solid| !self.way.state.walks(solid) && !owns(solid);
+        let ray = Ray::new(chest, ahead);
+        self.way.ask(&fits, |ask| ask.cast_ray_and_get_normal(&ray, way.length(), true)).is_none()
     }
 
     fn rail(&self, entity: Entity, ladder: &Ladder) -> Option<Rail> {
@@ -787,7 +826,7 @@ impl Climber<'_> {
         if jump > 0. && jump.is_finite() {
             return self.leap(rail.away, wish, jump);
         }
-        let speed = agile.climb_speed.max(0.) * unit;
+        let speed = agile.climb_speed.clamp(0., MOST) * unit;
         let steep = rail.along.dot(up);
         let (rise, _) = self.split(wish, rail.away);
         let rise = (rise / steep).clamp(-speed, speed);
@@ -818,7 +857,7 @@ impl Climber<'_> {
         let next = if high > top { (high - speed.max(unit) * dt).max(top) } else { (high + rise * dt).clamp(0., top) };
         let next = if high < 0. { (high + speed.max(unit) * dt).min(0.) } else { next };
         let before = self.low();
-        self.approach(at(next), 2. * unit);
+        self.approach(at(next), (2. * unit).max(1.5 * speed));
         grip.hold = rail.foot + rail.along * ((self.low() - rail.foot.dot(up)) / steep);
         if rise < 0. {
             let mut way = self.way;
@@ -837,11 +876,11 @@ impl Climber<'_> {
         if jump > 0. && jump.is_finite() {
             return self.leap(grip.away, wish, jump);
         }
-        let speed = agile.climb_speed.max(0.) * unit;
+        let speed = agile.climb_speed.clamp(0., MOST) * unit;
         let (rise, aside) = self.split(wish, grip.away);
         let wanted = (up * rise + aside).clamp_length_max(speed);
         let low = self.low();
-        if rise > 0. && agile.ledge {
+        if rise > 0. {
             let heights = [low + 0.5 * self.height, low + part::REACH[1] * self.height];
             let edge = self.edge(-grip.away, heights, self.keep + 0.25 * unit);
             if let Some(edge) = edge.filter(|edge| self.is_ledge(agile, edge.solid))
@@ -861,7 +900,9 @@ impl Climber<'_> {
         let faces = self.faces(chest(self), 0.5 * self.radius, self.keep + 0.45 * unit, &fits);
         let Some((away, far)) = self.choose(chest(self), &faces, grip.away) else {
             self.way.pose = start;
-            return Next::Goes(Mode::Wall);
+            // Nothing to climb where it is, or only none where it wants to go.
+            let is_there = !self.faces(chest(self), 0.5 * self.radius, self.keep + 0.45 * unit, &fits).is_empty();
+            return if is_there { Next::Goes(Mode::Wall) } else { Next::Leaves(Vector::ZERO) };
         };
         let pull = (far - self.keep).clamp(-3. * unit * dt, 3. * unit * dt);
         self.glide(-away * pull, None);
@@ -902,6 +943,12 @@ impl Climber<'_> {
         if jump > 0. && jump.is_finite() && rise < 0. {
             return self.leap(grip.away, wish, jump);
         }
+        // The thing may have got another shape, or none, or nobody may hold it any more.
+        let inner = grip.hold - grip.away * 0.06 * unit;
+        let top = self.look(inner + up * 0.36 * unit, inner - up * 0.3 * unit);
+        if !top.is_some_and(|(_, _, solid)| self.is_ledge(agile, solid)) {
+            return Next::Leaves(Vector::ZERO);
+        }
         // Who goes on towards it means to get up, after a moment in which it has caught itself.
         let climbs = jump > 0. || (rise > 0. && aside == Vector::ZERO && agile.ticks > 20);
         if climbs && self.landing(grip.hold, grip.away).is_some() {
@@ -920,7 +967,7 @@ impl Climber<'_> {
                 Next::Goes(Mode::Hang)
             };
         }
-        let speed = agile.climb_speed.max(0.) * 0.7 * unit;
+        let speed = agile.climb_speed.clamp(0., MOST) * 0.7 * unit;
         let step = aside.clamp_length_max(speed) * dt;
         if step == Vector::ZERO {
             return Next::Goes(Mode::Hang);
@@ -945,7 +992,7 @@ impl Climber<'_> {
         let point = self.level(hands - away * self.keep) + up * ((inner + over).dot(up) - down);
         let start = self.way.pose;
         let there = place(self, point, away);
-        if self.approach(there, 4. * unit) > 0.06 * unit {
+        if self.approach(there, (4. * unit).max(1.5 * speed)) > 0.06 * unit {
             self.way.pose = start;
             return Next::Goes(Mode::Hang);
         }
