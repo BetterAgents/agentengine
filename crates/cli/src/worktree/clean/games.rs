@@ -35,7 +35,8 @@ const AGAIN: [&str; 20] = [
 /// The most that the answer of a cleanup names.
 const NAMED: usize = 8;
 /// Not worth a word.
-const SMALL: [&str; 5] = [".gitignore", ".DS_Store", "run.lock", "piece", "icon.res"];
+const SMALL: [&str; 7] =
+    [".gitignore", ".DS_Store", "run.lock", "piece", "icon.res", "rounds.jsonl", "rounds.old.jsonl"];
 
 #[derive(Default, PartialEq, Eq)]
 pub struct Found {

@@ -54,7 +54,8 @@ fn is_long(command: &str, words: &[Word]) -> bool {
 ///
 /// `call.json` says what to do, `out` and `errors` are what the work has printed, `state` is what it does now, and
 /// `end.json` how it ended. `front` is locked by who waits, `work` by who works, and `left` is there when the one who
-/// waited has gone without giving up. With `attended` the work ends then.
+/// waited has gone without giving up. With `attended` the work ends then. `given-up` is there when the one who waits
+/// has lost interest and still lives.
 struct Call {
     folder: PathBuf,
 }
@@ -220,12 +221,14 @@ impl Call {
             let said = errors.read(ended);
             // A client of `mcp` has no place for it.
             if !said.is_empty() && context.waits {
-                eprintln!("{said}");
+                crate::out::complain(&said);
             }
             if ended {
                 return self.end(context, &errors);
             }
             if let Err(problem) = context.go_on() {
+                // Whoever called still lives, and tells of it in `rounds`.
+                let _ = fs::write(self.folder.join("given-up"), "");
                 take_end(child);
                 return Err(problem);
             }
@@ -336,6 +339,12 @@ impl Call {
             }
             if alone {
                 cancelled.store(true, Ordering::Release);
+                if !folder.join("given-up").exists() {
+                    let call = Self { folder: folder.clone() };
+                    let bytes = ["out", "errors"].map(|name| folder.join(name).metadata().map_or(0, |data| data.len()));
+                    let command = call.read()["command"].as_str().unwrap_or_default().to_owned();
+                    crate::rounds::killed(&call.place(), &command, call.age(), bytes.iter().sum());
+                }
                 std::thread::sleep(FAREWELL);
                 let _ = fs::remove_dir_all(&folder);
                 std::process::exit(1);

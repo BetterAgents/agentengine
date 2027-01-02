@@ -44,6 +44,7 @@ mod process;
 mod recipe;
 mod recipes;
 mod reel;
+mod rounds;
 mod seen;
 mod setup;
 mod shared;
@@ -65,7 +66,7 @@ use args::{Args, duration};
 use launch::Start;
 use out::Context;
 use problem::{Kind, Problem, Result, closest};
-use std::io::Write;
+use rounds::{Answer, Round};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use step::Step;
@@ -82,7 +83,7 @@ impl From<agentengine_core::Fault> for Problem {
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "cook", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
-    "hook", "help", "echo", "voice", "mod", "motions", "mouths",
+    "hook", "help", "echo", "voice", "mod", "motions", "mouths", "rounds",
 ];
 
 fn main() -> ExitCode {
@@ -98,17 +99,26 @@ fn main() -> ExitCode {
         _ => {}
     }
     let words: Vec<Word> = std::env::args_os().skip(1).map(|word| word.to_string_lossy().as_ref().into()).collect();
+    let round = Round::begin();
+    let typed: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
+    // Where the call was, and which, for its line in `rounds`.
+    let mut place = (std::env::current_dir().unwrap_or_default(), String::new(), 0);
     let mut json = false;
     let result = settings(words).and_then(|(mut context, command, args)| {
         json = context.json;
+        (place.0, place.1) = (context.folder.clone(), command.clone());
         if command == "mcp" && args.is_empty() {
             return mcp::serve(context);
         }
         if command == "turn" {
             // Whatever the command answers is the answer.
-            std::process::exit(turn::run(&context, args)?);
+            let code = turn::run(&context, args)?;
+            round.end(&context.folder, &command, &typed, Answer { code, ..Answer::default() });
+            std::process::exit(code);
         }
         let result = calls::execute(&mut context, &command, args);
+        // `new` moves into the game.
+        (place.0, place.2) = (context.folder.clone(), context.pictures.len());
         if !json && context.shots.len() > 1 {
             for note in seen::notes(&context.shots) {
                 context.say(&note);
@@ -116,16 +126,25 @@ fn main() -> ExitCode {
         }
         result
     });
-    let Err(problem) = result else { return ExitCode::SUCCESS };
+    let (folder, command, pictures) = place;
+    let leave = |problem: Option<&Problem>| {
+        if command != "mcp" || problem.is_some() {
+            round.end(&folder, &command, &typed, Answer { problem, bytes: rounds::said(), pictures, code: 0 });
+        }
+    };
+    let Err(problem) = result else {
+        leave(None);
+        return ExitCode::SUCCESS;
+    };
     if problem.is_told() {
         // The answer is there already.
     } else if json {
         Context::new(PathBuf::new(), None, out::PATIENCE)
             .say(&serde_json::json!({"error": problem.to_value()}).to_string());
     } else {
-        // With `2>&1 | head` nobody reads this either.
-        let _ = writeln!(std::io::stderr(), "{problem}");
+        out::complain(&problem.to_string());
     }
+    leave(Some(&problem));
     ExitCode::from(problem.kind as u8)
 }
 
@@ -222,7 +241,9 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             };
             let name = args.need("a name")?.text;
             args.end()?;
-            new::run(context, &name, &wish)
+            new::run(context, &name, &wish)?;
+            context.folder.push(name);
+            games::folder(&context.folder, "tool").map(drop)
         }
         "kits" => {
             let sheet = args.flag("--sheet");
@@ -307,6 +328,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         }
         "cook" => cook::run(context, &mut args),
         "echo" => echo::run(context, &mut args),
+        "rounds" => rounds::run(context, &mut args),
         "motions" | "mouths" => {
             let words: Vec<_> = args.left().into_iter().map(|word| word.text).collect();
             if command == "motions" { motions::run(context, &words) } else { mouths::run(context, &words) }

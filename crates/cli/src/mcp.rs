@@ -6,6 +6,7 @@ use crate::games::{self, Record};
 use crate::out::Context;
 use crate::pictures::Picture;
 use crate::problem::{Problem, Result, closest};
+use crate::rounds::{Answer, Round};
 use crate::seen::Seen;
 use crate::words::Word;
 use crate::{help, launch, show};
@@ -201,13 +202,26 @@ impl Session {
             context.cancelled = call.cancelled.clone();
             context.game = self.game.clone();
             context.collect();
+            let round = Round::begin();
             let result = self.answer(&mut context, &call.name, &call.args);
+            let command = command(&call.name, &call.args).map_or_else(|_| String::new(), |(command, _)| command);
+            let typed = [call.args.to_string()];
+            // Before the answer changes them.
+            let (folder, pictures) = (context.folder.clone(), context.pictures.len());
+            let leave = |problem: Option<&Problem>, bytes: usize| {
+                round.end(&folder, &command, &typed, Answer { problem, bytes: bytes as u64, pictures, code: 0 });
+            };
             lock(&self.shared.open).retain(|(id, _)| *id != call.id);
             if call.cancelled.load(Ordering::Acquire) {
                 // The protocol wants no answer then.
+                leave(result.as_ref().err(), 0);
                 continue;
             }
-            reply(&call.id, content(&mut context, result.err(), &mut seen), call.alone);
+            let problem = result.err();
+            let content = content(&mut context, problem.clone(), &mut seen);
+            let text = content["content"].as_array().into_iter().flatten().filter_map(|part| part["text"].as_str());
+            leave(problem.as_ref(), text.map(str::len).sum());
+            reply(&call.id, content, call.alone);
         }
         // A window can still be in use by a person.
         for (root, pid) in self.started {
