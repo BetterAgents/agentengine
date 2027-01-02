@@ -121,7 +121,8 @@ gets a second pipeline without lamps, for objects that only the sun and the
 fill light reach. Switching textures or a shader
 variant, changing instance counts and changing the tree rebuild the draw
 list. A MultiMesh edit writes changed runs and updates the union of active
-instance bounds unless the node supplies explicit bounds. Assemblies retain GPU transforms
+instance bounds unless the node supplies explicit bounds. Changing a mesh node’s explicit
+box keeps the list. Adding or removing it rebuilds the list. Assemblies retain GPU transforms
 and bounds across unrelated edits. A part replacement writes its slot and
 changes the slot lists when a part changes meshes. Each assembly has independent source
 buffers. Hiding a ship keeps them resident, and growing a ship reallocates

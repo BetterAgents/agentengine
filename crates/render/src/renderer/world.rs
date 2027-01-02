@@ -360,6 +360,7 @@ struct Node {
     animated: bool,
     /// Of a [`MultiMesh`](crate::MultiMesh).
     copies: bool,
+    bounds_override: Option<agentengine_core::Aabb>,
     bounds: Bounds,
     /// Its own, times `lod_bias`.
     scale: f64,
@@ -908,6 +909,7 @@ impl World {
                 && !tracks
                 && !world.tracks
                 && node.pose == pose
+                && node.bounds_override == source.bounds_override
                 && node.moved == moved
                 && node.range == source.range
                 && node.margins == source.margins
@@ -1066,6 +1068,7 @@ impl World {
                 && let Some(node) = old.nodes.get(index)
                 && node.id == source.id
                 && node.pose == pose
+                && node.bounds_override == source.bounds_override
                 && node.moved == moved
                 && node.range == source.range
                 && node.margins == source.margins
@@ -1095,6 +1098,7 @@ impl World {
                 plain_normals: source.plain_normals,
                 moved,
                 copies: source.multimesh.is_some(),
+                bounds_override: source.bounds_override,
                 bounds: Bounds::new(&pose, &source.aabb, source.extra_cull_margin),
                 scale: pose.largest_scale() * source.lod_bias,
                 lod_bias: source.lod_bias,
@@ -1296,7 +1300,8 @@ impl World {
             if moves {
                 n.changed = self.picture;
             }
-            if moves || n.lod_bias != src.lod_bias {
+            if moves || n.lod_bias != src.lod_bias || n.bounds_override != src.bounds_override {
+                n.bounds_override = src.bounds_override;
                 (n.pose, n.lod_bias) = (src.pose, src.lod_bias);
                 n.moved |= moves;
                 let before = std::mem::replace(&mut n.bounds, Bounds::new(&n.pose, &src.aabb, src.extra_cull_margin));

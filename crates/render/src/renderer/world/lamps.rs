@@ -29,6 +29,8 @@ pub(super) fn key(source: &Object, mesh: &crate::Mesh, scene: &Batch, materials:
             (own.key(), own.revision(), bound.kind, source.edited).hash(&mut h);
         }
     }
+    // A wider margin can bring a caster within a lamp’s reach.
+    source.extra_cull_margin.to_bits().hash(&mut h);
     h.finish()
 }
 
@@ -210,6 +212,9 @@ impl World {
             let name = number(&mut last, &n.id);
             // Copies that changed just before the new list were never drawn from the old one.
             let same = known.get(&name).is_some_and(|(o, source)| {
+                if o.bounds_override != n.bounds_override {
+                    return false;
+                }
                 let looks = o.key == n.key && o.pose == n.pose && o.lod_bias == n.lod_bias;
                 n.solid && looks && source.changed.is_empty()
             });
@@ -223,7 +228,10 @@ impl World {
         for (i, revision) in &mut self.figures {
             let n = &mut self.nodes[*i];
             if let Some(then) = poses.get(&(n.id, n.key)).filter(|_| n.cast) {
-                (*revision, n.bounds) = *then;
+                *revision = then.0;
+                if n.bounds_override.is_none() {
+                    n.bounds = then.1;
+                }
             }
         }
     }
