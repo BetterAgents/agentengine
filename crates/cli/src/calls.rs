@@ -56,7 +56,8 @@ fn is_long(command: &str, words: &[Word]) -> bool {
 ///
 /// `call.json` says what to do, `out` and `errors` are what the work has printed, `state` is what it does now, and
 /// `end.json` how it ended. `front` is locked by who waits, `work` by who works, and `left` is there when the one who
-/// waited has gone without giving up. With `attended` the work ends then.
+/// waited has gone without giving up. With `attended` the work ends then. `given-up` is there when the one who waits
+/// has lost interest and still lives.
 struct Call {
     folder: PathBuf,
 }
@@ -223,12 +224,14 @@ impl Call {
             let said = errors.read(ended);
             // A client of `mcp` has no place for it.
             if !said.is_empty() && context.waits {
-                eprintln!("{said}");
+                crate::out::complain(&said);
             }
             if ended {
                 return self.end(context, &errors);
             }
             if let Err(problem) = context.go_on() {
+                // Whoever called still lives, and tells of it in `rounds`.
+                let _ = fs::write(self.folder.join("given-up"), "");
                 take_end(child);
                 return Err(problem);
             }
@@ -339,12 +342,28 @@ impl Call {
             }
             if alone {
                 cancelled.store(true, Ordering::Release);
+                tell_killed(&folder);
                 std::thread::sleep(FAREWELL);
                 let _ = fs::remove_dir_all(&folder);
                 std::process::exit(1);
             }
         }
     }
+}
+
+/// Leave the line of a call whose caller was killed, once. Whoever has left or given up has told of it already.
+fn tell_killed(folder: &Path) {
+    // Held until the line is written, as the end of the other thread is the end of the process.
+    static TOLD: Mutex<bool> = Mutex::new(false);
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if *told || ["left", "given-up"].iter().any(|name| folder.join(name).exists()) {
+        return;
+    }
+    *told = true;
+    let call = Call { folder: folder.to_owned() };
+    let bytes = ["out", "errors"].map(|name| folder.join(name).metadata().map_or(0, |data| data.len()));
+    let command = call.read()["command"].as_str().unwrap_or_default().to_owned();
+    crate::rounds::killed(&call.place(), &command, call.age(), bytes.iter().sum());
 }
 
 /// Somebody has to take the end of a child while this process lives, as in `mcp`.
@@ -446,6 +465,10 @@ pub fn work(folder: PathBuf) -> ExitCode {
     let end = json!({"problem": result.err().map(|problem| problem.to_value()), "pictures": context.pictures,
         "shots": shots});
     let _ = fs::write(folder.join("end.json"), end.to_string());
+    // It can be done before anybody has looked. Whoever waits holds this until the work has ended.
+    if locked(&folder.join("front")).is_some() {
+        tell_killed(&folder);
+    }
     ExitCode::SUCCESS
 }
 

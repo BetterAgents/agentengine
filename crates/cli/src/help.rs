@@ -29,6 +29,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   notes [N] [--wait]           what the player has said in the window, and the way to that moment. --done TEXT
   wait                         blocks until a call that was not done yet has ended, and prints its answer
   list, log, quit [--all]      what runs here; what happened and was printed; end it
+  rounds [--since 2h]          where your time and your mistakes went: calls, seconds, text and errors by command
   turn [--long] -- COMMAND     share processors with other builds. Use --quiet for measurements
   worktree NAME, doctor, mcp, hook   reuse a build in git, check this computer, serve MCP, errors after an edit
 Steps, alone as commands or in a SCRIPT:
@@ -754,6 +755,16 @@ wait                      as a command: blocks until the call that was not done 
 wait 0.5s                 as a step: lets real time pass, for a game that runs in a window
   run, restart, sweep, check, cook, echo, mod, test, critic, playtest, replay, worktree and `record --again` can
   return code 6 during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
+    ("rounds", "\
+rounds [--since TIME]     sum up the calls in this game since the last pause of 30 minutes, or since 2h ago
+  How much of the time passed in calls and how much between them, where calls side by side count once. For each
+  command: calls, their time added up, text that came back, errors. Then the kinds of errors and the five
+  slowest calls above a second. --all tells all commands and errors, --json is for a program. Code 6, not done yet, is no error.
+  Each call leaves a line in .x/rounds.jsonl: when, how long, the command, its exit code, the size of the answer
+  and the kind of error. Nothing that was typed or that the game says is in it. It never leaves this computer, and
+  holds the last few thousand calls in at most half a megabyte. A call that is killed leaves a line if it did
+  long work, such as a build, and else none.
+  AGENTENGINE_ROUNDS=off adds nothing more. Delete .x/rounds.jsonl and .x/rounds.old.jsonl to begin anew."),
     ("turn", "\
 turn [--long | --spare] -- COMMAND ..       share processors and pass the command's exit code on
 turn --quiet [--for 3m] [--strict] -- COMMAND ..    measure alone, then report other work and the clock

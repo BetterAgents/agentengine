@@ -8,7 +8,7 @@ use std::process::Command;
 
 /// The engine and what is built into it.
 const ENGINE: [(&str, &str); 12] = [
-    ("Agent Engine", include_str!("../../../../LICENSE-MIT")),
+    ("Agent Engine", include_str!("../../../../LICENSE")),
     // The published 0.2.1 crate omits the licence at the root of image_dds.
     ("bcdec_rs", include_str!("../../../assets/BCDEC-LICENSE.txt")),
     ("Godot Engine, parts of which are adapted here", include_str!("../../../canvas/GODOT-LICENSE.txt")),
@@ -25,7 +25,7 @@ const ENGINE: [(&str, &str); 12] = [
     ("Minimal AgX, a curve for bright light, after AgX by Troy Sobotka", include_str!("../../../gpu/AGX-LICENSE.txt")),
     (
         "Khronos PBR Neutral Tone Mapper, copyright The Khronos Group Inc., changed: a step that darkens is left out",
-        include_str!("../../../../LICENSE-APACHE"),
+        include_str!("../../../gpu/KHRONOS-LICENSE.txt"),
     ),
     ("FidelityFX Super Resolution 2, a port to Rust and WGSL", include_str!("../../../render/FSR-LICENSE.txt")),
 ];

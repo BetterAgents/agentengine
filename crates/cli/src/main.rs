@@ -45,6 +45,7 @@ mod process;
 mod recipe;
 mod recipes;
 mod reel;
+mod rounds;
 mod seen;
 mod setup;
 mod shared;
@@ -66,7 +67,7 @@ use args::{Args, duration};
 use launch::Start;
 use out::Context;
 use problem::{Kind, Problem, Result, closest};
-use std::io::Write;
+use rounds::{Answer, Round};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use step::Step;
@@ -83,7 +84,7 @@ impl From<agentengine_core::Fault> for Problem {
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "cook", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
-    "hook", "help", "echo", "voice", "mod", "motions", "mouths", "notes",
+    "hook", "help", "echo", "voice", "mod", "motions", "mouths", "notes", "rounds",
 ];
 
 fn main() -> ExitCode {
@@ -99,18 +100,27 @@ fn main() -> ExitCode {
         _ => {}
     }
     let words: Vec<Word> = std::env::args_os().skip(1).map(|word| word.to_string_lossy().as_ref().into()).collect();
-    let mut json = false;
-    let result = settings(words).and_then(|(mut context, command, args)| {
+    let round = Round::begin();
+    // Where the call was, and which, for its line in `rounds`.
+    let (mut folder, mut name, mut pictures) = (std::env::current_dir().unwrap_or_default(), String::new(), 0);
+    let (mut json, mut serves) = (false, false);
+    let result = settings(words, &mut folder).and_then(|(mut context, command, args)| {
         json = context.json;
+        name.clone_from(&command);
         if command == "mcp" && args.is_empty() {
+            serves = true;
             return mcp::serve(context);
         }
         if command == "turn" {
             // Whatever the command answers is the answer.
-            std::process::exit(turn::run(&context, args)?);
+            let code = turn::run(&context, args)?;
+            round.end(&context.folder, &command, Answer { code, ..Answer::default() });
+            std::process::exit(code);
         }
-        let folder = context.folder.clone();
         let result = calls::execute(&mut context, &command, args);
+        // `new` moves into the game.
+        folder.clone_from(&context.folder);
+        pictures = context.pictures.len();
         if !json && context.shots.len() > 1 {
             for note in seen::notes(&context.shots) {
                 context.say(&note);
@@ -120,20 +130,29 @@ fn main() -> ExitCode {
         if !matches!(command.as_str(), "notes" | "hook" | "version" | "--version")
             && let Some(news) = notes::news(&folder)
         {
-            let _ = writeln!(std::io::stderr(), "{news}");
+            out::complain(&news);
         }
         result
     });
-    let Err(problem) = result else { return ExitCode::SUCCESS };
+    let leave = |problem: Option<&Problem>| {
+        // The server tells of each call that it gets.
+        if !serves {
+            round.end(&folder, &name, Answer { problem, bytes: Some(rounds::said()), pictures, code: 0 });
+        }
+    };
+    let Err(problem) = result else {
+        leave(None);
+        return ExitCode::SUCCESS;
+    };
     if problem.is_told() {
         // The answer is there already.
     } else if json {
         Context::new(PathBuf::new(), None, out::PATIENCE)
             .say(&serde_json::json!({"error": problem.to_value()}).to_string());
     } else {
-        // With `2>&1 | head` nobody reads this either.
-        let _ = writeln!(std::io::stderr(), "{problem}");
+        out::complain(&problem.to_string());
     }
+    leave(Some(&problem));
     ExitCode::from(problem.kind as u8)
 }
 
@@ -156,15 +175,17 @@ fn own(words: &[Word]) -> usize {
 }
 
 /// Take the options that every command knows, and the name of the command.
-fn settings(mut words: Vec<Word>) -> Result<(Context, String, Vec<Word>)> {
+/// `place` becomes the folder of the call, also when the rest is wrong.
+fn settings(mut words: Vec<Word>, place: &mut PathBuf) -> Result<(Context, String, Vec<Word>)> {
     let others = words.split_off(own(&words));
     let mut args = Args::new("", words);
     let here = std::env::current_dir().map_err(|e| Problem::usage(format!("there is no working folder: {e}")))?;
-    let timeout = args.text("--timeout")?.map(|text| duration(&text)).transpose()?;
     let folder = args.text("-C")?.map_or_else(|| here.clone(), |folder| here.join(folder));
+    place.clone_from(&folder);
     if !folder.is_dir() {
         return Err(Problem::usage(format!("there is no folder {}", folder.display())));
     }
+    let timeout = args.text("--timeout")?.map(|text| duration(&text)).transpose()?;
     let mut context = Context::new(folder, timeout, out::PATIENCE);
     context.waits = true;
     context.json = args.flag("--json");
@@ -230,7 +251,10 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             };
             let name = args.need("a name")?.text;
             args.end()?;
-            new::run(context, &name, &wish)
+            new::run(context, &name, &wish)?;
+            context.folder.push(name);
+            rounds::begin(&context.folder);
+            Ok(())
         }
         "kits" => {
             let sheet = args.flag("--sheet");
@@ -315,6 +339,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         }
         "cook" => cook::run(context, &mut args),
         "echo" => echo::run(context, &mut args),
+        "rounds" => rounds::run(context, &mut args),
         "motions" | "mouths" => {
             let words: Vec<_> = args.left().into_iter().map(|word| word.text).collect();
             if command == "motions" { motions::run(context, &words) } else { mouths::run(context, &words) }
@@ -576,7 +601,7 @@ fn help(context: &mut Context, name: &str) -> Result<()> {
 #[test]
 fn the_sound_of_a_game_reaches_voice_and_its_name_the_others() {
     let read = |line: &str| {
-        let (context, _, rest) = settings(line.split(' ').map(Into::into).collect()).unwrap();
+        let (context, _, rest) = settings(line.split(' ').map(Into::into).collect(), &mut PathBuf::new()).unwrap();
         (context.game, rest.into_iter().map(|word| word.text).collect::<Vec<_>>().join(" "))
     };
     assert_eq!(read("voice --from a.wav --game b.wav").1, "--from a.wav --game b.wav");

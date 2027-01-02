@@ -49,18 +49,19 @@ Other optional verbs include `ui`, `act`, `scenes`, `scene`, `reload_scenes`, `i
 - Every wait has an end: 100 s for a call (50 s in `mcp`, 12 s while a first build goes on), 12 s for one answer, or
   `--timeout`. Long calls go on by themselves (`src/calls.rs`), builds in a [turn](../turns). `wait` brings the answer.
 - What an answer leaves out is said in its last line, with the option that shows it. `--json` leaves out nothing.
-- Scripts are read in full before running. They stop at the first failure and continue if a reader leaves (`| head`).
+- Scripts are read in full before running. They stop at the first failure, and go on without a reader (`| head`).
 - `run` and `restart` replace a game only after the new one answers. `test`, `check` and `critic` use `.x/aside`. On
   macOS, `.x/bin` keeps three builds and those in use, with their [library](../shared) and shaders unless a game has `voice`.
 - `restart` compares the last 5 s. `--effect` waits longer, `--no-effect` skips it. Only `record --again` accepts changes.
 - Writes stay in `.x` (ignored by Git), the build, named files, temporary files, the line of `turns` and the caches
   below, apart from what Cargo, Metal and calls write. `worktree --clean` briefly holds the worktree's `index.lock`.
+- Each call in a game leaves a line in `.x/rounds.jsonl` for `rounds`: nothing that was typed, never sent, at most half a
+  megabyte. Writing it cannot fail or hold up a call (`src/rounds.rs`).
 - `try` puts the state back also after a failed step, and after Ctrl-C with the next call. While a recording runs,
   `try`, `restart` and `call effect` ask for `record stop` first to keep the recording intact.
-- `mcp` writes nothing but messages to stdout, and refuses an argument that a tool does not know. The protocol, with
-  `initialize` (2024-11-05 to 2025-11-25) and without (2026-07-28), is written by hand: a library is async.
-- Few dependencies: the program does not contain the engine. So `src/compare.rs` reads recordings by itself, and
-  a test holds it to the format of `agentengine-sim`.
+- `mcp` writes only messages to stdout, and refuses unknown arguments. The protocol, with `initialize` (2024-11-05 to
+  2025-11-25) and without (2026-07-28), is written by hand: a library is async.
+- Few dependencies, and no engine in it. So `src/compare.rs` reads recordings, and a test holds it to `agentengine-sim`.
 
 ## Templates and pieces
 
@@ -93,8 +94,7 @@ Cargo rechecks the files on the next build and reports errors. `AGENTENGINE_EAGE
 
 - As a submodule the engine has to say the same in both games, to the last letter.
 - `worktree NAME` reuses builds on APFS and [Linux](../../docs/Linux.md#reuse-a-build-in-another-worktree), without
-  paths that macros read and the incremental cache. `--clean NAME` removes `target`, and in `.x` of its games
-  what is [made again](src/worktree/clean/games.rs).
+  paths that macros read and the incremental cache. `--clean NAME` removes `target` and [more](src/worktree/clean/games.rs).
 - A cargo without `agentengine turn --` waits for the build that runs ahead. In a script, it sees what `caller.rs` removes.
 - See [Linux](../../docs/Linux.md) for Vulkan and `doctor`. [Windows](../../docs/Windows.md) is only type checked.
 - Where a stuck game is busy is only told on macOS with the developer mode (`DevToolsSecurity -status`).

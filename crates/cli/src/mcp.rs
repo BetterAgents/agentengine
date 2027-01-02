@@ -5,7 +5,8 @@
 use crate::games::{self, Record};
 use crate::out::Context;
 use crate::pictures::Picture;
-use crate::problem::{Problem, Result, closest};
+use crate::problem::{Kind, Problem, Result, closest};
+use crate::rounds::{Answer, Round};
 use crate::seen::Seen;
 use crate::words::Word;
 use crate::{help, launch, notes, show};
@@ -206,6 +207,8 @@ impl Session {
             context.by = me();
             context.game = moment(&context.folder).map(|game| game.entry.pid.to_string()).or_else(|| self.game.clone());
             context.collect();
+            let round = Round::begin();
+            let before = context.folder.clone();
             let result = self.answer(&mut context, &call.name, &call.args);
             if call.name != "notes"
                 && let Some(news) = notes::news(&context.folder)
@@ -213,12 +216,27 @@ impl Session {
                 context.say(&news);
             }
             self.folders.insert(context.folder.clone());
+            let command = command(&call.name, &call.args).map_or_else(|_| String::new(), |(command, _)| command);
+            // Before the answer changes them.
+            let (mut folder, pictures) = (context.folder.clone(), context.pictures.len());
+            if let (Err(_), Some(asked)) = (&result, call.args["folder"].as_str()) {
+                // It can end before it gets there.
+                folder = before.join(asked);
+            }
+            let leave = |problem: Option<&Problem>, bytes: usize| {
+                round.end(&folder, &command, Answer { problem, bytes: Some(bytes as u64), pictures, code: 0 });
+            };
             lock(&self.shared.open).retain(|(id, _)| *id != call.id);
             if call.cancelled.load(Ordering::Acquire) {
                 // The protocol wants no answer then.
+                leave(Some(&Problem::new(Kind::Late, "cancelled")), 0);
                 continue;
             }
-            reply(&call.id, content(&mut context, result.err(), &mut seen), call.alone);
+            let problem = result.err();
+            let content = content(&mut context, problem.clone(), &mut seen);
+            let text = content["content"].as_array().into_iter().flatten().filter_map(|part| part["text"].as_str());
+            leave(problem.as_ref(), text.map(str::len).sum());
+            reply(&call.id, content, call.alone);
         }
         self.folders.iter().for_each(|folder| end_moments(folder));
         // A window can still be in use by a person.

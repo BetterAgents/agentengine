@@ -2,7 +2,7 @@
 name = "kits"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish = false
 description = "Shows and tests the finished pieces that games can take. No crate and no game depends on it"
 
