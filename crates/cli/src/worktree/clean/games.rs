@@ -36,6 +36,8 @@ const AGAIN: [&str; 20] = [
 const NAMED: usize = 8;
 /// Not worth a word.
 const SMALL: [&str; 5] = [".gitignore", ".DS_Store", "run.lock", "piece", "icon.res"];
+/// The same, if it is a file.
+const LOGS: [&str; 2] = ["rounds.jsonl", "rounds.old.jsonl"];
 
 #[derive(Default, PartialEq, Eq)]
 pub struct Found {
@@ -146,7 +148,8 @@ fn one(path: &Path, is_own: bool, found: &mut Found) -> Result<()> {
             Some(inside) => found.kept.push((path.to_owned(), Some(inside))),
             None => found.again.push(path.to_owned()),
         }
-    } else if !is(&SMALL) && (!is_folder || first(path, |file| !is_told(file))?.is_some()) {
+    } else if !(is(&SMALL) || is(&LOGS) && !is_folder) && (!is_folder || first(path, |file| !is_told(file))?.is_some())
+    {
         found.kept.push((path.to_owned(), None));
     }
     Ok(())

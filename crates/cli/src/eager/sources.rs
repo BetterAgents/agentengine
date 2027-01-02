@@ -31,7 +31,13 @@ fn build_settings(vars: impl Iterator<Item = (OsString, OsString)>) -> u64 {
         }
         !matches!(
             key.to_str(),
-            Some("_" | "AGENTENGINE_TURN" | "CARGO_MAKEFLAGS" | "CARGO_BUILD_JOBS" | "RUST_TEST_THREADS")
+            Some(
+                "_" | "AGENTENGINE_TURN"
+                    | "AGENTENGINE_ROUNDS"
+                    | "CARGO_MAKEFLAGS"
+                    | "CARGO_BUILD_JOBS"
+                    | "RUST_TEST_THREADS"
+            )
         )
     };
     let mut values: Vec<_> = vars.filter(matters).collect();
@@ -322,7 +328,7 @@ mod tests {
         ] {
             assert_ne!(none, key(name));
         }
-        for name in ["AGENTENGINE_TURN", "CARGO_MAKEFLAGS", "CARGO_BUILD_JOBS"] {
+        for name in ["AGENTENGINE_TURN", "AGENTENGINE_ROUNDS", "CARGO_MAKEFLAGS", "CARGO_BUILD_JOBS"] {
             assert_eq!(none, key(name));
         }
     }

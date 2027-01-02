@@ -13,6 +13,7 @@ mod mods;
 mod new;
 mod play;
 mod processes;
+mod rounds;
 #[cfg(target_os = "macos")]
 mod shared;
 mod sweep;

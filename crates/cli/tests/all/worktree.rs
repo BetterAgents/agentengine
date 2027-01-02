@@ -1140,15 +1140,19 @@ fn a_worktree_with_saved_games_goes_only_with_a_clear_word() {
     write(&two, "game/.x/assets/blobs/1", "cooked");
     write(&two, "game/.x/run.lock", "");
     write(&two, "game/.x/saves/one.json", "saved");
+    write(&two, "game/.x/rounds.jsonl", "{}");
+    write(&two, "game/.x/rounds.old.jsonl/mine", "no log");
     write(&two, "game/.x/playtest/1-crash.play", "step 5");
     // A submodule goes away too, and so do its games.
     let info = good(&two.join("wheel"), "git", &["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]);
     write(Path::new("/"), info.trim().trim_start_matches('/'), ".x/\n");
     write(&two, "wheel/kits/.x/my.play", "step 5");
     let said = refused(root, remove);
-    says(&said, &["saved games", "game/.x/playtest because of game/.x/playtest/1-crash.play, game/.x/saves"]);
+    let crash = "game/.x/playtest because of game/.x/playtest/1-crash.play";
+    says(&said, &["saved games", crash, ", game/.x/rounds.old.jsonl, game/.x/saves"]);
     says(&said, &[", wheel/kits/.x/my.play", "copy", "--remove two --delete-saves"]);
-    assert!(!said.contains("assets") && !said.contains("run.lock"), "{said}");
+    assert!(!said.contains("assets") && !said.contains("run.lock") && !said.contains("rounds.jsonl"), "{said}");
+    fs::remove_dir_all(two.join("game/.x/rounds.old.jsonl")).unwrap();
     fs::remove_dir_all(two.join("game/.x/saves")).unwrap();
     fs::remove_dir_all(two.join("game/.x/playtest")).unwrap();
     says(&refused(root, remove), &["two has", ": wheel/kits/.x/my.play"]);

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The settings that hold for a whole call.
@@ -46,6 +46,16 @@ const AFTER_BUILD: Duration = Duration::from_secs(15);
 pub const LONG: Duration = Duration::from_secs(900);
 /// Enough for a look at a part of a state, and little enough to pay for.
 pub const LINES: usize = 80;
+
+/// How many bytes this process has printed for whoever called.
+pub static SAID: AtomicU64 = AtomicU64::new(0);
+
+/// Say what is wrong, beside the answer.
+pub fn complain(text: &str) {
+    SAID.fetch_add(text.len() as u64 + 1, Ordering::Relaxed);
+    // With `2>&1 | head` nobody reads this either.
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
 
 impl Context {
     pub fn new(folder: PathBuf, timeout: Option<Duration>, patience: Duration) -> Self {
@@ -91,6 +101,7 @@ impl Context {
             }
             None if self.unread => {}
             None => {
+                SAID.fetch_add(text.len() as u64 + 1, Ordering::Relaxed);
                 let mut out = std::io::stdout().lock();
                 // The rest of a script still has to run, and the exit code to tell how it went.
                 self.unread = writeln!(out, "{text}").and_then(|()| out.flush()).is_err();
