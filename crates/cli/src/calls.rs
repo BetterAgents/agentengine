@@ -208,7 +208,8 @@ impl Call {
 
     /// Print what the work says until it is done, somebody has lost interest or the time is over.
     fn follow(self, context: &mut Context, mut child: Option<Child>) -> Result<()> {
-        let waits = File::options().append(true).create(true).open(self.folder.join("waits")).ok();
+        // Windows locks only what can be read.
+        let waits = File::options().read(true).append(true).create(true).open(self.folder.join("waits")).ok();
         let waits = waits.filter(|file| file.try_lock_shared().is_ok());
         let (mut out, mut errors) = (Tail::new(&self, "out"), Tail::new(&self, "errors"));
         let mut pause = Duration::from_millis(1);
