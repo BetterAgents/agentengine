@@ -25,8 +25,10 @@ fn a_game_for_each_note_beside_the_others() {
     let pid = format!("--game {new}");
     says(&said, &["points at coin", &pid, "the floor is new", "tick 5"]);
     assert!(!game.good(&["hash", "--game", &first[0].to_string()]).contains("note 1"), "it is read");
-    // Again is a new game in place of that one, and nobody else's.
-    game.good(&["notes", "1"]);
+    // Again is a new game in place of that one, and nobody else's. A script then gets its answer and not the whole page.
+    let said = game.good(&["notes", "1", "step 1"]);
+    says(&said, &["1  \"too high\"", "the floor is new", "tick 4"]);
+    assert!(!said.contains("points at") && !said.contains("when it is repaired"), "{said}");
     let now = game.games();
     assert!(now.len() == 2 && now.contains(&first[0]) && !now.contains(&new), "{first:?} {new} {now:?}");
 

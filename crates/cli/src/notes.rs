@@ -318,7 +318,8 @@ fn is_note_of(game: &Game, context: &Context) -> bool {
 /// note before, if `beside` does not keep that.
 fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], beside: bool) -> Result<()> {
     if !context.json {
-        let lines = page(root, note);
+        // Whoever comes back with a script knows it.
+        let lines = if note.is_read && !steps.is_empty() { vec![note.line()] } else { page(root, note) };
         context.answer(lines, &Value::Null, "");
     }
     let _ = File::create(note.folder.join("read"));
@@ -370,6 +371,9 @@ fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], beside: b
         context.say(&value.to_string());
     } else {
         let mut lines = reached(note, &way, pid, player, &name);
+        if note.is_read && !steps.is_empty() {
+            lines.retain(|line| !line.starts_with("when it is repaired"));
+        }
         lines.extend(ended.iter().map(|pid| format!("  it replaces process {pid}, which `--beside` would keep")));
         context.say(&lines.join("\n"));
     }

@@ -11,6 +11,8 @@ use agentengine_sim::Replay;
 use std::fs;
 use std::path::Path;
 
+const CANNOT: &str = "it cannot play the last seconds: ";
+
 impl<G: Game> Host<G> {
     /// `played` says whether this build has played the last seconds and come to the same state. If not, the state of the
     /// note is loaded. Then `astray` is the first tick after which this build goes another way, if it could play them, and
@@ -25,7 +27,7 @@ impl<G: Game> Host<G> {
         let (played, astray) = match self.play_note(&folder, &now, &mut said) {
             Ok(astray) => (astray.is_none(), astray),
             Err(fault) => {
-                said.push(format!("it cannot play the last seconds: {}", fault.cause));
+                said.push(format!("{CANNOT}{}", fault.cause));
                 (false, None)
             }
         };
@@ -33,6 +35,8 @@ impl<G: Game> Host<G> {
             let told = self.session.log(Tick(0)).len();
             self.session.load(&now)?;
             self.forget_ticks();
+            // That the files are others is said once, by the state.
+            said.retain(|one| one.starts_with(CANNOT));
             // What this build does not know any more is left out, and its files can be others.
             self.told_since(told, &mut said);
         }
