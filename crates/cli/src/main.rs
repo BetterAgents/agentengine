@@ -246,6 +246,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             args.end()?;
             new::run(context, &name, &wish)?;
             context.folder.push(name);
+            rounds::begin(&context.folder);
             Ok(())
         }
         "kits" => {

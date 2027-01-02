@@ -350,10 +350,13 @@ impl Call {
 
 /// Leave the line of a call whose caller was killed, once. Whoever has left or given up has told of it already.
 fn tell_killed(folder: &Path) {
-    static TOLD: AtomicBool = AtomicBool::new(false);
-    if ["left", "given-up"].iter().any(|name| folder.join(name).exists()) || TOLD.swap(true, Ordering::AcqRel) {
+    // Held until the line is written, as the end of the other thread is the end of the process.
+    static TOLD: Mutex<bool> = Mutex::new(false);
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if *told || ["left", "given-up"].iter().any(|name| folder.join(name).exists()) {
         return;
     }
+    *told = true;
     let call = Call { folder: folder.to_owned() };
     let bytes = ["out", "errors"].map(|name| folder.join(name).metadata().map_or(0, |data| data.len()));
     let command = call.read()["command"].as_str().unwrap_or_default().to_owned();

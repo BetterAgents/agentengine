@@ -23,7 +23,6 @@ const LARGE: u64 = 256 * 1024;
 /// fits counts. All others are told by their exit code.
 const KINDS: &[(&str, &str)] = &[
     ("cancelled", "cancelled"),
-    ("panicked", "the game panicked"),
     ("no component, type, field or function is called", "no type, field or function of this name"),
     ("has no part", "no part of this name"),
     ("has no option", "no option of this name"),
@@ -41,11 +40,12 @@ const KINDS: &[(&str, &str)] = &[
     (" failed; ", "tests failed"),
     ("does not agree", "a recording does not agree"),
     ("did not come true", "it did not come true in time"),
-    ("expected `", "something else was expected"),
+    ("expected ", "something else was expected"),
     ("does not know what to do with", "words that the command does not know"),
     ("do not go together", "options that do not go together"),
     ("cannot take a quiet turn", "no quiet turn"),
     ("GB are free", "the disk is nearly full"),
+    ("panicked", "the game panicked"),
 ];
 /// After a pause as long as this, in milliseconds, somebody begins anew. It counts for nobody's time.
 const PAUSE: u64 = 30 * 60 * 1000;
@@ -80,7 +80,7 @@ impl Round {
             None if code != 0 => line["error"] = format!("exit code {code}").into(),
             None => {}
         }
-        write(folder, command == "new" && code == 0, &line);
+        write(folder, &line);
     }
 }
 
@@ -101,21 +101,32 @@ pub fn killed(folder: &Path, command: &str, age: Duration, bytes: u64) {
     let error = "killed before its answer";
     let line = json!({"at": now().saturating_sub(ms), "ms": ms, "command": known(command), "bytes": bytes,
         "error": error});
-    write(folder, false, &line);
+    write(folder, &line);
 }
 
 fn now() -> u64 {
     crate::launch::stamp() as u64
 }
 
-/// The `.x` of the nearest game above, and of no other project.
+/// A new game has no `.x` yet. Somebody who reads its log wants the beginning too.
+pub fn begin(game: &Path) {
+    if is_on() && game.join(".x").symlink_metadata().is_err() {
+        let _ = crate::games::folder(game, "log");
+    }
+}
+
+fn is_on() -> bool {
+    std::env::var_os("AGENTENGINE_ROUNDS").is_none_or(|value| value != "off")
+}
+
+/// The `.x` of the nearest game above, and of no other project. Git has to leave out what lies in it.
 fn place(folder: &Path) -> Option<PathBuf> {
     // `-C ../other` is not below this folder.
     let folder = fs::canonicalize(folder).ok()?;
     for above in folder.ancestors() {
         let x = above.join(".x");
         if is(&x, fs::FileType::is_dir) {
-            return Some(x);
+            return x.join(".gitignore").exists().then_some(x);
         }
         if above.join(".git").exists() {
             break;
@@ -142,6 +153,8 @@ fn known(command: &str) -> &str {
 /// So that the same mistake with another name counts as the same.
 fn kind(problem: &Problem) -> &'static str {
     let line = problem.cause.lines().next().unwrap_or_default();
+    // What was typed stands between these, and could hold any of the words.
+    let line = line.split('`').step_by(2).collect::<Vec<_>>().join("`");
     let known = KINDS.iter().find(|(part, _)| line.contains(part)).map(|(_, told)| *told);
     known.unwrap_or(match problem.kind {
         Kind::No => "refused, failed or different",
@@ -154,28 +167,38 @@ fn kind(problem: &Problem) -> &'static str {
 }
 
 /// All at once and only ever at the end, so calls side by side do not mix their lines.
-fn write(folder: &Path, is_new: bool, line: &Value) {
-    if std::env::var_os("AGENTENGINE_ROUNDS").is_some_and(|value| value == "off") {
+fn write(folder: &Path, line: &Value) {
+    if !is_on() {
         return;
-    }
-    if is_new {
-        // Nothing else has made it yet. Somebody who reads the log of a game wants its beginning too.
-        let _ = crate::games::folder(folder, "log");
     }
     let Some(x) = place(folder) else { return };
     let (path, before) = (x.join(NOW), x.join(BEFORE));
     let size = || path.symlink_metadata().map_or(0, |data| data.len());
-    let is_ours = |path: &Path| path.symlink_metadata().is_err() || is(path, fs::FileType::is_file);
-    // If it could not make room, it is full.
-    if !is_ours(&path) || size() > 2 * LARGE {
+    // With one look, as somebody can make room between two.
+    let is_ours = |path: &Path| path.symlink_metadata().map_or(true, |data| data.is_file());
+    // Windows locks only what can be read.
+    let open = || File::options().create(true).read(true).append(true).open(&path).ok().filter(|_| is_ours(&path));
+    if !is_ours(&path) {
         return;
     }
-    // Windows locks only what can be read.
-    let Ok(mut file) = File::options().create(true).read(true).append(true).open(&path) else { return };
-    let _ = file.write_all(format!("{line}\n").as_bytes());
+    let Some(mut file) = open() else { return };
     // Of two who find it full, the second finds the next file there, which is small.
     if size() > LARGE && file.try_lock().is_ok() && size() > LARGE && is_ours(&before) {
         let _ = fs::rename(&path, before);
+        let Some(next) = open() else { return };
+        file = next;
+    }
+    // Nobody could make room.
+    if size() > 2 * LARGE {
+        return;
+    }
+    let line = format!("{line}\n");
+    for _ in 0..3 {
+        // On Windows it fails while another one holds the lock, which is for a moment.
+        if file.write_all(line.as_bytes()).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -186,7 +209,8 @@ struct Call {
     command: String,
     /// `None` if it was killed.
     code: Option<u64>,
-    bytes: u64,
+    /// `None` if nobody knows.
+    bytes: Option<u64>,
     error: Option<String>,
 }
 
@@ -194,12 +218,14 @@ impl Call {
     fn read(line: &str) -> Option<Self> {
         // After a line that was cut off by a full disk the next one is in the same.
         let value: Value = serde_json::from_str(&line[line.rfind("{\"at\":")?..]).ok()?;
+        // So large that no sum of them is too large, whatever stands in the file.
+        let number = |name: &str| value[name].as_u64().map(|number| number.min(1 << 48));
         Some(Self {
-            at: value["at"].as_u64()?,
-            ms: value["ms"].as_u64()?,
+            at: number("at")?,
+            ms: number("ms")?,
             command: value["command"].as_str()?.to_owned(),
             code: value["code"].as_u64(),
-            bytes: value["bytes"].as_u64().unwrap_or(0),
+            bytes: number("bytes"),
             error: value["error"].as_str().map(str::to_owned),
         })
     }
@@ -259,8 +285,13 @@ fn times(calls: &[Call]) -> (u64, u64) {
 struct Sum {
     calls: u64,
     ms: u64,
-    bytes: u64,
+    bytes: Option<u64>,
     errors: u64,
+}
+
+/// What nobody knows adds nothing.
+fn both(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.zip(b).map(|(a, b)| a + b).or(a).or(b)
 }
 
 pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
@@ -294,7 +325,7 @@ fn tell(calls: &[Call], earlier: usize, most: usize) -> (Vec<String>, Value) {
     let mut errors: BTreeMap<&str, (u64, Vec<&str>)> = BTreeMap::new();
     for call in calls {
         let sum = commands.entry(&call.command).or_default();
-        (sum.calls, sum.ms, sum.bytes) = (sum.calls + 1, sum.ms + call.ms, sum.bytes + call.bytes);
+        (sum.calls, sum.ms, sum.bytes) = (sum.calls + 1, sum.ms + call.ms, both(sum.bytes, call.bytes));
         if let Some(error) = &call.error {
             sum.errors += 1;
             let (count, by) = errors.entry(error).or_default();
@@ -332,12 +363,18 @@ fn tell(calls: &[Call], earlier: usize, most: usize) -> (Vec<String>, Value) {
         rest = Sum {
             calls: rest.calls + sum.calls,
             ms: rest.ms + sum.ms,
-            bytes: rest.bytes + sum.bytes,
+            bytes: both(rest.bytes, sum.bytes),
             errors: rest.errors + sum.errors,
         };
     }
     let row = |name: &str, sum: &Sum| {
-        vec![name.to_owned(), sum.calls.to_string(), time(sum.ms), size(sum.bytes), sum.errors.to_string()]
+        vec![
+            name.to_owned(),
+            sum.calls.to_string(),
+            time(sum.ms),
+            sum.bytes.map_or_else(|| "?".into(), size),
+            sum.errors.to_string(),
+        ]
     };
     let mut rows: Vec<_> = commands.iter().take(most).map(|(name, sum)| row(name, sum)).collect();
     rows.extend((rest.calls > 0).then(|| row("others", &rest)));
@@ -393,10 +430,11 @@ mod tests {
     #[test]
     fn the_kind_of_an_error_holds_only_words_of_this_program() {
         for (problem, expected) in [
-            (Problem::no("no component, type, field or function is called `hunter2`"), KINDS[2].1),
+            (Problem::no("no component, type, field or function is called `hunter2`"), KINDS[1].1),
             (Problem::new(Kind::NoGame, "no game runs: it panicked after tick 5: hunter2"), "the game panicked"),
             (Problem::new(Kind::NoGame, "no game runs in /home/hunter2"), "no game runs, or it is not clear which"),
-            (Problem::usage("hunter2 `a` b` hunter2"), "wrong usage"),
+            (Problem::usage("there is no command `panicked`"), "no command of this name"),
+            (Problem::usage("`has no part`"), "wrong usage"),
             (Problem::told(Kind::Build), "it does not compile"),
         ] {
             assert_eq!(kind(&problem), expected);
@@ -443,6 +481,10 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
+        // Nonsense in the file is no reason to panic.
+        let huge = format!("{{\"at\":{0},\"ms\":{0},\"command\":\"turn\",\"code\":0}}", u64::MAX);
+        let text = tell(&[Call::read(&huge).unwrap(), Call::read(&huge).unwrap()], 0, 8).0.join("\n");
+        assert!(text.contains("  ?  "), "{text}");
         assert_eq!(value["in_calls"], 210.);
         assert_eq!(value["commands"].as_array().unwrap().len(), 4);
     }
@@ -451,7 +493,7 @@ mod tests {
     fn it_stays_small_and_whole_with_many_who_write() {
         let folder = tempfile::tempdir().unwrap();
         let x = folder.path().join(".x");
-        fs::create_dir(&x).unwrap();
+        crate::games::folder(folder.path(), "log").unwrap();
         // Somebody was cut off in the middle of a line.
         fs::write(x.join(NOW), "{\"at\":1,\"ms\":2,\"comm").unwrap();
         let inside = folder.path().join("src");
@@ -472,7 +514,7 @@ mod tests {
             Round::begin().end(&inside, "state", Answer { problem: Some(&problem), ..Answer::default() });
         }
         let size = |name: &str| x.join(name).metadata().unwrap().len();
-        assert!(size(NOW) + size(BEFORE) < 2 * LARGE + 1000);
+        assert!(size(NOW) + size(BEFORE) < 2 * LARGE + 1000 && size(BEFORE) > LARGE);
         assert_eq!(read(&x).last().unwrap().error.as_deref(), Some("wrong usage"));
         // If nothing can make room it stays as it is, and nobody follows a link.
         fs::remove_file(x.join(BEFORE)).unwrap();
@@ -480,6 +522,10 @@ mod tests {
         fs::write(x.join(NOW), vec![b' '; 2 * LARGE as usize + 1]).unwrap();
         Round::begin().end(&inside, "state", Answer::default());
         assert_eq!(size(NOW), 2 * LARGE + 1);
+        // Later it can.
+        fs::remove_dir(x.join(BEFORE)).unwrap();
+        Round::begin().end(&inside, "state", Answer::default());
+        assert!(size(BEFORE) > LARGE && read(&x).len() == 1);
         #[cfg(unix)]
         {
             let other = folder.path().join("other");

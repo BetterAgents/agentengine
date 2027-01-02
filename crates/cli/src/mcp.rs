@@ -203,10 +203,16 @@ impl Session {
             context.game = self.game.clone();
             context.collect();
             let round = Round::begin();
+            let before = context.folder.clone();
             let result = self.answer(&mut context, &call.name, &call.args);
             let command = command(&call.name, &call.args).map_or_else(|_| String::new(), |(command, _)| command);
             // Before the answer changes them.
-            let (folder, pictures) = (context.folder.clone(), context.pictures.len());
+            let (mut folder, pictures) = (context.folder.clone(), context.pictures.len());
+            if let (Err(_), Some(asked)) = (&result, call.args["folder"].as_str()) {
+                // It can end before it gets there.
+                let asked = before.join(asked);
+                folder = if asked.is_dir() { asked } else { folder };
+            }
             let leave = |problem: Option<&Problem>, bytes: usize| {
                 round.end(&folder, &command, Answer { problem, bytes: Some(bytes as u64), pictures, code: 0 });
             };
