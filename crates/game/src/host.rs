@@ -874,7 +874,13 @@ impl Host<dyn AnyGame> {
         if down && name.starts_with("new pad ") && self.menu.writes() {
             return Err(Fault::new("a text field is open, and it gets the next press").fix("leave the field first"));
         }
-        let new = if down { self.session.controls.newcomer(name)? } else { None };
+        let new = match down {
+            true => self.session.controls.newcomer(name)?,
+            false => self.session.controls.let_go_new(name),
+        };
+        if let Some(name) = new.as_deref().filter(|_| down && ticks.is_none()) {
+            self.session.controls.hold_new(name);
+        }
         let name = new.as_deref().unwrap_or(name);
         let plain = self.session.controls.plain(name);
         let is_action = self.session.controls.bindings().actions().contains_key(plain);

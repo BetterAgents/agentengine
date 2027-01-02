@@ -72,12 +72,26 @@ pub struct Client {
     pub crash: Option<Crash>,
 }
 
+/// Give the port back with the end of the connection, and not half a minute later. Whoever closes has read every answer,
+/// so nothing is lost. The standard library has no way for it yet, so on Windows the port stays taken.
+fn free_port(stream: &TcpStream) {
+    #[cfg(unix)]
+    let _ = rustix::net::sockopt::set_socket_linger(stream, Some(Duration::ZERO));
+    #[cfg(not(unix))]
+    let _ = stream;
+}
+
 impl Entry {
     /// `None` when the game is gone; its file is then removed.
     pub fn connect(&self) -> Result<Option<Client>, Failure> {
         let address = (Ipv4Addr::LOCALHOST, self.port).into();
         let stream = match TcpStream::connect_timeout(&address, REACH) {
             Ok(stream) => stream,
+            // Each connection takes a port. A script that asks often, for eight games at once, can need all of them.
+            Err(e) if e.kind() == ErrorKind::AddrNotAvailable => {
+                let cause = format!("cannot reach {} (process {}): {e}", self.name, self.pid);
+                return Err(Failure::new(cause, "all ports of this computer are in use: wait for half a minute"));
+            }
             // A game listens until its process ends or it removes the file itself.
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
                 self.remove();
@@ -85,6 +99,7 @@ impl Entry {
             }
             Err(e) => return Err(Failure::new(format!("cannot reach {} (process {}): {e}", self.name, self.pid), "")),
         };
+        free_port(&stream);
         match self.greet(stream) {
             Ok(client) => Ok(Some(client)),
             // Another program may have been given the port since.
@@ -189,4 +204,21 @@ impl Client {
             }
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_port_is_free_as_soon_as_its_connection_has_ended() {
+    use rustix::net::{AddressFamily, SocketAddrV4, SocketType, bind, socket};
+    let game = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let is_free_after = |prepare: fn(&TcpStream)| {
+        let stream = TcpStream::connect(game.local_addr().unwrap()).unwrap();
+        let _other = game.accept().unwrap();
+        prepare(&stream);
+        let port = stream.local_addr().unwrap().port();
+        drop(stream);
+        let next = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+        bind(&next, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok()
+    };
+    assert!(!is_free_after(|_| {}) && is_free_after(free_port));
 }

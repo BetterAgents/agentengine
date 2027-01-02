@@ -86,6 +86,7 @@ pub fn defaults(file: &str, name: &str) -> BTreeMap<String, String> {
         file.lines().skip_while(|line| *line != head).skip(1).take_while(|line| *line != "}").map(str::trim).collect();
     let pair = |text: &str| {
         let (field, value) = text.split_once(": ")?;
+        let field = field.trim_start_matches("r#");
         let is_name = !field.is_empty() && field.chars().all(|c| c.is_alphanumeric() || c == '_');
         is_name.then(|| (field.to_owned(), value.trim_end_matches(',').to_owned()))
     };
@@ -157,6 +158,7 @@ pub fn data(file: &str, name: &str) -> Option<String> {
             if is_enum || text.starts_with("pub ") {
                 out.append(&mut comment);
                 let field = text.trim_start_matches("pub ").split(':').next().unwrap_or_default();
+                let field = field.trim_start_matches("r#");
                 // `none()` is a helper of whoever has written it.
                 let is_told = |value: &&String| !is_enum && !deep && !value.ends_with("()");
                 let value = known.get(field).filter(is_told).map(|value| format!("= {value}"));
@@ -254,6 +256,7 @@ pub struct Wolf {
     #[reflect(min = 1)]
     pub legs: u32,
     pub place: Vec3,
+    pub r#loop: bool,
     hidden: bool,
 }
 
@@ -263,6 +266,7 @@ impl Default for Wolf {
             sight: 7.,
             legs: 4,
             place: Vec3::new(0., 1., 0.),
+            r#loop: true,
             hidden: false,
         }
     }
@@ -286,7 +290,8 @@ pub enum Mood {
     fn a_type_comes_with_its_limits_and_what_it_is_at_first() {
         let text = data(FILE, "Wolf").unwrap();
         let wanted = "/// Bites.\npub struct Wolf {\n    /// How far it sees.\n    pub sight: f32, // 0 to 90, = 7.\n    \
-                      pub legs: u32, // at least 1, = 4\n    pub place: Vec3, // = Vec3::new(0., 1., 0.)\n}";
+                      pub legs: u32, // at least 1, = 4\n    pub place: Vec3, // = Vec3::new(0., 1., 0.)\n    \
+                      pub r#loop: bool, // = true\n}";
         assert_eq!(text, wanted);
         let other = "\nconst PACES: Also = Also {\n    key: \"paces\",\n    doc: \"In paces: \\\n          2 are near.\",\n    \
                      min: 0.5,\n    max: 90.,\n};\n";
