@@ -324,7 +324,8 @@ fn last(path: &str) -> &str {
 
 /// The name of a part: of `walk: Vec3 = ..`, of `play("state", fade)`, of `{ walk: .. }` or of `"jump"`.
 fn name(code: &str) -> &str {
-    let start = code.trim_start_matches("type ").trim_start_matches(['{', ' ', '"']);
+    // A file has `loop` for what code calls `r#loop`.
+    let start = code.trim_start_matches("type ").trim_start_matches(['{', ' ', '"']).trim_start_matches("r#");
     let end = start.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(start.len());
     &start[..end]
 }
@@ -587,5 +588,7 @@ Goal = { point: Vec3 } | \"home\"";
             "{text}"
         );
         assert!(part(&lines(WALKS), "fly").is_none());
+        let text = part(&lines("pub struct Effect {\n    pub r#loop: bool, // = true\n}"), "loop").unwrap();
+        assert_eq!(text, ["Effect: r#loop: bool = true"]);
     }
 }
