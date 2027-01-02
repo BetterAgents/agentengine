@@ -64,16 +64,21 @@ struct Look {
     node: Option<NodeId>,
     /// What the node has.
     now: Vec<Instance>,
+    priority: i32,
+}
+
+struct Group {
+    own: Decal,
     next: Vec<Instance>,
     /// The first entity with it, for an order that follows from the state alone.
     first: usize,
-    priority: i32,
 }
 
 #[derive(Default)]
 pub struct Decals {
     cube: Option<render::Mesh>,
     looks: Vec<Look>,
+    groups: Vec<Group>,
     library: u32,
     /// Around those that not everything takes.
     boxes: Vec<Aabb>,
@@ -88,9 +93,9 @@ fn cube() -> render::Mesh {
     render::Mesh::single(surface).expect("a box is a mesh")
 }
 
-fn material(own: &Decal, library: &Library) -> render::Material {
+fn sign(own: &Decal, library: &Library) -> Sign {
     let (shape, numbers) = numbers(own.shape);
-    render::Material::new(Sign {
+    Sign {
         shape: if own.picture.is_some() { PICTURE } else { shape },
         numbers: Vec4::new(numbers[0], numbers[1], numbers[2], numbers[3]),
         soft: own.soft,
@@ -100,7 +105,7 @@ fn material(own: &Decal, library: &Library) -> render::Material {
         bumpy: own.normal.is_some(),
         picture: own.picture.as_ref().map_or(Texture::White, |file| library.texture(file)),
         bumps: own.normal.as_ref().map_or(Texture::White, |file| library.texture(file)),
-    })
+    }
 }
 
 impl Decals {
@@ -109,7 +114,7 @@ impl Decals {
             self.clear(scene);
             self.library = now.library.version();
         }
-        self.looks.iter_mut().for_each(|look| look.next.clear());
+        let mut count = 0;
         self.boxes.clear();
         let mut all: Vec<_> = now.world.all::<Decal>().filter(|(entity, _)| now.shows(*entity)).collect();
         // Within one look the older ones lie below.
@@ -121,16 +126,19 @@ impl Decals {
                 continue;
             }
             let own = shared(decal);
-            let known = self.looks.iter().position(|look| look.own == own).unwrap_or_else(|| {
-                let material = material(&own, now.library);
-                let (now, next) = (Vec::new(), Vec::new());
-                self.looks.push(Look { own, material, node: None, now, next, first: 0, priority: 0 });
-                self.looks.len() - 1
+            let group = self.groups[..count].iter().position(|g| g.own == own).unwrap_or_else(|| {
+                let at = count;
+                count += 1;
+                let first = entity.index();
+                if let Some(group) = self.groups.get_mut(at) {
+                    group.own = own;
+                    group.first = first;
+                    group.next.clear();
+                } else {
+                    self.groups.push(Group { own, next: Vec::new(), first });
+                }
+                at
             });
-            let look = &mut self.looks[known];
-            if look.next.is_empty() {
-                look.first = entity.index();
-            }
             let sides = Vec3::new(decal.size.x.max(1e-4), decal.depth.max(1e-4) * 2., decal.size.y.max(1e-4));
             let transform = Transform3D { basis: place.basis.scaled_local(sides), origin: place.origin };
             let scale = place.basis.get_scale();
@@ -140,55 +148,69 @@ impl Decals {
             let custom = [sides.x * scale.x.abs(), sides.z * scale.z.abs(), sides.y, chance];
             let color = decal.paint();
             let color = color.with_alpha(f64::from(color.a * strength));
-            look.next.push(Instance { transform, color, custom });
+            self.groups[group].next.push(Instance { transform, color, custom });
             if decal.on == Paints::Scenery && !others.is_empty() {
                 self.boxes.push(crate::stage::around(transform, Aabb::new(Vec3::splat(-0.5), Vec3::ONE)));
             }
         }
-        self.commit(scene);
+        self.groups.truncate(count);
+        self.commit(scene, now.library);
         let touched = others.iter().filter(|(_, around)| self.boxes.iter().any(|own| own.intersects(*around)));
         scene.again.clear();
         scene.again.extend(touched.map(|(node, _)| (*node, AGAIN)));
     }
 
-    fn commit(&mut self, scene: &mut Scene) {
-        self.looks.retain(|look| {
-            if look.next.is_empty()
-                && let Some(node) = look.node
-            {
+    fn commit(&mut self, scene: &mut Scene, library: &Library) {
+        // A node belongs to a place in the drawing order. Assign the places
+        // only after grouping, since the oldest mark need not be first.
+        self.groups.sort_by_key(|g| (g.own.on != Paints::Scenery, g.own.priority, g.first));
+        for look in self.looks.drain(self.groups.len().min(self.looks.len())..) {
+            if let Some(node) = look.node {
                 scene.remove(node);
             }
-            !look.next.is_empty()
-        });
-        self.looks.sort_by_key(|look| (look.own.on != Paints::Scenery, look.own.priority, look.first));
+        }
         let cube = self.cube.get_or_insert_with(cube);
-        for (i, look) in self.looks.iter_mut().enumerate() {
-            let base = if look.own.on == Paints::Scenery { FIRST } else { LAST };
+        for (i, group) in self.groups.iter_mut().enumerate() {
+            let base = if group.own.on == Paints::Scenery { FIRST } else { LAST };
             let priority = base + (i as i32).min(40_000);
+            if i == self.looks.len() {
+                self.looks.push(Look {
+                    own: group.own.clone(),
+                    material: render::Material::new(sign(&group.own, library)),
+                    node: None,
+                    now: Vec::new(),
+                    priority,
+                });
+            }
+            let look = &mut self.looks[i];
+            if look.own != group.own {
+                look.material.set(sign(&group.own, library)).expect("a decal always uses Sign");
+                look.own.clone_from(&group.own);
+            }
             // The renderer has less to do while their number stays: the rest are boxes without a size.
             let nothing =
-                Transform3D { basis: agentengine_core::Basis::from_scale(Vec3::ZERO), ..look.next[0].transform };
-            let count = look.next.len().next_multiple_of(16);
-            look.next.resize(count, Instance { transform: nothing, ..Instance::default() });
+                Transform3D { basis: agentengine_core::Basis::from_scale(Vec3::ZERO), ..group.next[0].transform };
+            let count = group.next.len().next_multiple_of(16);
+            group.next.resize(count, Instance { transform: nothing, ..Instance::default() });
             match look.node {
                 Some(node) => {
                     if look.priority != priority {
                         scene[node].priority = priority;
                     }
-                    if look.now != look.next
+                    if look.now != group.next
                         && let render::Content::MultiMesh(own) = &mut scene[node].content
                     {
-                        own.instances.clone_from(&look.next);
+                        own.instances.clone_from(&group.next);
                     }
                 }
                 None => {
-                    let content = MultiMesh::new(cube.clone(), look.next.clone());
+                    let content = MultiMesh::new(cube.clone(), group.next.clone());
                     let node = Node { priority, shadow: Shadow::Off, ..Node::from(content) };
                     look.node = Some(scene.add(node.material(look.material.clone())));
                 }
             }
             look.priority = priority;
-            look.now.clone_from(&look.next);
+            look.now.clone_from(&group.next);
         }
     }
 
@@ -201,6 +223,111 @@ impl Decals {
     pub fn clear(&mut self, scene: &mut Scene) {
         self.nodes(&mut |node| _ = scene.remove(node));
         self.looks.clear();
+        self.groups.clear();
         scene.again.clear();
     }
+}
+
+#[test]
+fn changing_the_shape_keeps_the_decal_and_its_place_in_the_picture() {
+    use agentengine_world::World;
+    let mut world = World::new();
+    let a = world.spawn("left");
+    let b = world.spawn("right");
+    let library = Library::new(Default::default());
+    let mut decals = Decals::default();
+    let mut scene = Scene::new();
+    let mut update = |world: &World, scene: &mut Scene| {
+        let now = Now {
+            world,
+            map: None,
+            sky: &crate::Sky::new(crate::Mood::Day),
+            water: None,
+            places: &Default::default(),
+            weight: 1.,
+            library: &library,
+            hides: false,
+            has_land: false,
+            selective: false,
+            channels: false,
+        };
+        decals.sync(&now, 0., scene, &[]);
+    };
+    let mut first = vec![];
+    for (i, widths) in [[0.1, 0.2], [0.2, 0.3], [0.3, 0.2], [0.2, 0.2]].into_iter().enumerate() {
+        for (entity, width) in [a, b].into_iter().zip(widths) {
+            world.with(entity, Decal { shape: Mark::Cross { width }, ..Default::default() });
+        }
+        update(&world, &mut scene);
+        let n = if i == 3 { 1 } else { 2 };
+        assert_eq!(scene.roots().len(), n);
+        if i == 0 {
+            first = scene.roots().to_vec();
+        }
+        assert_eq!(scene.roots(), &first[..n]);
+        for (j, id) in scene.roots().iter().enumerate() {
+            let material = scene[*id].material_override.as_ref().unwrap();
+            assert_eq!(material.get::<Sign>().unwrap().numbers.x, widths[j]);
+            assert_eq!(scene[*id].priority, FIRST + j as i32);
+        }
+    }
+    // The older mark expires while the remaining mark changes shape.
+    // A new member then takes the earlier index during the next change.
+    assert!(world.despawn(a));
+    for (width, join) in [(0.4, false), (0.5, true)] {
+        let decal = Decal { shape: Mark::Cross { width }, ..Default::default() };
+        world.with(b, decal.clone());
+        if join {
+            let c = world.spawn("new");
+            assert_eq!(c.index(), a.index());
+            world.with(c, decal);
+        }
+        update(&world, &mut scene);
+        assert_eq!(scene.roots(), &first[..1]);
+        assert_eq!(scene[first[0]].material_override.as_ref().unwrap().get::<Sign>().unwrap().numbers.x, width);
+    }
+}
+
+#[test]
+fn a_change_to_an_older_decal_does_not_take_a_neighbours_material() {
+    let mut world = agentengine_world::World::new();
+    let mut decals = Decals::default();
+    let mut scene = Scene::new();
+    let library = Library::new(Default::default());
+    let mut sync = |world: &agentengine_world::World, scene: &mut Scene| {
+        let now = Now {
+            world,
+            map: None,
+            sky: &crate::Sky::new(crate::Mood::Day),
+            water: None,
+            places: &Default::default(),
+            weight: 1.,
+            library: &library,
+            hides: false,
+            has_land: false,
+            selective: false,
+            channels: false,
+        };
+        decals.sync(&now, 30., scene, &[]);
+    };
+    let mark = |width, since| Decal { shape: Mark::Cross { width }, since, ..Default::default() };
+    let b = world.spawn("static");
+    let a = world.spawn("old");
+    let c = world.spawn("younger");
+    world.with(b, mark(0.5, Some(3))).with(a, mark(0.1, Some(1))).with(c, mark(0.1, Some(2)));
+    sync(&world, &mut scene);
+    let node = |scene: &Scene| scene.roots().iter().copied().find(|id| scene[*id].priority == FIRST).unwrap();
+    let kept = node(&scene);
+    let revision = |scene: &Scene| scene[kept].material_override.as_ref().unwrap().revision();
+    let before = revision(&scene);
+    world.despawn(a);
+    world.with(c, mark(0.2, Some(2)));
+    sync(&world, &mut scene);
+    assert_eq!(node(&scene), kept);
+    assert_eq!(revision(&scene), before);
+    let x = world.spawn("new");
+    world.with(x, mark(0.3, None));
+    sync(&world, &mut scene);
+    assert_eq!(node(&scene), kept);
+    assert_eq!(revision(&scene), before);
 }
