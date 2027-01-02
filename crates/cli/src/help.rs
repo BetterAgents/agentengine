@@ -56,6 +56,7 @@ Steps, alone as commands or in a SCRIPT:
   save [NAME], load [NAME], back 5s     keep the whole state, go back to it, or by 5 seconds
   bot 10s [--skill NAME]             a bot plays on from here and tells what happened: film { bot 10s }
   tune [PATH]                        a panel with sliders in the window, for a person who tries out values
+  tune --lift FILE:LINE NAME:TYPE        move a Rust number to a live table (help tune)
   tune PATH VALUE, --save, --changes     the same without a hand; it writes files, and `set` does not
   player [PATH VALUE]                volume, keys and progress of the player, which are in no saved game
   record start|stop [FILE], hash, stats, log [--since TICK] [--level warn], pause, resume, wait 0.5s
@@ -690,6 +691,10 @@ ui [WIDGET] | act WIDGET ACTION [VALUE]
 save [NAME] | load [NAME]
   The whole state in .x/saves/NAME.state (`quick` without a name), or in a file when NAME is a path."),
     ("tune", "\
+tune --lift src/state.rs:97 gravity:f32 [--unit m/s²]      move a Rust number to lifted.toml (standalone)
+  Add :COLUMN if several numbers share a line. Repeat --lift for equal values. Use a private const or
+  one literal (with its Rust suffix for types other than i32 and f64). The command builds and gives Git undo.
+  With several programs select --bin NAME. Run or restart once. Then `tune lifted.toml/gravity 36` or edit the file. See docs/Tuning.md.
 tune [PATH]                opens a panel with sliders over the game, at an entity, a file or a value
 tune PATH VALUE [--every | --only]     changes a value at once. Nothing is in a file yet
 tune PATH --every | --only             whom it is for, if several entities get it from the same place

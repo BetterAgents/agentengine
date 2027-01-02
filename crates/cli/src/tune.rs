@@ -1,4 +1,6 @@
 //! `tune`: a person tries out values in the window, and an agent reads what came of it.
+mod lift;
+
 use crate::launch::{self, Start};
 use crate::out::Context;
 use crate::problem::{Kind, Problem, Result};
@@ -12,6 +14,9 @@ const CHANGES: &str = ".x/tune/changes.json";
 
 /// As a command of its own `tune` is for a person, who needs a window. In a script it only opens the panel.
 pub fn run(context: &mut Context, words: Vec<Word>) -> Result<()> {
+    if words.iter().any(|word| !word.quoted && (word.text == "--lift" || word.text.starts_with("--lift="))) {
+        return lift::run(context, words);
+    }
     let text = ["tune"].into_iter().chain(words.iter().map(|word| word.text.as_str())).collect::<Vec<_>>().join(" ");
     let action = step::action("tune", words, 1)?;
     let Action::Call { args, .. } = &action else { return Ok(()) };

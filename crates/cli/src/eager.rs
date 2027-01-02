@@ -18,6 +18,7 @@ use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant, SystemTime};
 
 pub use errors::failure;
+pub(crate) use sources::rule;
 
 pub const WORK: &str = "--eager";
 const QUIET: Duration = Duration::from_millis(200);
