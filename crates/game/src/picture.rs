@@ -1643,7 +1643,7 @@ impl Painter {
     /// Another session comes into the window. The renderer knows its programs by name, so it begins anew if the session
     /// has another surface function with the name of one that is compiled. After a map has loaded it takes no new name
     /// either.
-    #[cfg(feature = "p2p")]
+    #[cfg(any(feature = "p2p", not(feature = "packaged")))]
     pub fn enter(&mut self, library: &Library) {
         let Some(known) = &self.functions else { return };
         let sealed = self.map_shaders.is_some();

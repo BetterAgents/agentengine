@@ -822,10 +822,28 @@ impl Controls {
         Gamepad::of(self.pads.get(&self.pad).and_then(|pad| pad.maker))
     }
     /// The same gamepads lie in front of the same people as in another game, and nothing is held on them yet.
-    #[cfg(feature = "p2p")]
+    #[cfg(any(feature = "p2p", not(feature = "packaged")))]
     pub(crate) fn take_pads(&mut self, other: &Self) {
         self.pads = other.pads.iter().map(|(n, pad)| (*n, Pad { sticks: [0.; 6], ..*pad })).collect();
         (self.pad, self.places) = (other.pad, other.places.clone());
+    }
+    /// Who has which place, to put it back after another game with the same gamepads.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn seats(&self) -> Shared<Places> {
+        self.places.clone()
+    }
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn take_seats(&mut self, seats: Shared<Places>) {
+        self.places = seats;
+    }
+    /// What somebody holds and taps by a name, as it was `before` another game had these hands.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn take_holds(&mut self, before: &Self) {
+        (self.held, self.tapped) = (before.held.clone(), before.tapped.clone());
+        self.lifted.clone_from(&before.lifted);
+        self.keys.clone_from(&before.keys);
+        self.down.extend(before.keys.keys());
+        self.pressed.extend(before.keys.keys().filter(|key| before.pressed.contains(key)));
     }
     /// The player looks at the window. Without focus no key is down.
     pub fn focused(&self) -> bool {

@@ -131,6 +131,12 @@ pub trait SimSide {
     /// End the game as the player would, so that it saves. Only start that here.
     fn quit(&mut self) -> Result<()>;
 
+    /// Why nobody can ask for this verb now, whether it is one of the game or one that is known here. It is asked before
+    /// anything is done for it. The `step` and `until` that are under way end with such a fault too.
+    fn refuses(&self, _verb: &str) -> Option<Fault> {
+        None
+    }
+
     /// A verb of the game itself. `None` when there is no such verb.
     fn other(&mut self, _verb: &str, _args: &Value) -> Option<Result<Value>> {
         None
@@ -266,6 +272,9 @@ impl SimPort {
     }
 
     fn handle(&mut self, request: Request, game: &mut impl SimSide) {
+        if let Some(fault) = game.refuses(&request.verb) {
+            return request.answer(game.tick(), Err(fault));
+        }
         let result = match request.verb.as_str() {
             "step" | "until" => match Job::read(&request, game) {
                 Ok((most, until, unless)) => {
@@ -399,6 +408,12 @@ impl SimPort {
         let began = Instant::now();
         let mut stepped = false;
         while let Some(job) = self.jobs.front_mut() {
+            if let Some(fault) = game.refuses(&job.request.verb) {
+                if let Some(job) = self.jobs.pop_front() {
+                    job.request.answer(game.tick(), Err(fault));
+                }
+                continue;
+            }
             let late = began.duration_since(*job.began.get_or_insert(began));
             let result = if job.request.is_abandoned() {
                 // The client is gone, for example with Ctrl-C.

@@ -16,11 +16,47 @@ pub enum Do {
     Drop,
     /// The card goes to the other edge, because it covers something.
     Turn,
+    /// Go to the moment of the note that somebody has answered.
+    Try,
+    /// It is better now, or it is not.
+    Better,
+    Worse,
+    /// The same moment once more, or back to their own game.
+    Again,
+    Back,
+    /// Another answer first.
+    Other,
+}
+
+impl Do {
+    /// How the button is called that leaves the card without its words.
+    fn button(self) -> Option<&'static str> {
+        match self {
+            Self::Try => Some("Try it"),
+            Self::Again => Some("Once more"),
+            Self::Back => Some("My game"),
+            _ => None,
+        }
+    }
+}
+
+/// What the card wants to know.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Ask {
+    /// What is wrong.
+    #[default]
+    Wrong,
+    /// The same, and whether they want to try what was repaired.
+    Try { title: String, is_old: bool },
+    /// Whether it is better. `why` is there if they cannot try it in that moment, and `left` says what is not as in a new
+    /// game.
+    Judge { title: String, why: String, left: String },
 }
 
 /// What is on it, and what came of it.
 #[derive(Default)]
 pub struct Page {
+    pub ask: Ask,
     pub text: String,
     /// In pixels of the picture.
     pub at: Vec2,
@@ -33,13 +69,17 @@ pub struct Page {
     pub is_above: bool,
     /// They hold a gamepad.
     pub pad: bool,
-    /// Words are there and somebody wants to drop them. That takes a second press.
-    pub sure: bool,
+    /// Words are there and this drops them. That takes a second press.
+    pub sure: Option<Do>,
     /// The field wants the keys back after a click on the picture.
     pub to_field: bool,
     pub todo: Option<Do>,
+    /// There are other answers than the one that it asks about.
+    pub more: bool,
     /// Why it could not be kept.
     pub fault: String,
+    /// Why what a button says could not be kept.
+    pub refused: String,
 }
 
 /// As the panel of `tune`, with larger letters: the player sits further away than whoever makes the game.
@@ -65,10 +105,29 @@ impl Page {
         }
         let width = (window.x - 20.).min(620.);
         let low = window.y < 400.;
+        let judges = matches!(self.ask, Ask::Judge { .. });
         ui.anchor(if self.is_above { Anchor::Top } else { Anchor::Bottom }).id("note");
         ui.width(width).max_height(window.y - 20.).padding(if low { 8 } else { 12 }).gap(8).panel(|ui| {
+            if let Ask::Try { title, is_old } = &self.ask {
+                ui.id("repaired").gap(8).align(Align::Center).row(|ui| {
+                    ui.grow(1).id("title").paragraph(title);
+                    if *is_old {
+                        ui.tip("The window comes back in a moment, and your game goes on from here");
+                    }
+                    if self.pad {
+                        ui.autofocus();
+                    }
+                    if ui.height(30).id("try").button("Try it").clicked() {
+                        self.todo = Some(Do::Try);
+                    }
+                    if self.more && ui.quiet().height(30).id("other").button("Another").clicked() {
+                        self.todo = Some(Do::Other);
+                    }
+                });
+                ui.divider();
+            }
             ui.id("head").gap(8).align(Align::Center).row(|ui| {
-                ui.strong().label("What is wrong here?");
+                ui.strong().label(if judges { "Is it better?" } else { "What is wrong here?" });
                 let hint = match (&self.name, self.pad) {
                     (name, _) if !name.is_empty() => format!("at {name}"),
                     (_, true) => "left stick and right trigger: point at it".into(),
@@ -82,37 +141,59 @@ impl Page {
                     self.todo = Some(Do::Turn);
                 }
             });
+            if let Ask::Judge { title, why, left } = &self.ask {
+                ui.id("repaired").paragraph(title);
+                if !why.is_empty() {
+                    ui.color(agentengine_ui::Tone::Warn).id("why").caption(why);
+                }
+                if !left.is_empty() {
+                    ui.color(agentengine_ui::Tone::Muted).id("left").paragraph(format!("Not as in a new game: {left}"));
+                }
+            }
             if !self.pad {
                 ui.autofocus();
             }
             let before = self.text.clone();
-            let field = ui.id("text").placeholder("say it in your words").text_field("", &mut self.text);
+            let field = ui
+                .id("text")
+                .placeholder(if judges { "what is still wrong, if it is" } else { "say it in your words" })
+                .text_field("", &mut self.text);
             if field.changed() && self.text != before {
-                (self.sure, self.fault) = (false, String::new());
+                (self.sure, self.fault, self.refused) = (None, String::new(), String::new());
             }
-            if field.submitted() {
+            if field.submitted() && !judges {
                 self.todo = Some(Do::Keep);
             }
             if std::mem::take(&mut self.to_field) {
                 ui.focus("note/text");
             }
-            if !low || self.pad {
+            if !low || self.pad && self.ask == Ask::Wrong {
                 ui.id("words").gap(4).wrap().row(|ui| {
                     for (i, word) in WORDS.into_iter().enumerate() {
                         let is_there = self.text.contains(word);
                         ui.height(28).padding_xy(9, 0).selected(is_there);
-                        if i == 0 && self.pad {
+                        if i == 0 && self.pad && self.ask == Ask::Wrong {
                             ui.autofocus();
                         }
                         if ui.button(word).clicked() {
                             turn(&mut self.text, word);
-                            (self.sure, self.to_field) = (false, !self.pad);
+                            (self.sure, self.to_field) = (None, !self.pad);
                         }
                     }
                 });
             }
             if !self.fault.is_empty() {
                 ui.color(agentengine_ui::Tone::Bad).id("fault").paragraph(&self.fault);
+            }
+            if !self.refused.is_empty() {
+                ui.color(agentengine_ui::Tone::Bad).id("refused").paragraph(&self.refused);
+            }
+            if let Some(button) = self.sure.and_then(Do::button) {
+                let text = format!("Press \"{button}\" again to drop your words");
+                ui.color(agentengine_ui::Tone::Warn).id("sure").paragraph(text);
+            }
+            if judges {
+                return self.verdict(ui);
             }
             ui.id("foot").gap(8).align(Align::Center).row(|ui| {
                 if window.x < 560. {
@@ -121,10 +202,11 @@ impl Page {
                     ui.grow(1).id("who").caption("The agent gets this moment with it.");
                 }
                 let (drop, keep) = if self.pad { ("Drop (B)", "Keep (Start)") } else { ("Drop (Esc)", "Keep (Enter)") };
-                if self.sure {
+                let is_sure = self.sure == Some(Do::Drop);
+                if is_sure {
                     ui.color(agentengine_ui::Tone::Warn);
                 }
-                let drop = if self.sure { "Press again to drop it" } else { drop };
+                let drop = if is_sure { "Press again to drop it" } else { drop };
                 if ui.id("drop").height(30).button(drop).clicked() {
                     self.todo = Some(Do::Drop);
                 }
@@ -133,6 +215,41 @@ impl Page {
                     self.todo = Some(Do::Keep);
                 }
             });
+        });
+    }
+}
+
+impl Page {
+    fn verdict(&mut self, ui: &mut Ui) {
+        ui.id("foot").gap(8).align(Align::Center).row(|ui| {
+            let all = [
+                ("better", "Better", Do::Better),
+                ("worse", "Still wrong", Do::Worse),
+                ("again", "Once more", Do::Again),
+                ("back", "My game", Do::Back),
+            ];
+            // Without a trial there is nothing to go back to.
+            let plays = matches!(&self.ask, Ask::Judge { why, .. } if why.is_empty());
+            for (id, name, what) in all.into_iter().take(if plays { 4 } else { 2 }) {
+                if what == Do::Again {
+                    ui.spacer();
+                }
+                if what == Do::Better {
+                    ui.primary();
+                    if self.pad {
+                        ui.autofocus();
+                    }
+                }
+                if ui.height(30).id(id).button(name).clicked() {
+                    self.todo = Some(what);
+                }
+            }
+            if self.more && !plays {
+                ui.spacer();
+                if ui.quiet().height(30).id("other").button("Another").clicked() {
+                    self.todo = Some(Do::Other);
+                }
+            }
         });
     }
 }
@@ -208,7 +325,8 @@ fn corners(ui: &mut Ui, name: &str, rect: &Rect2, scale: f32) {
 
 /// A line over the game that wants nothing, such as that a note is kept.
 pub fn line(ui: &mut Ui, text: &str) {
-    ui.anchor(Anchor::Bottom).id("note-line").padding_xy(14, 8).panel(|ui| ui.label(text));
+    let width = (ui.size().x - 20.).min(760.);
+    ui.anchor(Anchor::Bottom).id("note-line").max_width(width).padding_xy(14, 8).panel(|ui| ui.paragraph(text));
 }
 
 #[test]

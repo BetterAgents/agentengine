@@ -45,8 +45,24 @@ The game of the next note takes the place of this one, and `--done` ends it. `--
 `agentengine mcp` has its own, and all calls from a shell share one. What such a game saves is gone with it, so the
 saved games of the player stay as they are.
 
-After a repair the same input leads elsewhere. Then the game stands at the kept state, which has the values of that
-time, and says from which second on it went another way.
+## After the repair
+
+```sh
+agentengine notes 3 --again                                  # the seconds before it: the same input, in the game of now
+agentengine notes 3 --done "speed of the wolf 9 to 6"        # builds first if the player has a window
+agentengine notes --wait
+3  "too fast", at wolf, 2 min ago  done: speed of the wolf 9 to 6  better, says the player
+```
+
+A kept state has the values of its time, also those that you have repaired since. So a note keeps what a new game began
+with too. Where a new game begins with something else now, and play had not changed it there, `notes 3` takes the new
+value. It names each, and what it could not take: a thing that is new in a scene comes only with a new game, and one that
+is gone stays.
+
+`--done` offers the player that moment in their window. Their own game waits while they try it, and nothing of the trial
+gets into it or its saves. If it is still wrong, what they say then is a new note that names the old one. As long as they
+try it, commands such as `state`, `step` and `look` to that window are refused, because they would mean the trial. Nobody
+can begin to try while you record or hold that game.
 
 What somebody has told you in a chat can be a note too: `agentengine notes add "too fast" --at 640,360`.
 
@@ -62,6 +78,13 @@ If the code has changed so much that the old state no longer fits, `notes 3` say
 | The words below the field | For a gamepad, or to be quick. They go into the text |
 | Enter, or Start | Keep it. F7 does that too |
 | Escape, or B | Drop it. With words on the card it asks once more |
+
+When something is repaired, the window says so. F7 then has a button "Try it", which goes some seconds before the note
+and waits for your first key. F7 again asks whether it is better. "Once more" begins anew and "My game" goes back to
+yours without an answer. "Another" shows the next one, if several are repaired. F1 is closed meanwhile, because it
+writes into the files of your own game. If the program itself has changed, the button starts the new one first, and your
+game goes on in it from the same place. If the old moment does not load any more, play on and say on the same card how
+it is now.
 
 Any keyboard and any language can write, with its dead keys and input methods. If the program ends while you write, the
 words are kept. In an online room the game goes on behind the card, and the note has the moment in which it was opened,

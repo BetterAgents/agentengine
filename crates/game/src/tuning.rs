@@ -2,7 +2,7 @@
 use agentengine_core::{Fault, Reload};
 use agentengine_reflect::{Reader, Reflect, Shapes, Value};
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::{OnceLock, RwLock};
@@ -41,8 +41,12 @@ pub struct Tuning<T: 'static> {
 
 /// Values that count for the game of one thread only, by the address of their table.
 type Apart = BTreeMap<usize, &'static (dyn Any + Send + Sync)>;
+/// What all others have, in place of what stands in the program.
+static SHARED: RwLock<Apart> = RwLock::new(Apart::new());
 thread_local! {
     static APART: RefCell<Option<Apart>> = const { RefCell::new(None) };
+    /// What is not in [`APART`] has the value of the program, whatever somebody has changed since.
+    static ALONE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// What this thread reads from now on is not for the others. One program can test several games at the same time, and
@@ -58,6 +62,18 @@ pub(crate) fn apart() -> Option<Apart> {
 }
 pub(crate) fn go_on_with(own: Option<Apart>) {
     APART.set(own);
+}
+/// The values of this moment for a thread that computes later: call [`go_back_to`] there.
+#[cfg(not(feature = "packaged"))]
+pub(crate) fn now() -> Apart {
+    let mut all = if ALONE.get() { Apart::new() } else { SHARED.read().map(|all| all.clone()).unwrap_or_default() };
+    all.extend(apart().unwrap_or_default());
+    all
+}
+#[cfg(not(feature = "packaged"))]
+pub(crate) fn go_back_to(then: Apart) {
+    go_on_with(Some(then));
+    ALONE.set(true);
 }
 
 pub(crate) fn read<T: Reflect>(path: &str, text: &str) -> Result<T, Vec<Fault>> {
@@ -153,7 +169,11 @@ impl<T: Reflect> Tuning<T> {
         }
         let key = std::ptr::from_ref(self) as usize;
         let own = APART.try_with(|own| Some(*own.borrow().as_ref()?.get(&key)?)).ok().flatten();
-        own.and_then(|own| own.downcast_ref()).or_else(|| self.newer.read().ok().and_then(|newer| *newer))
+        let own = own.and_then(|own| own.downcast_ref());
+        if own.is_some() || ALONE.try_with(Cell::get).unwrap_or_default() {
+            return own;
+        }
+        self.newer.read().ok().and_then(|newer| *newer)
     }
     /// For [`inspect`](Reflect::to_value) by an agent.
     pub fn to_value(&'static self) -> Value {
@@ -190,6 +210,9 @@ impl<T: Reflect> Reload for Tuning<T> {
         }
         if let Ok(mut newer) = self.newer.write() {
             *newer = Some(next);
+        }
+        if let Ok(mut all) = SHARED.write() {
+            all.insert(key, next);
         }
         Ok(())
     }
@@ -236,6 +259,22 @@ mod tests {
             assert_eq!(BASE.speed, 3.);
         }
         assert_eq!((BASE.speed, FIRST.speed, LATER.speed), (1., 1., 1.));
+    }
+
+    #[cfg(not(feature = "packaged"))]
+    #[test]
+    fn a_thread_goes_back_to_the_values_of_a_moment() {
+        static FIRST: Tuning<Tune> = Tuning::new("first.toml", "speed = 1\nlives = []");
+        static SECOND: Tuning<Tune> = Tuning::new("second.toml", "speed = 1\nlives = []");
+        FIRST.replace("speed = 9\nlives = []").unwrap();
+        let then = now();
+        FIRST.replace("speed = 3\nlives = []").unwrap();
+        SECOND.replace("speed = 3\nlives = []").unwrap();
+        let there = std::thread::spawn(move || {
+            go_back_to(then);
+            (FIRST.speed, SECOND.speed)
+        });
+        assert_eq!((there.join().unwrap(), FIRST.speed, SECOND.speed), ((9., 1.), 3., 3.));
     }
 
     #[test]

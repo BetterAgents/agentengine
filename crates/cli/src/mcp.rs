@@ -210,6 +210,11 @@ impl Session {
     fn work(mut self, calls: &Receiver<Call>) {
         let mut seen = Seen::default();
         for call in calls {
+            if call.cancelled.load(Ordering::Acquire) {
+                // Whoever has stopped waiting hears nothing of it, so nothing may count as told.
+                lock(&self.shared.open).retain(|(id, _)| *id != call.id);
+                continue;
+            }
             let mut context = Context::new(lock(&self.shared.folder).clone(), None, PATIENCE);
             context.cancelled = call.cancelled.clone();
             context.by = me();
@@ -219,6 +224,7 @@ impl Session {
             let before = context.folder.clone();
             let result = self.answer(&mut context, &call.name, &call.args);
             if call.name != "notes"
+                && !call.cancelled.load(Ordering::Acquire)
                 && let Some(news) = notes::news(&context.folder)
             {
                 context.say(&news);
@@ -766,6 +772,7 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
             words.extend((args["wait"] == true).then(|| "--wait".into()));
             words.extend(args["number"].as_f64().map(|number| (number as u64).to_string().as_str().into()));
             option(&mut words, "--done", text("done"));
+            words.extend((args["again"] == true).then(|| "--again".into()));
             words.extend(text("script").map(|script| (script + "\n").as_str().into()));
             "notes".into()
         }
@@ -1001,8 +1008,9 @@ fn tools(commands: &str) -> Value {
         tool("notes", "What the player has said in the window while playing, each with what they point at, a picture and the moment itself. Without an argument a line for each that is open. With `number` all that is known of one: values with the lines of the files they come from, the keys, and a game without a window at that moment, which the next calls are for. Repair it, try it, and say so with `done`.".into(), false, &[], json!({
             "number": json!({"type": "integer", "minimum": 1, "description": "The note to go to"}),
             "script": text("With `number`: steps to play at that moment, as in `play`"),
-            "done": text("With `number`: it is repaired. Say what you have changed"),
-            "wait": flag("Until the player says something new, up to `timeout`"),
+            "again": flag("With `number`: play the last seconds before it once more, the same input with what you have repaired"),
+            "done": text("With `number`: it is repaired. Say what you have changed. The window then offers the player to try that moment again"),
+            "wait": flag("Until the player says something new, or what they think of a repair, up to `timeout`"),
             "folder": folder,
         })),
         tool("watch", "A bot plays one game in seconds and tells it as a diary: who is hurt, falls or is beaten, what is taken, doors, waves, pages, the end, each with its tick, its place and the numbers that have changed. Comes with a picture of the moments that matter and a script that plays the same again. The way to see what a change of a level or a number does.".into(), false, &[], json!({

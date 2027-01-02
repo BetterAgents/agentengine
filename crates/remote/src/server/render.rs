@@ -47,6 +47,11 @@ pub trait RenderSide {
     /// Do what the window does with an event of this kind.
     fn input(&mut self, input: Input) -> Result<()>;
 
+    /// Why nobody can ask for this verb now, as [`refuses`](crate::SimSide::refuses) of the other side.
+    fn turns_away(&self, _verb: &str) -> Option<Fault> {
+        None
+    }
+
     /// A verb of the game itself. `None` when there is no such verb.
     fn other(&mut self, _verb: &str, _args: &Value) -> Option<Result<Value>> {
         None
@@ -130,6 +135,9 @@ impl RenderPort {
 }
 
 fn handle(request: Request, game: &mut impl RenderSide) {
+    if let Some(fault) = game.turns_away(&request.verb) {
+        return request.answer(game.tick(), Err(fault));
+    }
     let result = match request.verb.as_str() {
         "shot" => shot(&request, game),
         "sheet" => sheet(&request, game),

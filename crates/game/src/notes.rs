@@ -5,7 +5,9 @@
 //! The window asks for the card in [`Host::note_window`], opens it in [`Host::tend_notes`] and draws it over everything.
 //! An agent can leave a note through the verb `note`. All about one note belongs to one copy of the game, so whoever
 //! plays on in a room, or steps the held game meanwhile, mixes nothing.
+mod again;
 mod card;
+mod carry;
 mod go;
 mod hands;
 mod keep;
@@ -23,11 +25,12 @@ use crate::session::Session;
 use crate::tape::Tape;
 use crate::tune::scale;
 use crate::unfinished::Place;
+use again::{Again, Offer};
 use agentengine_core::{Fault, Rect2, Result, Tick, Vec2};
 use agentengine_platform::Input;
 use agentengine_reflect::{Value, json};
 use agentengine_ui::{Button, Device, Event, Key, Layer, Pad, Screen, Ui};
-use card::{Do, Page};
+use card::{Ask, Do, Page};
 use keep::{Draft, Moment, Patience, Record, Writing};
 use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -73,6 +76,8 @@ pub struct Notes {
     line: Option<(String, f64)>,
     /// Whoever plays has read which key it is.
     told: bool,
+    /// What somebody has repaired, and how the player tries it.
+    again: Again,
     /// Where the pointer is in the window. The game hears nothing of it while it is on its interface.
     pointer: Option<Vec2>,
     /// What the hands did in the last ticks of a room, which has no [`Tape`].
@@ -81,6 +86,8 @@ pub struct Notes {
 
 struct Card {
     page: Page,
+    /// The answer that it asks about.
+    offer: Option<Offer>,
     /// Everything about the note but its words.
     facts: Value,
     /// The game in that moment, a [`Session`].
@@ -161,7 +168,16 @@ fn pressed(input: &Input) -> Option<((u8, u32), bool)> {
 impl Host<dyn AnyGame> {
     fn note_key(&self) -> Option<Key> {
         let name = &self.session.settings.note_key;
-        if name.is_empty() { None } else { self.free_key(name) }
+        if name.is_empty() {
+            None
+        } else if self.notes.again.trial.is_some()
+            && let Some(Event::Key { key, .. }) = Menu::named(name, true)
+        {
+            // It is the only way out, whatever that game does with it.
+            Some(key)
+        } else {
+            self.free_key(name)
+        }
     }
     fn is_note_key(&self, input: &Input) -> bool {
         let Input::Key { label, down: true, repeat: false, .. } = input else { return false };
@@ -170,6 +186,7 @@ impl Host<dyn AnyGame> {
 
     /// An event of the window. `true` if it is for the card, so that nobody else gets it.
     pub fn note_window(&mut self, input: &Input) -> bool {
+        self.notes.again.closes |= matches!(input, Input::Quit);
         if !self.notes.is_in_window || matches!(input, Input::Quit | Input::Resize { .. }) {
             return false;
         }
@@ -215,6 +232,11 @@ impl Host<dyn AnyGame> {
                     }
                 }
                 if !waits && !self.asks_for_card(input) {
+                    // Select can be the first half of what opens the card.
+                    let is_select = matches!(input, Input::PadButton { button, .. } if pad_of(*button) == Pad::Select);
+                    if !is_select && self.notes.again.begins(input) {
+                        self.notes.line = None;
+                    }
                     return false;
                 }
                 self.notes.taken.insert(source);
@@ -233,6 +255,8 @@ impl Host<dyn AnyGame> {
         }
         if waits {
             self.give_to_card(input);
+        } else if self.notes.again.begins(input) {
+            self.notes.line = None;
         }
         waits && !matches!(input, Input::Focus(_) | Input::Modifiers { .. } | Input::Pad { .. })
     }
@@ -363,6 +387,8 @@ impl<G: Game> Host<G> {
                 Ok(()) => early.iter().for_each(|input| self.give_to_card(input)),
                 Err(fault) => {
                     self.notes.card = None;
+                    // Without a card nobody gets out of a trial.
+                    self.end_trial();
                     self.say_line(format!("No note can be kept: {fault}"));
                     self.session.once(&fault);
                 }
@@ -373,8 +399,9 @@ impl<G: Game> Host<G> {
         if self.notes.line.as_ref().is_some_and(|(_, until)| self.menu.clock > *until) {
             self.notes.line = None;
         }
+        self.tend_again(place);
         self.tend_card(elapsed);
-        self.notes.card.is_some() && place == Place::Alone
+        (self.notes.card.is_some() || self.notes.again.waits()) && place == Place::Alone
     }
 
     /// Called before the ticks are computed, which then begin anew with what is pressed and moved.
@@ -397,11 +424,18 @@ impl<G: Game> Host<G> {
     }
 
     fn tell_key(&mut self) {
-        if let Some(key) = self.note_key()
-            && !self.session.root.join(keep::FOLDER).exists()
-        {
-            let text = format!("{key}: tell the agent what is wrong");
+        if !self.session.settings.note_key.is_empty() && !self.session.root.join(keep::FOLDER).exists() {
+            let text = format!("{}: tell the agent what is wrong", self.key_of_notes());
             self.notes.line = Some((text, self.menu.clock + HINT));
+        }
+    }
+
+    /// What opens the card, for somebody who reads it. A game can need the key itself, and a gamepad has its own.
+    fn key_of_notes(&self) -> String {
+        let is_pad = self.session.controls.device() == crate::controls::Device::Pad;
+        match self.note_key().filter(|_| !is_pad) {
+            Some(key) => key.to_string(),
+            None => "Select and Start".into(),
         }
     }
 
@@ -429,6 +463,9 @@ impl<G: Game> Host<G> {
         let at = if is_captured { middle } else { self.notes.pointer.unwrap_or_else(|| self.pixels_of_pointer()) };
         let mut card = self.begin_note(at, room)?;
         card.facts["by"] = "player".into();
+        card.page.ask = self.notes.again.ask();
+        card.offer = self.notes.again.offer().cloned();
+        card.page.more = self.notes.again.has_more();
         card.page.is_above = at.y > self.size[1] as f32 * 0.62;
         card.page.pad = self.session.controls.device() == crate::controls::Device::Pad;
         // No key goes on that somebody holds now.
@@ -517,9 +554,15 @@ impl<G: Game> Host<G> {
             };
         }
         let state = self.session.save_later();
-        let draft = Draft::begin(&self.session.root.clone(), patience, Moment { picture, state, hands: log, record })?;
+        let fresh = {
+            let kept = self.session.state.kept.clone();
+            go::beginning(&self.session, self.session.seed, self.session.seen(), kept, false)
+        };
+        let moment_of = Moment { picture, state, hands: log, record, fresh };
+        let draft = Draft::begin(&self.session.root.clone(), patience, moment_of)?;
         let mut card = Card {
             page: Page::default(),
+            offer: None,
             facts,
             moment: Held::default(),
             size: self.size,
@@ -624,17 +667,80 @@ impl<G: Game> Host<G> {
         // What is not on the disk stays on the card, and the next picture tries it again.
         let written = if has_words { card.draft.write(&card.facts) } else { card.draft.forget() };
         card.page.fault = written.err().map(|fault| fault.to_string()).unwrap_or_default();
-        let has_words = has_words && card.page.fault.is_empty();
+        let is_kept = has_words && card.page.fault.is_empty();
         match card.page.todo.take() {
-            Some(Do::Drop) if card.page.text.trim().is_empty() || card.page.sure => {
-                return self.close_card(card, false);
+            // What they have written goes with it, and only they can want that.
+            Some(what @ (Do::Drop | Do::Try | Do::Again | Do::Back)) if has_words && card.page.sure != Some(what) => {
+                card.page.sure = Some(what);
             }
-            Some(Do::Drop) => card.page.sure = true,
-            Some(Do::End) if card.page.fault.is_empty() => return self.close_card(card, has_words),
-            Some(Do::Keep) if has_words => return self.close_card(card, true),
+            Some(Do::Drop) => return self.close_card(card, false),
+            Some(Do::End) if matches!(card.page.ask, Ask::Judge { .. }) => {
+                // They go on trying. Words want a button that says what they mean.
+                if !has_words {
+                    return self.close_card(card, false);
+                }
+            }
+            Some(Do::Other) => {
+                if let Some(offer) = card.offer.take() {
+                    self.notes.again.put_off(&offer);
+                }
+                card.page.ask = self.notes.again.ask();
+                card.offer = self.notes.again.offer().cloned();
+            }
+            Some(what @ (Do::Try | Do::Better | Do::Worse | Do::Again | Do::Back)) => return self.tried(card, what),
+            Some(Do::End) if card.page.fault.is_empty() => return self.close_card(card, is_kept),
+            Some(Do::Keep) if is_kept => return self.close_card(card, true),
             Some(Do::Turn) => card.page.is_above = !card.page.is_above,
             Some(Do::Keep | Do::End) | None => {}
         }
+        self.notes.card = Some(card);
+    }
+
+    /// A button of somebody who tries what was repaired. What they say stays on the card until it is on the disk.
+    fn tried(&mut self, mut card: Card, what: Do) {
+        let Some(offer) = card.offer.clone() else { return self.close_card(card, false) };
+        let text = card.page.text.trim().to_owned();
+        match what {
+            Do::Try => {
+                self.close_card(card, false);
+                self.begin_trial(&offer);
+            }
+            Do::Again => {
+                self.close_card(card, false);
+                self.repeat_trial();
+            }
+            Do::Better => match self.give_verdict(&offer, true, &text, None) {
+                Ok(()) => {
+                    self.close_card(card, false);
+                    self.end_trial();
+                    self.say_line("The agent hears that it is better.");
+                }
+                Err(fault) => self.refuse(card, &fault),
+            },
+            Do::Worse => {
+                // What is still wrong is a note of this moment.
+                let words = if text.is_empty() { "still wrong" } else { text.as_str() };
+                card.facts["text"] = words.into();
+                (card.facts["after"], card.facts["answer"]) = (offer.number.into(), offer.answer.into());
+                // From here on it is a note, whatever happens to this program.
+                let number = card.draft.number;
+                let kept = card.draft.write(&card.facts);
+                match kept.and_then(|()| self.give_verdict(&offer, false, words, Some(number))) {
+                    Ok(()) => {
+                        self.close_card(card, true);
+                        self.end_trial();
+                    }
+                    Err(fault) => self.refuse(card, &fault),
+                }
+            }
+            _ => {
+                self.close_card(card, false);
+                self.end_trial();
+            }
+        }
+    }
+    fn refuse(&mut self, mut card: Card, fault: &Fault) {
+        card.page.refused = format!("This could not be kept, try it again: {}", fault.cause);
         self.notes.card = Some(card);
     }
 
@@ -693,9 +799,9 @@ impl<G: Game> Host<G> {
     /// Somebody else has a note, such as what the player has said in a chat. It points at the middle, or at `at`. `ready`
     /// with its number tells later whether it is kept. With `go` and a number the game goes to the moment of that one.
     pub(crate) fn note_verb(&mut self, args: &Value) -> Result<Value> {
-        known(args, "note", &["text", "at", "go", "ready"])?;
+        known(args, "note", &["text", "at", "go", "again", "ready"])?;
         if let Some(number) = args["go"].as_u64() {
-            return self.go_to_note(number);
+            return self.go_to_note(number, args["again"] == true);
         }
         if let Some(number) = args["ready"].as_u64() {
             return self.is_note_ready(number).map(|ready| json!({"ready": ready}));

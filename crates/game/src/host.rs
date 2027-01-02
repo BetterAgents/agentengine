@@ -159,20 +159,7 @@ impl<G: Game> Host<G> {
     /// the same, so what they change in a room is there after it.
     #[cfg(feature = "p2p")]
     pub(crate) fn exchange(&mut self, mut next: Self) -> Self {
-        std::mem::swap(&mut next.graphics, &mut self.graphics);
-        next.size = self.size;
-        next.session.smooth = self.session.smooth;
-        next.session.threads = self.session.threads.take();
         self.session.hand_over(&mut next.session);
-        next.session.controls.resize(next.size, next.session.settings.canvas.into());
-        next.session.controls.take_pads(&self.session.controls);
-        next.session.controls.input(&agentengine_platform::Input::Focus(false));
-        next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
-        next.session.controls.end_tick();
-        next.menu = Menu::default();
-        // What they are writing is about the game before, and it has a copy of that.
-        #[cfg(not(feature = "packaged"))]
-        std::mem::swap(&mut next.notes, &mut self.notes);
         // The one that is shown tells whether the game lives with its mods, if it has them.
         // A trial of code goes only to a session that runs it, so to that of a host and never to that of a guest.
         #[cfg(feature = "mods")]
@@ -182,6 +169,25 @@ impl<G: Game> Host<G> {
         {
             std::mem::swap(&mut next.session.trial, &mut self.session.trial);
         }
+        self.take_turns(next)
+    }
+    /// The same for a game that is not that of the player, so it gets nothing of theirs but the keys and the window.
+    #[cfg(any(feature = "p2p", not(feature = "packaged")))]
+    pub(crate) fn take_turns(&mut self, mut next: Self) -> Self {
+        std::mem::swap(&mut next.graphics, &mut self.graphics);
+        next.size = self.size;
+        next.session.smooth = self.session.smooth;
+        next.session.threads = self.session.threads.take();
+        next.session.controls.resize(next.size, next.session.settings.canvas.into());
+        next.session.controls.take_pads(&self.session.controls);
+        next.session.controls.input(&agentengine_platform::Input::Focus(false));
+        next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
+        next.session.controls.end_tick();
+        next.menu = Menu::default();
+        next.menu.clock = self.menu.clock;
+        // What they are writing is about the game before, and it has a copy of that.
+        #[cfg(not(feature = "packaged"))]
+        std::mem::swap(&mut next.notes, &mut self.notes);
         if let Graphics::Open(painter) = &mut next.graphics {
             painter.enter(&next.composer.library);
         }

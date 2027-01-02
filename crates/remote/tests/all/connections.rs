@@ -230,6 +230,28 @@ fn dies_after(more: &str) {
 }
 
 #[test]
+fn a_game_that_refuses_a_verb_loses_nothing() {
+    let folder = tempdir().unwrap();
+    let running = start(folder.path());
+    let mut client = running.client();
+    client.call("record", json!({"action": "start"})).unwrap();
+    let mut raw = Raw::greeted(folder.path());
+    raw.write(format!("{}\n", json!({"id": 1, "verb": "step", "args": {"count": 4_000_000_000_u64}})));
+    wait_until("the steps begin", || running.client().held);
+    client.call("busy", json!({"is": true})).unwrap();
+    // The steps that are under way end, and nothing goes on for them.
+    assert!(raw.read().to_string().contains("something else goes on"));
+    let before = tick(&mut client);
+    let file = folder.path().join("one.replay");
+    let stop = json!({"action": "stop", "file": file});
+    assert!(client.call("record", stop.clone()).is_err() && client.call("step", json!({"count": 1})).is_err());
+    client.call("busy", json!({"is": false})).unwrap();
+    assert_eq!(tick(&mut client), before);
+    client.call("record", stop).unwrap();
+    assert!(file.exists());
+}
+
+#[test]
 fn two_clients_at_once() {
     let folder = tempdir().unwrap();
     let running = start(folder.path());

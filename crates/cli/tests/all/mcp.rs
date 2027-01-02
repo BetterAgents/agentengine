@@ -214,9 +214,19 @@ fn a_session() {
     let script = "shot --size 128x64; step 1000000000";
     let long = client.send("tools/call", json!({"name": "play", "arguments": {"script": script}}));
     std::thread::sleep(Duration::from_millis(300));
-    client.write(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": long}}));
+    // What the player thinks is not told by a call that waits behind it and is cancelled too.
+    std::fs::create_dir_all(game.root.join(".x/notes/1")).unwrap();
+    game.write(".x/notes/1/note.json", &json!({"text": "too fast", "by": "player"}).to_string());
+    game.write(".x/notes/1/done-1.json", &json!({"text": "9 to 6"}).to_string());
+    game.write(".x/notes/1/verdict-1.json", &json!({"better": true, "text": ""}).to_string());
+    let notes = client.send("tools/call", json!({"name": "notes", "arguments": {}}));
+    for id in [notes, long] {
+        client.write(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}}));
+    }
     let (said, failed, _) = client.tool("look", json!({"what": "hash"}));
     assert!(!failed && said.contains("hash "), "{said}");
+    says(&said, &["too fast", "better, says the player"]);
+    assert!(!game.root.join(".x/notes/1/verdict-1.read").exists());
     assert_eq!(client.tool("play", json!({"script": "shot --size 128x64"})).2, 1);
 
     // The end of the client is the end of its games.

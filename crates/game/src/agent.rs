@@ -137,7 +137,13 @@ impl<G: Game> SimSide for Host<G> {
         }
         self.session.restart(Some(name))
     }
+    #[cfg(not(feature = "packaged"))]
+    fn refuses(&self, verb: &str) -> Option<Fault> {
+        self.belongs_to_them(verb)
+    }
     fn quit(&mut self) -> Result<()> {
+        #[cfg(not(feature = "packaged"))]
+        self.closes();
         self.session.quit = true;
         Ok(())
     }
@@ -166,6 +172,10 @@ impl<G: Game> RenderSide for Host<G> {
     }
     fn framed(&mut self) -> Value {
         self.framed.take().unwrap_or_default()
+    }
+    #[cfg(not(feature = "packaged"))]
+    fn turns_away(&self, verb: &str) -> Option<Fault> {
+        self.belongs_to_them(verb)
     }
     fn sheet(&mut self, file: &mut File, views: &[String]) -> Result<()> {
         encode(&Host::sheet(self, views)?, file)

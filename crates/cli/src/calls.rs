@@ -46,8 +46,8 @@ fn is_long(command: &str, words: &[Word]) -> bool {
                 || words.iter().any(|w| w.text.starts_with("--clean=")))
         }
         "record" => has("--again"),
-        // It builds the game and goes to the moment of that one.
-        "notes" => !asks && !has("--done") && words.first().is_some_and(|word| word.text.parse::<u32>().is_ok()),
+        // It builds the game, and goes to the moment of that one or lets the player try what was repaired.
+        "notes" => !asks && words.first().is_some_and(|word| word.text.parse::<u32>().is_ok()),
         _ => false,
     }
 }

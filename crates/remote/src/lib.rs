@@ -34,6 +34,8 @@ pub const ASIDE: &str = "AGENTENGINE_ASIDE";
 pub const BUILT: &str = "AGENTENGINE_BUILT";
 /// The game shows the moment of a note. The player plays on beside it, so nothing of it gets into their saved games.
 pub const NOTE: &str = "AGENTENGINE_NOTE";
+/// Whoever starts `agentengine` and reads nothing of it sets this variable. So what is new is told to somebody else.
+pub const UNREAD: &str = "AGENTENGINE_UNREAD";
 
 /// Raised with every change that an older client or game would misunderstand.
 pub const PROTOCOL: u64 = 1;

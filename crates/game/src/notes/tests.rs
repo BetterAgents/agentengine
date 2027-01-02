@@ -32,7 +32,7 @@ impl Game for Pond {
         settings.bindings.axis("walk", ["a/d", "pad left x"]);
     }
     fn new(start: &mut Start) -> Result<Self> {
-        Ok(Self { world: start.load("level")?, fish: 3 })
+        Ok(Self { world: start.load("level")?, fish: start.kept("fish").unwrap_or(3) })
     }
     fn controls(&self, keys: &Controls, commands: &mut Vec<f32>) {
         // Without an action.
@@ -712,7 +712,7 @@ fn whoever_goes_to_a_note_writes_loads_and_ends_nothing() {
         host.remember();
         // As the program does that is started for a note.
         host.session.leave_no_trace();
-        host.go_to_note(number).unwrap();
+        host.go_to_note(number, false).unwrap();
         assert!(!host.session.quit, "{number}");
         host.session.send(SAVE);
         steps(&mut host, 1);
@@ -882,3 +882,5 @@ fn a_short_press_of_a_guest_is_told_before_the_host_goes_on() {
     host.keep_hands(true);
     assert!(host.notes.hands.is_empty());
 }
+
+mod again;

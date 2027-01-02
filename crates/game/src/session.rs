@@ -1309,6 +1309,18 @@ impl Session<dyn AnyGame> {
     pub fn reload_all_scenes(&mut self) -> Result<String, Vec<Fault>> {
         self.bring(true)
     }
+    /// A copy does not look after the folders of mods. This reads them once, for somebody who begins anew in it.
+    #[cfg(all(feature = "mods", not(feature = "packaged")))]
+    pub(crate) fn read_layers(&mut self) -> Result<()> {
+        if self.base().layers.is_none() || self.owns_layers {
+            return Ok(());
+        }
+        let code = self.files.code_changed;
+        self.owns_layers = true;
+        let done = self.reload_scenes();
+        (self.owns_layers, self.files.code_changed) = (false, code);
+        done.map(|_| ()).map_err(|mut faults| faults.swap_remove(0))
+    }
     fn bring(&mut self, exact: bool) -> Result<String, Vec<Fault>> {
         #[cfg(not(all(feature = "mods", not(feature = "packaged"))))]
         let _ = exact;
@@ -2115,6 +2127,10 @@ impl<G: Game> Session<G> {
 impl Session<dyn AnyGame> {
     /// Start again in one of the scenes, or at the beginning.
     pub fn restart(&mut self, scene: Option<&str>) -> Result<()> {
+        self.restart_with(scene, true)
+    }
+    /// The same with the scene files as this game knows them, if it does not read them anew.
+    pub(crate) fn restart_with(&mut self, scene: Option<&str>, reads: bool) -> Result<()> {
         self.can_jump()?;
         #[cfg(feature = "mods")]
         let _before = self.base().tables();
@@ -2127,7 +2143,7 @@ impl Session<dyn AnyGame> {
         }
         #[cfg(feature = "mods")]
         let _tables = self.base().tables();
-        let base = self.state.base.again()?;
+        let base = if reads { self.state.base.again()? } else { self.state.base.clone() };
         for fault in base.check() {
             self.once(&fault);
         }
@@ -2202,6 +2218,10 @@ impl Session<dyn AnyGame> {
             }
         }
         Ok(())
+    }
+    #[cfg(not(feature = "packaged"))]
+    pub fn is_recorded(&self) -> bool {
+        self.recording.is_some()
     }
     pub fn finish(&mut self) -> Result<Replay> {
         #[cfg(feature = "mods")]
