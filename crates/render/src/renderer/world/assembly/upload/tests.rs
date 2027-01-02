@@ -154,7 +154,7 @@ fn views_keep_the_old_bank_until_adoption_but_do_not_keep_its_geometry() -> Resu
     changed.instance.custom[0] = 7.;
     a.set(0, Some(changed))?;
     let mut uploaded = 0;
-    assert_eq!(first.patch(&gpu, &scene, &mut uploaded), Some(vec![]));
+    assert_eq!(first.patch(&gpu, &scene, &mut uploaded), Ok(vec![]));
     first.sync_filtered(&gpu, &scene, 1, &mut uploaded, |_| true)?;
     assert_eq!(first.banks[&id].bank().revision, 0);
     let mut empty = Assembly::new(vec![part(&mesh, 3.)])?;

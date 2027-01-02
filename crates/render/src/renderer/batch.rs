@@ -394,6 +394,19 @@ impl Object {
     }
 }
 
+pub(super) static TRACE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("AGENTENGINE_LISTS").is_some_and(|v| v == "1"));
+
+/// The first check that prevented reuse. Only the final attempt counts.
+#[derive(Debug, PartialEq)]
+pub(super) enum Rebuild {
+    View(&'static str),
+    Material(usize),
+    Members { at: usize, seen: NodeId },
+    Lamps,
+    Node(NodeId, &'static str),
+}
+
 impl Batch {
     /// The spotlight with a map of its own: the only lamp with a shadow, which asks for it with
     /// `Spot::shadow` alone.
@@ -408,13 +421,16 @@ impl Batch {
     }
     /// Check edits through IndexMut/get_mut before accepting the fast path.
     /// The node transform can change independently of the instance array.
-    pub fn moves(&mut self, scene: &Scene, layers: u32, stream: &Stream) -> bool {
+    pub fn moves(&mut self, scene: &Scene, layers: u32, stream: &Stream) -> Result<(), Rebuild> {
         let deferred = &stream.deferred;
         let mut i = 0;
         let mut lamps = 0;
-        let mut valid = true;
+        // A failed check can be retried before the list is rebuilt. Do not
+        // erase the old lamp identities when additions or removals shift them.
+        let mut shifted = Vec::new();
+        let mut result = Ok(());
         visit(Input::plain(scene), layers, stream, |id, node, pose, _| {
-            if !valid || self.environment.mirror.is_some() && !scene.reflected(id) {
+            if result.is_err() || self.environment.mirror.is_some() && !scene.reflected(id) {
                 return;
             }
             // One that was listed when it fell asleep stays until the next list.
@@ -432,12 +448,20 @@ impl Batch {
                         if entry.shadow().is_some() != next.shadow().is_some()
                             || entry.casts.is_some() != next.casts.is_some()
                         {
-                            valid = false;
+                            result = Err(if entry.id == id && shifted.is_empty() {
+                                Rebuild::Node(id, "lamp shadows")
+                            } else {
+                                Rebuild::Lamps
+                            });
                             return;
                         }
-                        *entry = next
+                        if entry.id == id || !(cfg!(test) || *TRACE) {
+                            *entry = next
+                        } else {
+                            shifted.push((lamps, next));
+                        }
                     } else {
-                        valid = false
+                        result = Err(Rebuild::Lamps)
                     }
                     lamps += 1;
                     return;
@@ -454,7 +478,7 @@ impl Batch {
                 i += 1;
                 src.pose = pose;
                 if pose.mirrored() {
-                    valid = false;
+                    result = Err(Rebuild::Node(id, "mirrored pose"));
                     return;
                 }
                 let edited = scene.revision(id).unwrap_or_default();
@@ -470,7 +494,7 @@ impl Batch {
                                 .zip(src.multimesh.as_ref())
                                 .is_some_and(|((rows, _), old)| Arc::ptr_eq(rows, old)))
                 {
-                    valid = false;
+                    result = Err(Rebuild::Node(id, "streamed assembly or copies"));
                     return;
                 }
                 if edited == src.edited && !src.waiting {
@@ -482,7 +506,7 @@ impl Batch {
                     Content::Mesh(m) => !src.assembly && src.multimesh.is_none() && before.unwrap_or(m).same(mesh),
                     Content::MultiMesh(m) => {
                         let Some(items) = &mut src.multimesh else {
-                            valid = false;
+                            result = Err(Rebuild::Node(id, "now a MultiMesh"));
                             return;
                         };
                         let active = m.active();
@@ -491,7 +515,7 @@ impl Batch {
                                 .first()
                                 .is_some_and(|copy| copy.transform != agentengine_core::Transform3D::IDENTITY)
                         {
-                            valid = false;
+                            result = Err(Rebuild::Node(id, "transformed paged mesh"));
                             return;
                         }
                         if mesh.same(&m.mesh) && items.len() == active.len() {
@@ -526,18 +550,35 @@ impl Batch {
                 if !src.assembly && !mesh.is_paged() {
                     src.lod_bias = node.lod_bias;
                 }
-                if !same
-                    || src.bounds_override != node.bounds
-                    || src.layers != node.layers
-                    || src.lamp_mask != scene.lamp_mask(id)
-                    || src.priority != node.priority
-                    || src.cast_shadow != node.shadow
-                    || src.plain_normals != node.plain_normals()
-                    || src.lod_bias != node.lod_bias
-                    || src.sorting_offset != node.sorting_offset
-                    || src.extra_cull_margin != node.extra_cull_margin + reach(node, mesh)
-                {
-                    valid = false;
+                let reason = if !same {
+                    Some(match &node.content {
+                        Content::MultiMesh(m) if mesh.same(&m.mesh) => "active copy count",
+                        Content::Assembly(_) => "assembly generation",
+                        _ => "mesh or content type",
+                    })
+                } else if src.bounds_override != node.bounds {
+                    Some("bounds")
+                } else if src.layers != node.layers {
+                    Some("layers")
+                } else if src.lamp_mask != scene.lamp_mask(id) {
+                    Some("lamp mask")
+                } else if src.priority != node.priority {
+                    Some("priority")
+                } else if src.cast_shadow != node.shadow {
+                    Some("shadow")
+                } else if src.plain_normals != node.plain_normals() {
+                    Some("normals")
+                } else if src.lod_bias != node.lod_bias {
+                    Some("LOD bias")
+                } else if src.sorting_offset != node.sorting_offset {
+                    Some("sorting offset")
+                } else if src.extra_cull_margin != node.extra_cull_margin + reach(node, mesh) {
+                    Some("cull margin or material reach")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    result = Err(Rebuild::Node(id, reason));
                     return;
                 }
                 for (j, index) in src.materials.iter().enumerate() {
@@ -554,7 +595,7 @@ impl Batch {
                                 && m.polish == self.materials[*index].polish
                                 && (!last || m.next_pass.is_none()) => {}
                         _ => {
-                            valid = false;
+                            result = Err(Rebuild::Node(id, "surface material or pass"));
                             return;
                         }
                     }
@@ -562,11 +603,146 @@ impl Batch {
                 src.edited = edited;
                 src.waiting = before.is_some();
             }
-            if begin == i {
-                // Without a part in any slot it draws nothing, and no list has it.
-                valid = matches!(&node.content, Content::Assembly(a) if self.assemblies.is_vacant(id, a));
+            // Without a part in any slot it draws nothing, and no list has it.
+            if begin == i && !matches!(&node.content, Content::Assembly(a) if self.assemblies.is_vacant(id, a)) {
+                result = Err(Rebuild::Members { at: i, seen: id });
             }
         });
-        valid && i == self.instances.len() && lamps == self.lamps.len()
+        result?;
+        if i != self.instances.len() {
+            return Err(Rebuild::Node(self.instances[i].id, "no longer drawn"));
+        }
+        if lamps != self.lamps.len() {
+            return Err(Rebuild::Lamps);
+        }
+        for (index, lamp) in shifted {
+            self.lamps[index] = lamp;
+        }
+        Ok(())
     }
+}
+
+#[test]
+fn a_rebuild_names_the_first_changed_node_and_check() -> agentengine_core::Result<()> {
+    use agentengine_core::Vec3;
+    let mut scene = Scene::new();
+    let mesh =
+        Mesh::single(crate::Surface { positions: vec![Vec3::ZERO, Vec3::UP, Vec3::RIGHT], ..Default::default() })?;
+    let a = scene.add(mesh.clone());
+    let b = scene.add(mesh);
+    let view = View::default();
+    let stream = Stream::default();
+    let mut batch = Batch::new(&scene, &view, &stream, Default::default(), None);
+    scene[a].transform.origin.x = 2.;
+    assert_eq!(batch.moves(&scene, view.layers, &stream), Ok(()));
+    scene[b].priority = 1;
+    scene[b].sorting_offset = 1.;
+    assert_eq!(batch.moves(&scene, view.layers, &stream), Err(Rebuild::Node(b, "priority")));
+    scene[a].visible = false;
+    let before = batch.moves(&scene, view.layers, &stream).unwrap_err();
+    let next = Batch::new(&scene, &view, &stream, Default::default(), None);
+    assert_eq!(before.detail(&batch, &next), format!("removed {a:?}"));
+    Ok(())
+}
+
+impl Rebuild {
+    /// Only when tracing, compare whole lists so that a removed node is
+    /// named instead of the neighbour that took its place.
+    pub(super) fn detail(&self, old: &Batch, new: &Batch) -> String {
+        fn change(before: Vec<NodeId>, after: Vec<NodeId>) -> String {
+            let first = before.iter().zip(&after).take_while(|(a, b)| a == b).count();
+            match (before.get(first), after.get(first)) {
+                (Some(id), _) if !after.contains(id) => format!("removed {id:?}"),
+                (_, Some(id)) if !before.contains(id) => format!("added {id:?}"),
+                (Some(a), Some(b)) => format!("order {a:?} -> {b:?}"),
+                _ => String::new(),
+            }
+        }
+        let lamps = |b: &Batch| b.lamps.iter().map(|l| l.id).collect();
+        match self {
+            Self::Members { at, seen } => {
+                if !old.instances.iter().any(|o| o.id == *seen) {
+                    return format!("new or unlisted {seen:?}");
+                }
+                match old.instances.get(*at) {
+                    Some(o) if !new.instances.iter().any(|n| n.id == o.id) => format!("removed {:?}", o.id),
+                    Some(o) => format!("expected {:?}, saw {seen:?}", o.id),
+                    None => format!("unexpected {seen:?}"),
+                }
+            }
+            Self::Lamps => change(lamps(old), lamps(new)),
+            Self::View("cell topology") => {
+                if let (Some(a), Some(b)) = (&old.cells, &new.cells) {
+                    let what = change(a.members().collect(), b.members().collect());
+                    if !what.is_empty() {
+                        return what;
+                    }
+                }
+                if let (Some(a), Some(b)) = (&old.lists, &new.lists) {
+                    for (x, y) in a.cells.iter().zip(&b.cells) {
+                        if x.name != y.name || x.nodes != y.nodes {
+                            return format!("cell {:?} {:?} -> {:?} {:?}", x.name, x.nodes, y.name, y.nodes);
+                        }
+                    }
+                }
+                "scene hierarchy or membership changed outside the visible list".into()
+            }
+            Self::View("waiting cells" | "hidden cells") => {
+                let (Some(a), Some(b)) = (&old.cells, &new.cells) else { return String::new() };
+                let (a, b) = if matches!(self, Self::View("waiting cells")) {
+                    (&a.waiting, &b.waiting)
+                } else {
+                    (&a.hidden, &b.hidden)
+                };
+                format!("{:?}", a.symmetric_difference(b).min())
+            }
+            Self::Material(i) => {
+                let shader = old.materials[*i].shader();
+                if let Some(o) = old.instances.iter().find(|o| o.materials.contains(&Some(*i))) {
+                    format!("{shader} on {:?}", o.id)
+                } else if old.sky == Some(*i) {
+                    format!("{shader} on sky")
+                } else {
+                    format!("{shader} on post")
+                }
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+#[test]
+fn a_lamp_hidden_before_another_is_named_even_after_a_retry() {
+    let mut scene = Scene::new();
+    let a = scene.add(Light::default());
+    scene.add(Light::default());
+    let view = View::default();
+    let stream = Stream::default();
+    let make = |scene: &Scene| Batch::new(scene, &view, &stream, Default::default(), None);
+    let mut batch = make(&scene);
+    scene[a].visible = false;
+    for _ in 0..2 {
+        let why = batch.moves(&scene, view.layers, &stream).unwrap_err();
+        assert_eq!(why.detail(&batch, &make(&scene)), format!("removed {a:?}"));
+    }
+}
+
+#[test]
+fn a_sleeping_node_does_not_hide_the_edit_that_broke_reuse() -> agentengine_core::Result<()> {
+    use agentengine_core::Vec3;
+    let mut scene = Scene::new();
+    let mesh =
+        Mesh::single(crate::Surface { positions: vec![Vec3::ZERO, Vec3::UP, Vec3::RIGHT], ..Default::default() })?;
+    let a = scene.add(mesh.clone());
+    scene.add(mesh.clone());
+    let view = View::default();
+    let stream = Stream { sealed: true, ..Default::default() };
+    let make = |scene: &Scene| Batch::new(scene, &view, &stream, Default::default(), None);
+    let mut batch = make(&scene);
+    scene[a].range = Some(crate::Visibility::NEVER);
+    batch.moves(&scene, view.layers, &stream).unwrap();
+    let c = scene.add(mesh);
+    let why = batch.moves(&scene, view.layers, &stream).unwrap_err();
+    assert_eq!(why.detail(&batch, &make(&scene)), format!("new or unlisted {c:?}"));
+    Ok(())
 }

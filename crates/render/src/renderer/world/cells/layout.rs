@@ -97,6 +97,11 @@ impl Layout {
 }
 
 impl Frame {
+    /// Scene order before filtering for an individual camera.
+    pub(in crate::renderer) fn members(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.layout.members.iter().map(|m| m.id)
+    }
+
     pub(in crate::renderer) fn visit(
         &self,
         scene: &Scene,
