@@ -9,7 +9,9 @@ use std::{
     sync::{Arc, OnceLock},
 };
 pub(super) fn mesh_bounds(mesh: &Mesh) -> [f64; 6] {
-    let b = mesh.bounds();
+    local_box(mesh.bounds())
+}
+fn local_box(b: agentengine_core::Aabb) -> [f64; 6] {
     let mut base = [0.; 6];
     base[..3].copy_from_slice(&b.position.to_array().map(f64::from));
     base[3..].copy_from_slice(&b.size.to_array().map(f64::from));
@@ -261,10 +263,7 @@ impl Batch {
             };
             for (mesh, multi, group) in groups {
                 let key = register(mesh);
-                let b = node.bounds.unwrap_or_else(|| mesh.bounds());
-                let mut aabb = [0.; 6];
-                aabb[..3].copy_from_slice(&b.position.to_array().map(f64::from));
-                aabb[3..].copy_from_slice(&b.size.to_array().map(f64::from));
+                let mut aabb = local_box(node.bounds.unwrap_or_else(|| mesh.bounds()));
                 if let Some(g) = group
                     && node.bounds.is_none()
                 {
@@ -513,6 +512,10 @@ impl Batch {
                 }
                 let mesh = &self.meshes[src.mesh];
                 (src.range, src.margins) = range(node);
+                if let (Some(_), Some(bounds)) = (src.bounds_override, node.bounds) {
+                    src.bounds_override = Some(bounds);
+                    src.aabb = local_box(bounds);
+                }
                 let same = match &node.content {
                     Content::Mesh(m) => !src.assembly && src.multimesh.is_none() && before.unwrap_or(m).same(mesh),
                     Content::MultiMesh(m) => {
