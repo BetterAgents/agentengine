@@ -472,6 +472,8 @@ pub struct World {
     pub again: Vec<(crate::NodeId, i32)>,
 }
 
+static REVISION: AtomicU64 = AtomicU64::new(1);
+
 impl super::rows::Rows for World {
     fn rows(&self) -> &Buffer {
         &self.instances
@@ -1186,7 +1188,6 @@ impl World {
             }
             runs
         };
-        static REVISION: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
             clear: clear.clone(),
             row_index: OnceLock::new(),
@@ -1298,7 +1299,13 @@ impl World {
             }
             if moves || n.lod_bias != src.lod_bias {
                 (n.pose, n.lod_bias) = (src.pose, src.lod_bias);
-                n.moved |= moves;
+                // Changing the active prefix alone did not move the node.
+                // Keep baking a stationary group on a later rebuild.
+                if moves && !n.moved {
+                    n.moved = !src.multimesh.as_ref().is_some_and(|m| {
+                        self.items[n.items.clone()].first().is_some_and(|item| item.instances != m.len() as u32)
+                    });
+                }
                 let before = std::mem::replace(&mut n.bounds, Bounds::new(&n.pose, &src.aabb, src.extra_cull_margin));
                 if n.cast {
                     self.disturbed.extend(before.and(n.bounds));
@@ -1321,7 +1328,15 @@ impl World {
             };
             for item in &mut self.items {
                 let src = &batch.instances[item.node];
-                let Some(m) = src.multimesh.as_ref().filter(|_| self.nodes[item.node].moved) else { continue };
+                let Some(m) = src.multimesh.as_ref() else { continue };
+                if item.instances != m.len() as u32 {
+                    item.instances = m.len() as u32;
+                    item.rows_end = item.first_instance + item.instances;
+                    self.row_index.take();
+                    self.row_revision = REVISION.fetch_add(1, Ordering::Relaxed);
+                } else if !self.nodes[item.node].moved {
+                    continue;
+                }
                 // First motion replaces baked transforms. Later edits touch
                 // only their rows. Adjacent nodes share one queue write.
                 let all = 0..m.len();

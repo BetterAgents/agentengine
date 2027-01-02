@@ -8,7 +8,7 @@ use std::ops::Range;
 pub(super) trait Rows {
     /// Instance in include/frame.wgsl, in the floating coordinates of this view.
     fn rows(&self) -> &Buffer;
-    /// All rows reserved for this node, including its surfaces, further passes
+    /// All rows in use by this node, including its surfaces, further passes
     /// and shadow views. Nodes need not be in order or fill the entire buffer.
     fn row_of(&self, node: NodeId) -> Option<Range<u32>>;
     /// Nodes whose position, bend or sway can differ from the previous picture.
@@ -38,6 +38,60 @@ mod tests {
             material: Some(material),
             ..Surface::default()
         }
+    }
+
+    #[test]
+    fn fewer_copies_keep_the_next_draw_in_place() -> Result<()> {
+        let gpu = Gpu::headless()?;
+        let mut graph = Graph::new(&gpu, 0)?;
+        let mut kept = renderer(&gpu)?;
+        let mut scene = Scene::new();
+        let mut view = View::default();
+        view.environment.vectors = Some(Default::default());
+        let mesh = Mesh::single(face(Material::new(Unshaded::default())))?;
+        let copies = [-0.9, -0.3, 0.3, 0.9, 1.2].map(|x| {
+            let mut copy = Instance::default();
+            copy.transform.origin.x = x;
+            copy.transform.basis = copy.transform.basis.scaled_local(Vec3::new(0.2, 0.2, 1.));
+            copy
+        });
+        let id = scene.add(MultiMesh::new(mesh.clone(), copies[..4].to_vec()));
+        let other = scene.add(mesh);
+        scene[other].transform.origin.y = 0.9;
+        let mut revision = 0;
+        let mut last = vec![];
+        for (step, count) in [4, 2, 3, 1, 4, 5].into_iter().enumerate() {
+            let Content::MultiMesh(m) = &mut scene[id].content else { unreachable!() };
+            m.instances = copies[..count].to_vec();
+            if count == 5 {
+                // Regrowth beyond the old run with a changed parent transform
+                // must still bake the copies in double precision.
+                scene[id].transform.origin.x = -0.17;
+            }
+            kept.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+            kept.recorded_motion().unwrap().presented();
+            let picture = kept.read_back(&gpu)?;
+            let mut full = renderer(&gpu)?;
+            full.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+            assert!(picture == full.read_back(&gpu)? && picture != last, "step {step}");
+            last = picture;
+            let world = &kept.last()?.world;
+            if count == 5 {
+                assert!(world.items[0].baked);
+            }
+            let after = if count == 5 { 5 } else { 4 };
+            assert_eq!(world.row_of(id), Some(0..count as u32));
+            assert_eq!(world.row_of(other), Some(after..after + 1));
+            assert_ne!(world.revision(), revision);
+            revision = world.revision();
+            assert_eq!(kept.rebuilds(), if count == 5 { 2 } else { 1 });
+        }
+        // A transformed parent still requires a new list.
+        let Content::MultiMesh(m) = &mut scene[id].content else { unreachable!() };
+        m.visible = Some(2);
+        kept.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+        assert_eq!(kept.rebuilds(), 3);
+        Ok(())
     }
 
     #[test]
@@ -83,6 +137,15 @@ mod tests {
         assert_ne!(world.revision(), revision);
         // A new list may reuse the same allocation. Its revision still has to change.
         assert_eq!(world.rows(), &buffer);
+
+        // Shrinking cannot leave a gap between the surfaces and passes of one node.
+        let lists = renderer.rebuilds();
+        scene[moved].transform.origin.x = 0.;
+        let Content::MultiMesh(m) = &mut scene[moved].content else { unreachable!() };
+        m.visible = Some(1);
+        renderer.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+        assert_eq!(renderer.rebuilds(), lists + 1);
+        assert_eq!(renderer.last()?.world.row_of(moved), Some(0..3));
         Ok(())
     }
 

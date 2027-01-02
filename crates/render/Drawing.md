@@ -118,8 +118,11 @@ An ordinary material edit writes one row. Each draw binds its own row as
 once per draw what depends only on the material, instead of for each pixel.
 Do not index the array with a value from the vertex. A shader with `lighting.wgsl`
 gets a second pipeline without lamps, for objects that only the sun and the
-fill light reach. Switching textures or a shader
-variant, changing instance counts and changing the tree rebuild the draw
+fill light reach. Outside cell streaming, a MultiMesh with one surface and
+pass can shrink and grow up to the active count when its list was made.
+It needs at least one copy and an identity transform relative to
+`View::origin()`. Switching textures or a shader variant, changing the
+tree and growing past that count rebuild the draw
 list. A MultiMesh edit writes changed runs and updates the union of active
 instance bounds unless the node supplies explicit bounds. Assemblies retain GPU transforms
 and bounds across unrelated edits. A part replacement writes its slot and
