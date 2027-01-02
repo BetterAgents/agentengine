@@ -40,6 +40,10 @@ pub struct Panel {
     pub held: bool,
     /// Somebody wants it to stand still, or to go on.
     pub hold: Option<bool>,
+    /// It goes at a quarter of its speed.
+    pub slow: bool,
+    /// Which of the views for developers is over the picture, 0 is none.
+    pub stage: usize,
     pub(super) view: View,
     /// The two sticks that are pressed together.
     sticks: [bool; 2],
@@ -227,6 +231,11 @@ impl Host<dyn AnyGame> {
     /// gets it.
     pub fn panel_window(&mut self, input: &Input) -> bool {
         if matches!(input, Input::Quit | Input::Resize { .. }) {
+            return false;
+        }
+        // What somebody changes there is for their own game and its files.
+        #[cfg(not(feature = "packaged"))]
+        if self.is_theirs().is_err() {
             return false;
         }
         let events = self.panel.menu.events(input, &|_| true);

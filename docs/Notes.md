@@ -81,8 +81,10 @@ If the code has changed so much that the old state no longer fits, `notes 3` say
 
 When something is repaired, the window says so. F7 then has a button "Try it", which goes some seconds before the note
 and waits for your first key. F7 again asks whether it is better. "Once more" begins anew and "My game" goes back to
-yours without an answer. If the program itself has changed, the button starts the new one first, and your game goes on in it
-from the same place. If the old moment does not load any more, play on and say on the same card how it is now.
+yours without an answer. "Another" shows the next one, if several are repaired. F1 is closed meanwhile, because it
+writes into the files of your own game. If the program itself has changed, the button starts the new one first, and your
+game goes on in it from the same place. If the old moment does not load any more, play on and say on the same card how
+it is now.
 
 Any keyboard and any language can write, with its dead keys and input methods. If the program ends while you write, the
 words are kept. In an online room the game goes on behind the card, and the note has the moment in which it was opened,

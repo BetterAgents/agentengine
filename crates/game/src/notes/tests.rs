@@ -32,7 +32,7 @@ impl Game for Pond {
         settings.bindings.axis("walk", ["a/d", "pad left x"]);
     }
     fn new(start: &mut Start) -> Result<Self> {
-        Ok(Self { world: start.load("level")?, fish: 3 })
+        Ok(Self { world: start.load("level")?, fish: start.kept("fish").unwrap_or(3) })
     }
     fn controls(&self, keys: &Controls, commands: &mut Vec<f32>) {
         // Without an action.

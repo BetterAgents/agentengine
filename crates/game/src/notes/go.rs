@@ -1,9 +1,10 @@
 //! Bring a game to the moment of a note. Nobody gets there without hearing what is different.
 use super::carry::{Carried, carry};
-use super::keep::{FOLDER, Fresh, NOTE};
+use super::keep::{FOLDER, Fresh, NOTE, facts};
 use crate::any::AnyGame as _;
 use crate::game::{Game, Settings};
 use crate::host::Host;
+use crate::player::Kept;
 use crate::session::Session;
 use crate::tape::Tape;
 use agentengine_core::{Fault, Result, Tick, jobs};
@@ -16,19 +17,20 @@ use std::path::{Path, PathBuf};
 const CANNOT: &str = "it cannot play the last seconds: ";
 
 /// What a new game in this scene begins with, with the code of now. `reads` takes the scene files as they are now, and
-/// else as this game knows them: somebody can have repaired one already when a note is kept. That can take as long as the
-/// start of a game, so somebody else computes it.
-pub fn beginning<G: Game>(session: &Session<G>, seed: u64, scene: Option<String>, reads: bool) -> Fresh {
-    let (common, game, tables) = (session.base().common(), session.state.game.clone(), crate::tuning::apart());
+/// else as this game knows them: somebody can have repaired one already when a note is kept. What the player has reached in
+/// earlier games is in `kept`. That can take as long as the start of a game, so somebody else computes it.
+pub fn beginning<G: Game>(session: &Session<G>, seed: u64, scene: Option<String>, kept: Kept, reads: bool) -> Fresh {
+    let (common, game, tables) = (session.base().common(), session.state.game.clone(), crate::tuning::now());
     Box::new(move || {
-        crate::tuning::go_on_with(tables);
+        crate::tuning::go_back_to(tables);
         let base = crate::base::Base::with(common);
         #[cfg(feature = "mods")]
         let _tables = base.tables();
         let mut fresh = Session::around(game, base, Settings::of::<G>())?;
         (fresh.files, fresh.seed) = (crate::files::Files::none(), seed);
+        fresh.player.keep(&kept);
         fresh.restart_with(scene.as_deref(), reads)?;
-        Ok(fresh.save())
+        Ok((fresh.save(), fresh.state.game.map().map(agentengine_scene::Map::handles_hash)))
     })
 }
 
@@ -66,14 +68,16 @@ fn repair<G: Game>(session: &Session<G>, folder: &Path, state: &mut Value) -> Re
     let then = fs::read(folder.join("fresh.state"))
         .map_err(|_| Fault::new("the note does not have what a new game began with"))?;
     let then = value(&then)?;
-    let facts = fs::read(folder.join(NOTE)).ok().and_then(|facts| value(&facts).ok()).unwrap_or_default();
+    let facts = facts(folder).unwrap_or_default();
     let scene = facts["scene"].as_str().map(str::to_owned);
-    let begin = beginning(session, then["seed"].as_u64().unwrap_or(session.seed), scene, true);
+    let kept = Kept::from_json(&then["kept"]).unwrap_or_default();
+    let begin = beginning(session, then["seed"].as_u64().unwrap_or(session.seed), scene, kept, true);
     let work = move || crate::crash::guard(begin).flatten();
     let fresh = std::thread::Builder::new().stack_size(jobs::STACK).spawn(work)?.join();
     let now = fresh.unwrap_or_else(|_| Err(Fault::new("it has ended")));
-    let now = value(&now.map_err(|fault| Fault::new(format!("no new game begins: {}", fault.cause)))?)?;
-    let carried = carry(&then["state"], &now["state"], &mut state["state"]);
+    let (now, handles) = now.map_err(|fault| Fault::new(format!("no new game begins: {}", fault.cause)))?;
+    let (now, same_map) = (value(&now)?, handles.is_some() && handles == facts["handles"].as_u64());
+    let carried = carry(&then["state"], &now["state"], &mut state["state"], same_map);
     if !carried.taken.is_empty() {
         // All that the files have now is in it, or is told.
         state["scenes"] = now["scenes"].clone();

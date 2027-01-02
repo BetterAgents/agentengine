@@ -156,7 +156,7 @@ fn a_trial_that_ends_or_breaks_gives_the_game_back() {
     window(&mut host, &[key(KEY_ESCAPE), up(KEY_ESCAPE)]);
 
     // Whoever closes the window means all of it.
-    host.notes.again.cannot = None;
+    host.notes.again.cannot.clear();
     window(&mut host, &[key(KEY_F7), up(KEY_F7)]);
     click(&mut host, "repaired/try");
     host.note_window(&Input::Quit);
@@ -387,6 +387,227 @@ fn a_window_without_its_card_keeps_the_game_of_the_player() {
     assert!(files.iter().any(|file| file.contains("tick200")), "{files:?} {told}");
 }
 
+/// A second note, which an agent has left and answered.
+fn another(host: &mut Host<Pond>, folder: &tempfile::TempDir, text: &str) -> u32 {
+    let number = host.note_verb(&json!({"text": text})).unwrap()["note"].as_u64().unwrap() as u32;
+    let (kept, _) = kept(host, folder, number);
+    answer(&kept, json!({}));
+    number
+}
+
+#[test]
+fn nobody_changes_the_game_of_the_player_in_the_trial() {
+    use agentengine_remote::{RenderSide as _, SimSide as _};
+    let (_folder, mut host, _) = tries();
+    for verb in ["pace", "input", "sheet", "reload", "shot", "step"] {
+        assert!(host.turns_away(verb).is_some() && host.refuses(verb).is_some(), "{verb}");
+    }
+    assert!(host.turns_away("frame").is_none());
+    // The panel writes into the files of their own game.
+    assert!(!host.panel_window(&key(agentengine_platform::KEY_F1)) && !host.panel.open);
+    (host.panel.slow, host.panel.stage) = (true, 2);
+    host.end_trial();
+    assert!(!host.panel.slow && host.panel.stage == 0 && host.turns_away("sheet").is_none());
+    host.panel_window(&key(agentengine_platform::KEY_F1));
+    assert!(host.panel.open);
+}
+
+#[test]
+fn what_was_sent_to_the_game_stays_with_it() {
+    let (folder, mut host, kept) = noted();
+    repair(&folder);
+    answer(&kept, json!({}));
+    looks_again(&mut host);
+    host.session.send(FEED);
+    choose(&mut host, "repaired/try");
+    window(&mut host, &[key(KEY_ENTER)]);
+    steps(&mut host, 1);
+    assert_eq!(host.session.state.game.fish, 3);
+    host.end_trial();
+    steps(&mut host, 1);
+    assert_eq!(host.session.state.game.fish, 4);
+}
+
+#[test]
+fn once_more_has_the_files_of_now() {
+    let (folder, mut host, _) = tries();
+    let prefab = folder.path().join("assets/prefabs/duck.toml");
+    std::fs::create_dir_all(prefab.parent().unwrap()).unwrap();
+    std::fs::write(prefab, "[entities.duck]\nlegs.speed = 2\n").unwrap();
+    assert!(!host.session.base().scenes.prefabs().any(|name| name == "duck"));
+    window(&mut host, &[key(KEY_ENTER), up(KEY_ENTER)]);
+    choose(&mut host, "foot/again");
+    assert!(host.session.base().scenes.prefabs().any(|name| name == "duck"));
+    assert!(host.notes.again.trial.is_some() && host.session.tick == Tick(0));
+}
+
+#[test]
+fn the_start_of_a_note_has_what_the_player_had_reached() {
+    let (folder, mut host) = pond();
+    host.session.player.profile.kept.insert("fish".into(), 7.into());
+    host.session.restart(None).unwrap();
+    steps(&mut host, 5);
+    host.note_verb(&json!({"text": "too many"})).unwrap();
+    let (kept, _) = kept(&mut host, &folder, 1);
+    let fresh: Value = serde_json::from_slice(&std::fs::read(kept.join("fresh.state")).unwrap()).unwrap();
+    assert_eq!(fresh["state"]["fish"], 7);
+    // Somebody else has reached nothing, and the comparison is still about the same player.
+    let mut there = Host::new(Session::<Pond>::new(5, None, folder.path().to_owned()).unwrap());
+    let way = there.note_verb(&json!({"go": 1})).unwrap();
+    assert_eq!((&way["taken"], &way["left"]), (&json!([]), &json!([])), "{way}");
+}
+
+#[test]
+fn a_game_that_has_the_key_itself_lets_them_out() {
+    let (_folder, mut host, _) = tries();
+    let mut bindings = host.session.controls.bindings().clone();
+    bindings.action("quack", ["f7"]);
+    host.session.controls.set_bindings(bindings).unwrap();
+    assert!(host.free_key("f7").is_none());
+    window(&mut host, &[key(KEY_ENTER), up(KEY_ENTER)]);
+    window(&mut host, &[key(KEY_F7), up(KEY_F7)]);
+    click(&mut host, "foot/back");
+    assert!(host.notes.again.trial.is_none() && host.session.tick == Tick(200));
+}
+
+#[test]
+fn a_new_program_is_started_once_and_not_for_a_game_that_is_held() {
+    let (_folder, mut host, kept) = noted();
+    answer(&kept, json!({"old": [std::process::id()], "tool": "/no/such/agentengine"}));
+    looks_again(&mut host);
+    let offer = host.notes.again.offer().unwrap().clone();
+    host.panel.held = true;
+    host.begin_trial(&offer);
+    assert!(line(&host).contains("F9"), "{}", line(&host));
+    host.panel.held = false;
+    let (end, ends) = std::sync::mpsc::channel::<()>();
+    host.notes.again.start_with(move || ends.recv().is_err());
+    host.begin_trial(&offer);
+    assert!(line(&host).contains("comes in a moment"), "{}", line(&host));
+    window(&mut host, &[key(KEY_F7), up(KEY_F7)]);
+    assert_eq!(host.notes.card.as_ref().unwrap().page.ask, Ask::Wrong);
+    drop(end);
+}
+
+#[test]
+fn they_can_choose_which_answer_they_try_first() {
+    let (folder, mut host, kept_first) = tries();
+    host.end_trial();
+    let second = another(&mut host, &folder, "too dark");
+    looks_again(&mut host);
+    // The one that they have left comes after the other.
+    assert!(line(&host).starts_with(&format!("Note {second}")), "{}", line(&host));
+    window(&mut host, &[key(KEY_F7), up(KEY_F7)]);
+    assert_eq!(host.notes.card.as_ref().unwrap().offer.as_ref().unwrap().number, second);
+    click(&mut host, "repaired/other");
+    assert_eq!(host.notes.card.as_ref().unwrap().offer.as_ref().unwrap().number, 1);
+    click(&mut host, "repaired/try");
+    assert_eq!(host.notes.again.offer().unwrap().number, 1);
+    choose(&mut host, "foot/better");
+    assert!(kept_first.join("verdict-1.json").exists());
+    window(&mut host, &[key(KEY_F7), up(KEY_F7)]);
+    let card = host.notes.card.as_ref().unwrap();
+    assert!(card.offer.as_ref().unwrap().number == second && !card.page.more);
+}
+
+#[test]
+fn a_note_of_a_program_that_has_ended_can_be_answered_too() {
+    let (_folder, mut host, kept) = noted();
+    std::fs::rename(kept.join(keep::NOTE), kept.join("draft.json")).unwrap();
+    answer(&kept, json!({}));
+    looks_again(&mut host);
+    assert!(line(&host).starts_with("Note 1, \"too fast\""), "{}", line(&host));
+    // Somebody writes there.
+    let lock = std::fs::File::create(kept.join("writing")).unwrap();
+    lock.try_lock().unwrap();
+    looks_again(&mut host);
+    assert!(host.notes.again.offer().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn words_stay_on_the_card_when_nothing_can_be_written() {
+    let (folder, mut host, _) = tries();
+    window(&mut host, &[key(KEY_F7), up(KEY_F7)]);
+    let number = host.notes.card.as_ref().unwrap().draft.number;
+    let draft = folder.path().join(keep::FOLDER).join(number.to_string());
+    // All that belongs to the moment is there.
+    while !draft.join("fresh.state").exists() {
+        std::thread::yield_now();
+    }
+    locked(&draft, true);
+    if std::fs::write(draft.join("probe"), "").is_ok() {
+        return locked(&draft, false);
+    }
+    window(&mut host, &[Input::Text("still too fast".into()), key(KEY_F7), up(KEY_F7)]);
+    let page = &host.notes.card.as_ref().expect("the words are gone").page;
+    assert!(page.text == "still too fast" && !page.fault.is_empty());
+    locked(&draft, false);
+}
+
+#[derive(Clone, Reflect)]
+struct Land {
+    map: Map,
+}
+impl Game for Land {
+    const NAME: &str = "land";
+    type Command = ();
+    fn types(types: &mut Types) {
+        types.add::<Legs>();
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        Ok(Self { map: start.map("field")? })
+    }
+    fn step(&mut self, step: &mut Step<()>) {
+        // Only the cow gets tired.
+        if step.tick == Tick(3)
+            && let Some(cow) = self.map.world.find("cow")
+            && let Some(legs) = self.map.world.get_mut::<Legs>(cow)
+        {
+            legs.speed = 5.;
+        }
+    }
+    fn map(&self) -> Option<&Map> {
+        Some(&self.map)
+    }
+    fn map_mut(&mut self) -> Option<&mut Map> {
+        Some(&mut self.map)
+    }
+}
+
+#[test]
+fn what_was_repaired_in_a_map_finds_its_things() {
+    let folder = tempfile::tempdir().unwrap();
+    let write = |file: &str, text: &str| {
+        let file = folder.path().join("assets").join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    let one = |name: &str, speed: u32| format!("[entities.{name}]\nat = [8, 0, 5]\nlegs.speed = {speed}\n");
+    write("maps/field.toml", "cell = 100\nnear = 1\nahead = 1\nalways = ['base']\ncells = 'row/*'\n");
+    write("scenes/base.toml", &(one("cow", 9) + &one("dog", 9)));
+    write("scenes/row/0_0.toml", "[entities.eye]\nat = [8, 0, 8]\nanchor = {}\n");
+    let new = || Host::new(Session::<Land>::new(5, None, folder.path().to_owned()).unwrap());
+    let mut host = new();
+    (0..6).for_each(|_| host.step());
+    host.note_verb(&json!({"text": "the dog is too fast"})).unwrap();
+    for one in std::mem::take(&mut host.notes.writing) {
+        one.wait().unwrap();
+    }
+    let speed = |host: &Host<Land>, name: &str| {
+        let world = host.session.world().unwrap();
+        world.get::<Legs>(world.find(name).unwrap()).unwrap().speed
+    };
+    write("scenes/base.toml", &(one("cow", 9) + &one("dog", 3)));
+    let mut there = new();
+    let way = there.note_verb(&json!({"go": 1})).unwrap();
+    assert_eq!((speed(&there, "cow"), speed(&there, "dog"), there.session.tick), (5., 3., Tick(6)), "{way}");
+    // In another order the cow's legs would be those of the dog, and nobody is told that by the saved state.
+    write("scenes/base.toml", &(one("dog", 9) + &one("cow", 9)));
+    let fault = new().note_verb(&json!({"go": 1})).unwrap_err();
+    assert!(fault.cause.contains("changed since the save"), "{fault}");
+}
+
 /// With `AGENTENGINE_LOOK=folder` the pictures stay there, for somebody who looks at them.
 #[test]
 fn the_cards_of_a_trial_are_whole_in_every_window() {
@@ -415,7 +636,7 @@ fn the_cards_of_a_trial_are_whole_in_every_window() {
             host.size = size;
             window(&mut host, &[key(KEY_F7)]);
             let page = &mut host.notes.card.as_mut().unwrap().page;
-            (page.pad, page.ask) = (pad, ask.clone());
+            (page.pad, page.ask, page.more) = (pad, ask.clone(), *name != "judge");
             window(&mut host, &[]);
             window(&mut host, &[]);
             let picture = host.take(&Shot::new(size)).unwrap();

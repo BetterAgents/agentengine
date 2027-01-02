@@ -210,6 +210,11 @@ impl Session {
     fn work(mut self, calls: &Receiver<Call>) {
         let mut seen = Seen::default();
         for call in calls {
+            if call.cancelled.load(Ordering::Acquire) {
+                // Whoever has stopped waiting hears nothing of it, so nothing may count as told.
+                lock(&self.shared.open).retain(|(id, _)| *id != call.id);
+                continue;
+            }
             let mut context = Context::new(lock(&self.shared.folder).clone(), None, PATIENCE);
             context.cancelled = call.cancelled.clone();
             context.by = me();
@@ -219,6 +224,7 @@ impl Session {
             let before = context.folder.clone();
             let result = self.answer(&mut context, &call.name, &call.args);
             if call.name != "notes"
+                && !call.cancelled.load(Ordering::Acquire)
                 && let Some(news) = notes::news(&context.folder)
             {
                 context.say(&news);

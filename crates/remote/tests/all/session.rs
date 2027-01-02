@@ -400,6 +400,17 @@ fn asks_the_renderer() {
     }
     assert_eq!(text(&file), "front,top");
     refused(&mut client, "sheet", json!({"file": file, "views": []}));
+    // The game can say no to all of it, and to what it likes.
+    ask(&mut client, "set", json!({"path": "at", "text": "13"}));
+    for (verb, args) in [
+        ("sheet", json!({"file": file, "views": ["front"]})),
+        ("reload", Value::Null),
+        ("input", json!({"kind": "key", "name": "E", "down": true})),
+    ] {
+        refused(&mut client, verb, args);
+    }
+    ask(&mut client, "frame", Value::Null);
+    ask(&mut client, "set", json!({"path": "at", "text": "4.5"}));
     let errors = ask(&mut client, "reload", Value::Null);
     let fault: Fault = Fault::new("unknown word `thurst`").at("data/ball.toml", 3);
     assert_eq!(errors, json!({"errors": [fault]}));

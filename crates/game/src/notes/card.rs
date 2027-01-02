@@ -24,6 +24,8 @@ pub enum Do {
     /// The same moment once more, or back to their own game.
     Again,
     Back,
+    /// Another answer first.
+    Other,
 }
 
 /// What the card wants to know.
@@ -60,6 +62,8 @@ pub struct Page {
     /// The field wants the keys back after a click on the picture.
     pub to_field: bool,
     pub todo: Option<Do>,
+    /// There are other answers than the one that it asks about.
+    pub more: bool,
     /// Why it could not be kept.
     pub fault: String,
     /// Why what a button says could not be kept.
@@ -104,6 +108,9 @@ impl Page {
                     if ui.height(30).id("try").button("Try it").clicked() {
                         self.todo = Some(Do::Try);
                     }
+                    if self.more && ui.quiet().height(30).id("other").button("Another").clicked() {
+                        self.todo = Some(Do::Other);
+                    }
                 });
                 ui.divider();
             }
@@ -128,9 +135,7 @@ impl Page {
                     ui.color(agentengine_ui::Tone::Warn).id("why").caption(why);
                 }
                 if !left.is_empty() {
-                    ui.color(agentengine_ui::Tone::Muted)
-                        .id("left")
-                        .paragraph(&format!("Not as in a new game: {left}"));
+                    ui.color(agentengine_ui::Tone::Muted).id("left").paragraph(format!("Not as in a new game: {left}"));
                 }
             }
             if !self.pad {
@@ -220,6 +225,12 @@ impl Page {
                 }
                 if ui.height(30).id(id).button(name).clicked() {
                     self.todo = Some(what);
+                }
+            }
+            if self.more && !plays {
+                ui.spacer();
+                if ui.quiet().height(30).id("other").button("Another").clicked() {
+                    self.todo = Some(Do::Other);
                 }
             }
         });

@@ -8,7 +8,7 @@ mod schedule;
 
 use crate::{Origin, Scenes};
 use agentengine_core::{Fault, Result, Tick, Vec3, jobs};
-use agentengine_reflect::{Component, Key, Reflect};
+use agentengine_reflect::{Component, Key, Reflect, StateHash};
 use agentengine_world::{Entity, Transform, Types, World};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -279,6 +279,16 @@ impl Map {
     /// Only this map and the files its scenes use count.
     pub fn files_hash(&self) -> u64 {
         self.index.hash
+    }
+    /// Which of its entities has which handle. A save tells them only by these, so it means the same with other files only
+    /// if they give the same here.
+    pub fn handles_hash(&self) -> u64 {
+        let mut hash = StateHash::new();
+        for (name, id) in &self.index.names {
+            hash.bytes(name.as_bytes());
+            id.hash_state(&mut hash);
+        }
+        hash.finish()
     }
     pub fn tick(&self) -> Tick {
         self.state.tick.unwrap_or_default()

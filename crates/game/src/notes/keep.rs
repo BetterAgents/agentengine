@@ -29,7 +29,9 @@ const LONGEST: Duration = Duration::from_secs(60);
 /// What a recording of the last ticks gives: itself, and the state from which somebody can try them again.
 pub type Recorded = (Replay, Vec<u8>);
 pub type Record = Box<dyn FnOnce() -> Result<Recorded> + Send>;
-pub type Fresh = Box<dyn FnOnce() -> Result<Vec<u8>> + Send>;
+/// The state, and which handles its map gives, which the state does not say.
+pub type Begun = (Vec<u8>, Option<u64>);
+pub type Fresh = Box<dyn FnOnce() -> Result<Begun> + Send>;
 
 /// Whoever computes asks this now and then.
 #[derive(Clone)]
@@ -80,6 +82,16 @@ pub struct Draft {
     written: Value,
     /// The system lets go of it when the program ends, however that happens.
     lock: Option<File>,
+}
+
+/// What a note says, also one that could not be finished: nobody writes there any more, and it has all that is known.
+pub fn facts(folder: &Path) -> Option<Value> {
+    let read = |name: &str| -> Option<Value> { serde_json::from_slice(&fs::read(folder.join(name)).ok()?).ok() };
+    let is_written = || {
+        let lock = File::open(folder.join(LOCK));
+        lock.is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    };
+    read(NOTE).or_else(|| if is_written() { None } else { read(DRAFT) })
 }
 
 /// The folder of the next note. Two games can ask at once.
@@ -267,9 +279,13 @@ fn make(folder: &Path, moment: Moment) -> Made {
         fs::write(folder.join("last.replay"), replay.to_bytes())?;
         Ok(replay)
     });
-    let fresh = guard(moment.fresh).flatten().and_then(|fresh| Ok(fs::write(folder.join("fresh.state"), fresh)?));
-    if let Err(fault) = fresh {
-        lacks("what a new game begins with", &fault);
+    let fresh = guard(moment.fresh).flatten().and_then(|(fresh, handles)| {
+        fs::write(folder.join("fresh.state"), fresh)?;
+        Ok(handles)
+    });
+    match fresh {
+        Ok(handles) => made.facts["handles"] = handles.into(),
+        Err(fault) => lacks("what a new game begins with", &fault),
     }
     match recorded {
         Ok(replay) => made.facts["recorded"] = json!([replay.from.0, replay.until.0]),

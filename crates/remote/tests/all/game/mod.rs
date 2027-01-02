@@ -290,6 +290,9 @@ pub struct Screen {
 }
 
 impl RenderSide for Screen {
+    fn turns_away(&self, verb: &str) -> Option<Fault> {
+        (verb != "frame" && self.seen.lock().unwrap().1 == 13.).then(|| Fault::new("this is somebody else's game"))
+    }
     fn tick(&self) -> Tick {
         self.seen.lock().unwrap().0
     }

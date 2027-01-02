@@ -168,7 +168,16 @@ fn pressed(input: &Input) -> Option<((u8, u32), bool)> {
 impl Host<dyn AnyGame> {
     fn note_key(&self) -> Option<Key> {
         let name = &self.session.settings.note_key;
-        if name.is_empty() { None } else { self.free_key(name) }
+        if name.is_empty() {
+            None
+        } else if self.notes.again.trial.is_some()
+            && let Some(Event::Key { key, .. }) = Menu::named(name, true)
+        {
+            // It is the only way out, whatever that game does with it.
+            Some(key)
+        } else {
+            self.free_key(name)
+        }
     }
     fn is_note_key(&self, input: &Input) -> bool {
         let Input::Key { label, down: true, repeat: false, .. } = input else { return false };
@@ -456,6 +465,7 @@ impl<G: Game> Host<G> {
         card.facts["by"] = "player".into();
         card.page.ask = self.notes.again.ask();
         card.offer = self.notes.again.offer().cloned();
+        card.page.more = self.notes.again.has_more();
         card.page.is_above = at.y > self.size[1] as f32 * 0.62;
         card.page.pad = self.session.controls.device() == crate::controls::Device::Pad;
         // No key goes on that somebody holds now.
@@ -544,7 +554,10 @@ impl<G: Game> Host<G> {
             };
         }
         let state = self.session.save_later();
-        let fresh = go::beginning(&self.session, self.session.seed, self.session.seen(), false);
+        let fresh = {
+            let kept = self.session.state.kept.clone();
+            go::beginning(&self.session, self.session.seed, self.session.seen(), kept, false)
+        };
         let moment_of = Moment { picture, state, hands: log, record, fresh };
         let draft = Draft::begin(&self.session.root.clone(), patience, moment_of)?;
         let mut card = Card {
@@ -654,7 +667,7 @@ impl<G: Game> Host<G> {
         // What is not on the disk stays on the card, and the next picture tries it again.
         let written = if has_words { card.draft.write(&card.facts) } else { card.draft.forget() };
         card.page.fault = written.err().map(|fault| fault.to_string()).unwrap_or_default();
-        let has_words = has_words && card.page.fault.is_empty();
+        let is_kept = has_words && card.page.fault.is_empty();
         match card.page.todo.take() {
             Some(Do::Drop) if card.page.text.trim().is_empty() || card.page.sure => {
                 return self.close_card(card, false);
@@ -666,9 +679,16 @@ impl<G: Game> Host<G> {
                     return self.close_card(card, false);
                 }
             }
+            Some(Do::Other) => {
+                if let Some(offer) = card.offer.take() {
+                    self.notes.again.put_off(&offer);
+                }
+                card.page.ask = self.notes.again.ask();
+                card.offer = self.notes.again.offer().cloned();
+            }
             Some(what @ (Do::Try | Do::Better | Do::Worse | Do::Again | Do::Back)) => return self.tried(card, what),
-            Some(Do::End) if card.page.fault.is_empty() => return self.close_card(card, has_words),
-            Some(Do::Keep) if has_words => return self.close_card(card, true),
+            Some(Do::End) if card.page.fault.is_empty() => return self.close_card(card, is_kept),
+            Some(Do::Keep) if is_kept => return self.close_card(card, true),
             Some(Do::Turn) => card.page.is_above = !card.page.is_above,
             Some(Do::Keep | Do::End) | None => {}
         }

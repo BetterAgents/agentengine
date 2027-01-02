@@ -738,10 +738,7 @@ pub(crate) struct Screen<G: Game> {
     /// When somebody has asked last how long the screen shows a picture, and the answer in seconds.
     screen: Option<(Instant, Option<f64>)>,
     speed: f64,
-    slow: bool,
     once: bool,
-    /// Which of the stages, from 1. 0 is none.
-    overlays: usize,
     photo: bool,
     end: Option<u64>,
     frame_log: Option<FrameLog>,
@@ -808,9 +805,7 @@ impl<G: Game> Screen<G> {
             beat: Beat::default(),
             screen: None,
             speed: args.speed,
-            slow: false,
             once: false,
-            overlays: 0,
             photo: false,
             end: args.ticks,
             frame_log: args.frame_log.as_deref().map(FrameLog::new).transpose()?,
@@ -1052,8 +1047,8 @@ impl<G: Game> Screen<G> {
         }
         let Some(socket) = &mut self.socket else { return };
         match code {
-            KEY_F3 => self.overlays = (self.overlays + 1) % (crate::picture::STAGES.len() + 1),
-            KEY_F8 => self.slow = !self.slow,
+            KEY_F3 => self.host.panel.stage = (self.host.panel.stage + 1) % (crate::picture::STAGES.len() + 1),
+            KEY_F8 => self.host.panel.slow = !self.host.panel.slow,
             KEY_F9 => {
                 let held = socket.is_held();
                 socket.hold(!held);
@@ -1243,7 +1238,7 @@ impl<G: Game> Screen<G> {
                 host.step();
             }
         } else {
-            let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session);
+            let speed = self.speed * if host.panel.slow { 0.25 } else { 1. } * pace(&host.session);
             lines = speed as f32;
             #[cfg(feature = "mods")]
             host.session.state.mods_watch();
@@ -1286,11 +1281,11 @@ impl<G: Game> Screen<G> {
                 shot.motion = session.controls.unseen(shot.weight);
             }
         }
-        if let Some(stage) = self.overlays.checked_sub(1).and_then(|n| crate::picture::STAGES.get(n)) {
+        if let Some(stage) = self.host.panel.stage.checked_sub(1).and_then(|n| crate::picture::STAGES.get(n)) {
             shot.overlays = stage.iter().map(|name| (*name).to_owned()).collect();
             shot.overlays.extend(session.settings.overlays.iter().cloned());
         }
-        let speed = self.speed * if self.slow { 0.25 } else { 1. };
+        let speed = self.speed * if self.host.panel.slow { 0.25 } else { 1. };
         #[cfg(not(feature = "packaged"))]
         let held = held && !self.host.notes.is_open();
         if held && session.broken.is_none() {
