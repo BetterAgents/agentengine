@@ -1103,6 +1103,8 @@ impl<G: Game> Screen<G> {
         {
             socket.hold(true);
         }
+        #[cfg(not(feature = "packaged"))]
+        self.host.tend_trial();
         let session = &mut self.host.session;
         let mut ends = session.quit;
         if let Some(proof) = &mut self.proof {

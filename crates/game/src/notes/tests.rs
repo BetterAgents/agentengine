@@ -690,7 +690,7 @@ fn whoever_goes_to_a_note_writes_loads_and_ends_nothing() {
     for number in 1..=3 {
         let mut host = Host::new(Session::<Pond>::new(1, None, folder.path().to_owned()).unwrap());
         host.remember();
-        host.go_to_note(number).unwrap();
+        host.go_to_note(number, false).unwrap();
         assert!(!host.session.quit, "{number}");
         host.session.send(SAVE);
         steps(&mut host, 1);

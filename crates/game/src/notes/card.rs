@@ -16,11 +16,32 @@ pub enum Do {
     Drop,
     /// The card goes to the other edge, because it covers something.
     Turn,
+    /// Go to the moment of the note that somebody has answered.
+    Try,
+    /// It is better now, or it is not.
+    Better,
+    Worse,
+    /// The same moment once more, or back to their own game.
+    Again,
+    Back,
+}
+
+/// What the card wants to know.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Ask {
+    /// What is wrong.
+    #[default]
+    Wrong,
+    /// The same, and whether they want to try what was repaired.
+    Try { title: String, is_old: bool },
+    /// Whether it is better. `why` is there if they cannot try it in that moment.
+    Judge { title: String, why: String },
 }
 
 /// What is on it, and what came of it.
 #[derive(Default)]
 pub struct Page {
+    pub ask: Ask,
     pub text: String,
     /// In pixels of the picture.
     pub at: Vec2,
@@ -65,10 +86,26 @@ impl Page {
         }
         let width = (window.x - 20.).min(620.);
         let low = window.y < 400.;
+        let judges = matches!(self.ask, Ask::Judge { .. });
         ui.anchor(if self.is_above { Anchor::Top } else { Anchor::Bottom }).id("note");
         ui.width(width).max_height(window.y - 20.).padding(if low { 8 } else { 12 }).gap(8).panel(|ui| {
+            if let Ask::Try { title, is_old } = &self.ask {
+                ui.id("repaired").gap(8).align(Align::Center).row(|ui| {
+                    ui.grow(1).id("title").label(title);
+                    if *is_old {
+                        ui.tip("The window comes back in a moment, and your game goes on from here");
+                    }
+                    if self.pad {
+                        ui.autofocus();
+                    }
+                    if ui.height(30).id("try").button("Try it").clicked() {
+                        self.todo = Some(Do::Try);
+                    }
+                });
+                ui.divider();
+            }
             ui.id("head").gap(8).align(Align::Center).row(|ui| {
-                ui.strong().label("What is wrong here?");
+                ui.strong().label(if judges { "Is it better?" } else { "What is wrong here?" });
                 let hint = match (&self.name, self.pad) {
                     (name, _) if !name.is_empty() => format!("at {name}"),
                     (_, true) => "left stick and right trigger: point at it".into(),
@@ -82,26 +119,35 @@ impl Page {
                     self.todo = Some(Do::Turn);
                 }
             });
+            if let Ask::Judge { title, why } = &self.ask {
+                ui.id("repaired").paragraph(title);
+                if !why.is_empty() {
+                    ui.color(agentengine_ui::Tone::Warn).id("why").caption(why);
+                }
+            }
             if !self.pad {
                 ui.autofocus();
             }
             let before = self.text.clone();
-            let field = ui.id("text").placeholder("say it in your words").text_field("", &mut self.text);
+            let field = ui
+                .id("text")
+                .placeholder(if judges { "what is still wrong, if it is" } else { "say it in your words" })
+                .text_field("", &mut self.text);
             if field.changed() && self.text != before {
                 (self.sure, self.fault) = (false, String::new());
             }
-            if field.submitted() {
+            if field.submitted() && !judges {
                 self.todo = Some(Do::Keep);
             }
             if std::mem::take(&mut self.to_field) {
                 ui.focus("note/text");
             }
-            if !low || self.pad {
+            if !low || self.pad && self.ask == Ask::Wrong {
                 ui.id("words").gap(4).wrap().row(|ui| {
                     for (i, word) in WORDS.into_iter().enumerate() {
                         let is_there = self.text.contains(word);
                         ui.height(28).padding_xy(9, 0).selected(is_there);
-                        if i == 0 && self.pad {
+                        if i == 0 && self.pad && self.ask == Ask::Wrong {
                             ui.autofocus();
                         }
                         if ui.button(word).clicked() {
@@ -113,6 +159,9 @@ impl Page {
             }
             if !self.fault.is_empty() {
                 ui.color(agentengine_ui::Tone::Bad).id("fault").paragraph(&self.fault);
+            }
+            if judges {
+                return self.verdict(ui);
             }
             ui.id("foot").gap(8).align(Align::Center).row(|ui| {
                 if window.x < 560. {
@@ -133,6 +182,35 @@ impl Page {
                     self.todo = Some(Do::Keep);
                 }
             });
+        });
+    }
+}
+
+impl Page {
+    fn verdict(&mut self, ui: &mut Ui) {
+        ui.id("foot").gap(8).align(Align::Center).row(|ui| {
+            let all = [
+                ("better", "Better", Do::Better),
+                ("worse", "Still wrong", Do::Worse),
+                ("again", "Once more", Do::Again),
+                ("back", "My game", Do::Back),
+            ];
+            // Without a trial there is nothing to go back to.
+            let plays = matches!(&self.ask, Ask::Judge { why, .. } if why.is_empty());
+            for (id, name, what) in all.into_iter().take(if plays { 4 } else { 2 }) {
+                if what == Do::Again {
+                    ui.spacer();
+                }
+                if what == Do::Better {
+                    ui.primary();
+                    if self.pad {
+                        ui.autofocus();
+                    }
+                }
+                if ui.height(30).id(id).button(name).clicked() {
+                    self.todo = Some(what);
+                }
+            }
         });
     }
 }

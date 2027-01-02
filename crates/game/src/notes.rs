@@ -5,7 +5,9 @@
 //! The window asks for the card in [`Host::note_window`], opens it in [`Host::tend_notes`] and draws it over everything.
 //! An agent can leave a note through the verb `note`. All about one note belongs to one copy of the game, so whoever
 //! plays on in a room, or steps the held game meanwhile, mixes nothing.
+mod again;
 mod card;
+mod carry;
 mod go;
 mod hands;
 mod keep;
@@ -23,11 +25,12 @@ use crate::session::Session;
 use crate::tape::Tape;
 use crate::tune::scale;
 use crate::unfinished::Place;
+use again::Again;
 use agentengine_core::{Fault, Rect2, Result, Tick, Vec2};
 use agentengine_platform::Input;
 use agentengine_reflect::{Value, json};
 use agentengine_ui::{Button, Device, Event, Key, Layer, Pad, Screen, Ui};
-use card::{Do, Page};
+use card::{Ask, Do, Page};
 use keep::{Draft, Moment, Patience, Record, Writing};
 use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -73,6 +76,8 @@ pub struct Notes {
     line: Option<(String, f64)>,
     /// Whoever plays has read which key it is.
     told: bool,
+    /// What somebody has repaired, and how the player tries it.
+    again: Again,
     /// What the hands did in the last ticks of a room, which has no [`Tape`].
     hands: VecDeque<(u64, Controls)>,
 }
@@ -168,6 +173,7 @@ impl Host<dyn AnyGame> {
 
     /// An event of the window. `true` if it is for the card, so that nobody else gets it.
     pub fn note_window(&mut self, input: &Input) -> bool {
+        self.notes.again.closes |= matches!(input, Input::Quit);
         if !self.notes.is_in_window || matches!(input, Input::Quit | Input::Resize { .. }) {
             return false;
         }
@@ -208,6 +214,11 @@ impl Host<dyn AnyGame> {
                     }
                 }
                 if !waits && !self.asks_for_card(input) {
+                    // Select can be the first half of what opens the card.
+                    let is_select = matches!(input, Input::PadButton { button, .. } if pad_of(*button) == Pad::Select);
+                    if !is_select && self.notes.again.begins(input) {
+                        self.notes.line = None;
+                    }
                     return false;
                 }
                 self.notes.taken.insert(source);
@@ -226,6 +237,8 @@ impl Host<dyn AnyGame> {
         }
         if waits {
             self.give_to_card(input);
+        } else if self.notes.again.begins(input) {
+            self.notes.line = None;
         }
         waits && !matches!(input, Input::Focus(_) | Input::Modifiers { .. } | Input::Pad { .. })
     }
@@ -364,8 +377,9 @@ impl<G: Game> Host<G> {
         if self.notes.line.as_ref().is_some_and(|(_, until)| self.menu.clock > *until) {
             self.notes.line = None;
         }
+        self.tend_again(place);
         self.tend_card(elapsed);
-        self.notes.card.is_some() && place == Place::Alone
+        (self.notes.card.is_some() || self.notes.again.waits()) && place == Place::Alone
     }
 
     /// Called before the ticks are computed, which then begin anew with what is pressed and moved.
@@ -384,11 +398,18 @@ impl<G: Game> Host<G> {
     }
 
     fn tell_key(&mut self) {
-        if let Some(key) = self.note_key()
-            && !self.session.root.join(keep::FOLDER).exists()
-        {
-            let text = format!("{key}: tell the agent what is wrong");
+        if !self.session.settings.note_key.is_empty() && !self.session.root.join(keep::FOLDER).exists() {
+            let text = format!("{}: tell the agent what is wrong", self.key_of_notes());
             self.notes.line = Some((text, self.menu.clock + HINT));
+        }
+    }
+
+    /// What opens the card, for somebody who reads it. A game can need the key itself, and a gamepad has its own.
+    fn key_of_notes(&self) -> String {
+        let is_pad = self.session.controls.device() == crate::controls::Device::Pad;
+        match self.note_key().filter(|_| !is_pad) {
+            Some(key) => key.to_string(),
+            None => "Select and Start".into(),
         }
     }
 
@@ -416,6 +437,7 @@ impl<G: Game> Host<G> {
         let at = if is_captured { middle } else { self.pixels_of_pointer() };
         let mut card = self.begin_note(at, room)?;
         card.facts["by"] = "player".into();
+        card.page.ask = self.notes.again.ask();
         card.page.is_above = at.y > self.size[1] as f32 * 0.62;
         card.page.pad = self.session.controls.device() == crate::controls::Device::Pad;
         // No key goes on that somebody holds now.
@@ -502,7 +524,9 @@ impl<G: Game> Host<G> {
             };
         }
         let state = self.session.save_later();
-        let draft = Draft::begin(&self.session.root.clone(), patience, Moment { picture, state, hands: log, record })?;
+        let fresh = go::beginning(&self.session, self.session.seed, self.session.seen());
+        let moment_of = Moment { picture, state, hands: log, record, fresh };
+        let draft = Draft::begin(&self.session.root.clone(), patience, moment_of)?;
         let mut card = Card {
             page: Page::default(),
             facts,
@@ -608,12 +632,46 @@ impl<G: Game> Host<G> {
                 return self.close_card(card, false);
             }
             Some(Do::Drop) => card.page.sure = true,
+            Some(Do::End) if matches!(card.page.ask, Ask::Judge { .. }) => {
+                // They go on trying. Words want a button that says what they mean.
+                if !has_words {
+                    return self.close_card(card, false);
+                }
+            }
+            Some(what @ (Do::Try | Do::Better | Do::Worse | Do::Again | Do::Back)) => return self.tried(card, what),
             Some(Do::End) if card.page.fault.is_empty() => return self.close_card(card, has_words),
             Some(Do::Keep) if has_words => return self.close_card(card, true),
             Some(Do::Turn) => card.page.is_above = !card.page.is_above,
             Some(Do::Keep | Do::End) | None => {}
         }
         self.notes.card = Some(card);
+    }
+
+    /// A button of somebody who tries what was repaired.
+    fn tried(&mut self, mut card: Card, what: Do) {
+        let text = card.page.text.trim().to_owned();
+        if what != Do::Worse {
+            self.close_card(card, false);
+            return match what {
+                Do::Try => self.begin_trial(),
+                Do::Again => self.repeat_trial(),
+                Do::Better => {
+                    self.give_verdict(true, &text, None);
+                    self.end_trial();
+                }
+                _ => self.end_trial(),
+            };
+        }
+        // What is still wrong is a note of this moment.
+        let words = if text.is_empty() { "still wrong" } else { text.as_str() };
+        card.facts["text"] = words.into();
+        if let Some(number) = self.notes.again.number() {
+            card.facts["after"] = number.into();
+        }
+        let number = card.draft.number;
+        self.close_card(card, true);
+        self.give_verdict(false, words, Some(number));
+        self.end_trial();
     }
 
     /// The entity under the pointer, with its place in the picture.
@@ -671,9 +729,9 @@ impl<G: Game> Host<G> {
     /// Somebody else has a note, such as what the player has said in a chat. It points at the middle, or at `at`. `ready`
     /// with its number tells later whether it is kept. With `go` and a number the game goes to the moment of that one.
     pub(crate) fn note_verb(&mut self, args: &Value) -> Result<Value> {
-        known(args, "note", &["text", "at", "go", "ready"])?;
+        known(args, "note", &["text", "at", "go", "again", "ready"])?;
         if let Some(number) = args["go"].as_u64() {
-            return self.go_to_note(number);
+            return self.go_to_note(number, args["again"] == true);
         }
         if let Some(number) = args["ready"].as_u64() {
             return self.is_note_ready(number).map(|ready| json!({"ready": ready}));

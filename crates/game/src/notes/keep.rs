@@ -29,6 +29,7 @@ const LONGEST: Duration = Duration::from_secs(60);
 /// What a recording of the last ticks gives: itself, and the state from which somebody can try them again.
 pub type Recorded = (Replay, Vec<u8>);
 pub type Record = Box<dyn FnOnce() -> Result<Recorded> + Send>;
+pub type Fresh = Box<dyn FnOnce() -> Result<Vec<u8>> + Send>;
 
 /// Whoever computes asks this now and then.
 #[derive(Clone)]
@@ -59,6 +60,8 @@ pub struct Moment {
     /// What the hands did, line by line.
     pub hands: String,
     pub record: Result<Record>,
+    /// What a new game begins with, to know later what was repaired since.
+    pub fresh: Fresh,
 }
 
 /// What came of it.
@@ -264,6 +267,10 @@ fn make(folder: &Path, moment: Moment) -> Made {
         fs::write(folder.join("last.replay"), replay.to_bytes())?;
         Ok(replay)
     });
+    let fresh = guard(moment.fresh).flatten().and_then(|fresh| Ok(fs::write(folder.join("fresh.state"), fresh)?));
+    if let Err(fault) = fresh {
+        lacks("what a new game begins with", &fault);
+    }
     match recorded {
         Ok(replay) => made.facts["recorded"] = json!([replay.from.0, replay.until.0]),
         Err(fault) => lacks("the recording", &fault),

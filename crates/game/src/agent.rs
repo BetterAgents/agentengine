@@ -59,6 +59,9 @@ impl<G: Game> SimSide for Host<G> {
         describe::<G>(self.session.base(), about)
     }
     fn save(&self) -> Result<Vec<u8>> {
+        // Whoever wants it to start the game again would lose that of the player.
+        #[cfg(not(feature = "packaged"))]
+        self.is_theirs()?;
         Ok(self.session.save())
     }
     fn load(&mut self, state: &[u8]) -> Result<()> {
