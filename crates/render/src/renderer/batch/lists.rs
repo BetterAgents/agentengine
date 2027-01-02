@@ -6,7 +6,7 @@ use std::ops::Range;
 
 #[derive(Clone, Default)]
 pub(in crate::renderer) struct CellDraws {
-    name: Option<Arc<str>>,
+    pub(super) name: Option<Arc<str>>,
     /// Object and world node indices in this view.
     pub nodes: Range<usize>,
     /// This cell in the preceding view, even when some members changed.

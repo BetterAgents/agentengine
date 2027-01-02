@@ -668,3 +668,30 @@ fn kept_cells_follow_a_new_order_of_first_use() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn topology_trace_names_the_member_removed_from_the_other_layer() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut scene = Scene::new();
+    let shape = mesh(&paint(Color::WHITE))?;
+    let [x, a] = [2, 1].map(|layers| {
+        let id = scene.add(Node { layers, ..Node::from(shape.clone()) });
+        scene.set_cell(id, cell("tile"));
+        id
+    });
+    let views = [1, 2].map(|layers| View { layers, ..View::default() });
+    let mut r = Renderer::new(&gpu, "", small(1))?;
+    r.load_cells(&gpu, StreamBudget::default())?;
+    let mut list = |scene: &Scene| -> Result<Batch> {
+        r.stream_cells(&gpu, scene, &[&views[0], &views[1]], true)?;
+        let stream = Stream { cells: Some(r.cells.as_ref().unwrap().frame.clone()), ..Default::default() };
+        Ok(Batch::new(scene, &views[0], &stream, Default::default(), None))
+    };
+    let old = list(&scene)?;
+    scene.remove(x);
+    let new = list(&scene)?;
+    assert_eq!(old.instances[0].id, a);
+    assert_eq!(new.instances[0].id, a);
+    assert_eq!(Rebuild::View("cell topology").detail(&old, &new), format!("removed {x:?}"));
+    Ok(())
+}

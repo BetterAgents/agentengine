@@ -1,6 +1,7 @@
 //! Device resources are shared. Each view recorded before submission needs
 //! independent frame buffers, even when two cameras use the same target size.
 pub(super) mod timing;
+use super::batch::Rebuild;
 use timing::Phase;
 
 use super::world::{
@@ -136,7 +137,7 @@ impl Slot {
         self.material_revisions = revisions;
         Ok(true)
     }
-    /// Bring the draw list up to date without making it again. False if that is not enough.
+    /// Bring the draw list up to date without making it again. Give the first reason it needs replacing.
     fn matches(
         &mut self,
         gpu: &Gpu,
@@ -145,21 +146,34 @@ impl Slot {
         quality: Quality,
         stream: &Stream,
         uploads: &mut u64,
-    ) -> bool {
+    ) -> std::result::Result<(), Rebuild> {
         let b = &self.pass.batch;
         let stamp = scene.stamp();
-        let compatible = b.origin == view.origin()
-            && self.pass.quality == quality
-            && self.same_view(view, quality)
-            && self.layers == view.layers
-            && self.stamp.0 == stamp.0;
-        if !compatible || b.cells.is_some() != stream.cells.is_some() {
-            return false;
+        if b.origin != view.origin() {
+            return Err(Rebuild::View("origin"));
         }
-        if let (Some(old), Some(next)) = (&b.cells, &stream.cells)
-            && (old.waiting != next.waiting || old.hidden != next.hidden || old.stamp.1 != next.stamp.1)
-        {
-            return false;
+        if self.pass.quality != quality {
+            return Err(Rebuild::View("quality or size"));
+        }
+        if !self.same_view(view, quality) {
+            return Err(Rebuild::View("targets, sky or post material"));
+        }
+        if self.layers != view.layers || self.stamp.0 != stamp.0 {
+            return Err(Rebuild::View("layers or scene"));
+        }
+        if b.cells.is_some() != stream.cells.is_some() {
+            return Err(Rebuild::View("cell streaming"));
+        }
+        if let (Some(old), Some(next)) = (&b.cells, &stream.cells) {
+            if old.waiting != next.waiting {
+                return Err(Rebuild::View("waiting cells"));
+            }
+            if old.hidden != next.hidden {
+                return Err(Rebuild::View("hidden cells"));
+            }
+            if old.stamp.1 != next.stamp.1 {
+                return Err(Rebuild::View("cell topology"));
+            }
         }
         if let (Some(old), Some(next)) = (&b.cells, &stream.cells)
             && old.coverage != next.coverage
@@ -167,19 +181,22 @@ impl Slot {
             let _upload = Phase::Upload.start();
             self.pass.world.cover(gpu, next);
         }
-        if !(0..b.materials.len()).all(|i| self.patch(gpu, i)) {
-            return false;
+        if let Some(i) = (0..b.materials.len()).find(|&i| !self.patch(gpu, i)) {
+            return Err(Rebuild::Material(i));
         }
         // A mesh gets ready without a change of the scene. Nodes that come and go
         // count only if they draw: many are hidden or still wait for their mesh.
         if self.stamp.2 != stamp.2 || self.pending != 0 {
             self.pass.batch.rooms.clone_from(&scene.rooms);
             self.pass.batch.blockers.clone_from(&scene.blockers);
-            if !self.pass.batch.moves(scene, view.layers, stream) {
-                return false;
-            }
+            self.pass.batch.moves(scene, view.layers, stream)?;
             let _upload = Phase::Upload.start();
-            let Some(patched) = self.pass.batch.assemblies.patch(gpu, scene, uploads) else { return false };
+            let patched = self
+                .pass
+                .batch
+                .assemblies
+                .patch(gpu, scene, uploads)
+                .map_err(|id| Rebuild::Node(id, "assembly edit history"))?;
             self.pass.world.patched(&patched, &self.pass.batch, &self.pass.materials);
             self.pass.world.move_nodes(gpu, &self.pass.batch);
             self.pass.batch.instances.iter_mut().for_each(|o| o.changed.clear());
@@ -189,7 +206,7 @@ impl Slot {
             self.pass.batch.cells.clone_from(&stream.cells);
             self.pass.batch.update_panels(scene, view);
         }
-        true
+        Ok(())
     }
 }
 struct WorldPipelines {
@@ -688,14 +705,16 @@ impl Renderer {
             && self.slots[i].pending == 0
             && self.slots[i].stamp.1 == scene.stamp().1
             && cells.is_none()
-            && self.slots[i].matches(
-                gpu,
-                scene,
-                view,
-                quality,
-                &Stream { sealed: self.resources.programs.sealed, ..Default::default() },
-                &mut self.uploads,
-            )
+            && self.slots[i]
+                .matches(
+                    gpu,
+                    scene,
+                    view,
+                    quality,
+                    &Stream { sealed: self.resources.programs.sealed, ..Default::default() },
+                    &mut self.uploads,
+                )
+                .is_ok()
         {
             return Ok(i);
         }
@@ -713,14 +732,18 @@ impl Renderer {
         };
         let (pending, kept) = (stream.waiting, std::mem::take(&mut stream.kept));
         // While tiles wait for a worker, the live draw list lasts until one is ready.
-        if let Some(i) = slot
-            && !self.slots[i].reload
-            && self.slots[i].matches(gpu, scene, view, quality, &stream, &mut self.uploads)
-        {
-            (self.slots[i].pending, self.slots[i].kept) = (pending, kept);
-            self.slots[i].report(self.cells.as_deref_mut(), None);
-            return Ok(i);
-        }
+        let reason = match slot {
+            None => Rebuild::View("no available slot"),
+            Some(i) if self.slots[i].reload => Rebuild::View("reload"),
+            Some(i) => match self.slots[i].matches(gpu, scene, view, quality, &stream, &mut self.uploads) {
+                Ok(()) => {
+                    (self.slots[i].pending, self.slots[i].kept) = (pending, kept);
+                    self.slots[i].report(self.cells.as_deref_mut(), None);
+                    return Ok(i);
+                }
+                Err(reason) => reason,
+            },
+        };
         self.rebuilds += 1;
         let replacing = slot.filter(|&i| {
             !self.slots[i].reload
@@ -754,6 +777,30 @@ impl Renderer {
         let batch = Batch::new(scene, view, &stream, assemblies, previous);
         let built = started.map(|start| start.elapsed());
         drop(lists);
+        if *super::batch::TRACE {
+            let detail = match slot {
+                Some(i) => reason.detail(&self.slots[i].pass.batch, &batch),
+                None => {
+                    let busy = self
+                        .slots
+                        .iter()
+                        .any(|s| s.shows(scene, view) && (!window || s.pass.quality.exact == quality.exact));
+                    format!(
+                        "window={window} size={:?} exact={} mirror={} busy={busy}",
+                        quality.size,
+                        quality.exact,
+                        view.environment.mirror.is_some()
+                    )
+                }
+            };
+            eprintln!(
+                "draw list {} after {} views scene {} layers {:#x} {reason:?} {detail}",
+                self.rebuilds,
+                self.drawn,
+                scene.stamp().0,
+                view.layers
+            );
+        }
         if batch.lists.as_ref().is_none_or(|lists| lists.changed != 0) {
             timing::changed();
         }

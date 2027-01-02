@@ -103,6 +103,14 @@ drawn, in points: 1080 of them are the height of the whole. Without a name nothi
 
 ## Changing a live view
 
+Set `AGENTENGINE_LISTS=1` before starting the game to print one line to stderr
+for each list built. An upload failure can increment `Renderer::rebuilds()` before
+a list is built. The trace gives the number of views recorded, scene, layers
+and the first check that failed on the final attempt to reuse the list.
+A node has its `NodeId` including the serial, a material its index in that list.
+A missing slot means the scene, target, layers or mirror changed, the old view
+expired, or all matching views still await submission.
+
 Use `scene[id]` or `get_mut` to change a node. Motion uploads the rows
 of the draw table that have changed. Compute composes moving nodes from the persistent local transforms.
 An ordinary material edit writes one row. Each draw binds its own row as
