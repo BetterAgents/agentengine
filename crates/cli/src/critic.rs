@@ -1,6 +1,6 @@
 //! `critic`: plays the game in several copies at once, and puts together what each of them finds wrong with it.
-mod look;
-mod route;
+pub(crate) mod look;
+pub(crate) mod route;
 
 use crate::args::Args;
 use crate::compile::{self, Built, took};
@@ -48,14 +48,14 @@ pub enum How {
 pub fn run(context: &mut Context, mut args: Args) -> Result<()> {
     let began = Instant::now();
     if let Some(name) = args.text("--route")? {
-        return route::run(context, args, name, began);
+        return route::run(context, args, name, began, None);
     }
     if args.flag("--compare-art") {
         return Err(Problem::usage("`--compare-art` needs a route and a baseline")
             .fix("use `critic --route NAME --against DIR --compare-art`"));
     }
     if args.flag("--look") {
-        return look::run(context, args, began);
+        return look::run(context, args, began, None);
     }
     let (sheet, check) = (args.text("--sheet")?, args.flag("--check"));
     let ticks = args.number("--ticks")?;

@@ -419,6 +419,9 @@ impl<'a> Player<'a> {
                 let answer = self.call(verb, json!({"about": about}))?;
                 let text = brief::told(self.context, show::anything(&answer.value), about, part)?;
                 let text = told::linked_for(self.context, about, text);
+                if part.is_some() && !self.context.json && text.len() < self.context.most {
+                    told::ask::remember(&self.game.root, &text.join("\n"));
+                }
                 Ok(Done {
                     tick: answer.tick,
                     value: answer.value,
@@ -1510,6 +1513,9 @@ fn sign(compare: Compare) -> &'static str {
 /// The game that is meant. When Ctrl-C came in the middle of a `try`, it is put back first.
 pub fn find(context: &mut Context) -> Result<Game> {
     let mut game = games::find(context)?;
+    if game.root != context.folder {
+        crate::promises::tell_at(context, &game.root, false);
+    }
     let start = format!("try-{}-", game.entry.pid);
     for file in std::fs::read_dir(game.root.join(".x").join("saves")).into_iter().flatten().flatten() {
         let name = file.file_name().to_string_lossy().into_owned();

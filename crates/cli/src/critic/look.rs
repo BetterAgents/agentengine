@@ -15,7 +15,7 @@ pub const FILE: &str = "assets/lookdev.toml";
 /// A picture from elsewhere is kept here, so that it is there on every computer and players do not get it.
 const STILLS: &str = "stills";
 
-pub fn run(context: &mut Context, mut args: Args, began: Instant) -> Result<()> {
+pub fn run(context: &mut Context, mut args: Args, began: Instant, ready: Option<&compile::Built>) -> Result<()> {
     let (from, sheet, check) = (args.text("--from")?, args.text("--sheet")?, args.flag("--check"));
     let start = Start::read(&mut args)?;
     let mut words = args.rest()?;
@@ -40,7 +40,10 @@ pub fn run(context: &mut Context, mut args: Args, began: Instant) -> Result<()> 
         // one later.
         placed(context, &mut options, &how);
     }
-    let built = compile::build(context, &start.build)?;
+    let built = match ready {
+        Some(built) => built,
+        None => &compile::build(context, &start.build)?,
+    };
     context.is_built();
     let file = built.root.join(FILE);
     match (&from, file.is_file()) {
@@ -58,7 +61,7 @@ pub fn run(context: &mut Context, mut args: Args, began: Instant) -> Result<()> 
     }
     let script = if from.is_some() { said(context, &built.root, &words, &own, &options)? } else { String::new() };
     calls::tell(|| "the game is looked at".into());
-    let mut game = launch::aside(context, &built, &options, None)?;
+    let mut game = launch::aside(context, built, &options, None)?;
     if from.is_none() {
         let limits = game.game.call(context, "critic", json!({"limits": true}))?.value;
         let faults = play::listed(&limits["errors"]);
@@ -75,16 +78,21 @@ pub fn run(context: &mut Context, mut args: Args, began: Instant) -> Result<()> 
             let script = played(&there, vec![script.into()], &mut own);
             how = script.map_err(|e| Problem { cause: format!("`script` in {FILE}: {}", e.cause), ..e })?;
             can_see(&own)?;
+            if ready.is_some()
+                && let How::Script(steps) = &how
+            {
+                crate::promises::script(&own, steps)?;
+            }
             if !own.is_empty() {
                 own.extend(options);
-                game = launch::aside(context, &built, &own, None)?;
+                game = launch::aside(context, built, &own, None)?;
             }
         }
     }
     if let How::Script(steps) = how {
         how = How::Script(silent(steps));
     }
-    perform(context, &built, &mut game, &how)?;
+    perform(context, built, &mut game, &how)?;
     let mut lines = Vec::new();
     if let Some(from) = &from {
         let from = std::fs::canonicalize(from).map_err(|e| Problem::file(from, &e))?;

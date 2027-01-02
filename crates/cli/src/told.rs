@@ -5,14 +5,17 @@ use crate::out::Context;
 use crate::problem::{Problem, Result};
 use crate::{brief, engine, kit};
 use serde_json::json;
-use source::{data, functions, inside, names, types};
+use source::{inside, names, types};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+pub mod ask;
+mod pages;
 #[path = "../../game/src/api/source.rs"]
 mod source;
+mod source_types;
 
 /// A file, and the path that a game writes before what is in it.
 struct File {
@@ -86,6 +89,10 @@ pub fn beside(context: &mut Context, about: &str) -> Result<()> {
 
 fn tell(context: &mut Context, about: &str, head: &str) -> Result<()> {
     let (about, part) = brief::split(about);
+    let (about, part) = match (about, part) {
+        ("math" | "real", Some(name)) => (name, None),
+        _ => (about, part),
+    };
     let about = ALSO.iter().find(|(other, _)| *other == about).map_or(about, |(_, page)| page);
     let (engine, game) = engine::find(context)?;
     let root = game.ok().map(|game| game.root);
@@ -105,6 +112,13 @@ fn tell(context: &mut Context, about: &str, head: &str) -> Result<()> {
     };
     let lines = text.trim_end().lines().map(str::to_owned).collect();
     let lines = linked(folder, about, brief::told(context, lines, about, part)?);
+    if part.is_some()
+        && !context.json
+        && lines.len() < context.most
+        && let Some(game) = root
+    {
+        ask::remember(&game, &lines.join("\n"));
+    }
     let lines = [format!("// {head}")].into_iter().chain(lines).collect();
     context.answer(lines, &json!({"about": about, "text": text}), "`--all` shows all");
     Ok(())
@@ -158,6 +172,9 @@ pub fn follow(engine: &Path, from: &Path, line: &str) -> String {
         let _ = match (recipe, page) {
             (Some(recipe), _) => write!(out, "{start}{words} (`agentengine recipes {recipe}`)"),
             (_, Some((page, _))) => write!(out, "{start}{words} (`agentengine describe {page}`)"),
+            _ if name.ends_with(".md") && path.is_relative() => {
+                write!(out, "{start}{words} (`agentengine ask --page {name}{part}`)")
+            }
             _ => write!(out, "{start}{words} ({}{part})", engine.join(&path).display()),
         };
     }
@@ -240,21 +257,67 @@ fn files(engine: &Path, game: Option<&Path>) -> Vec<File> {
     for (name, module) in parts {
         let folder = crates.join(name).join("src");
         let seen = fs::read_to_string(folder.join("lib.rs")).unwrap_or_default();
+        let vectors = (name == "core").then(|| fs::read_to_string(folder.join("math/vector.rs")).unwrap_or_default());
         let mut paths = Vec::new();
         walk(&folder, &mut paths);
         for path in paths {
-            let Ok(text) = fs::read_to_string(&path) else { continue };
+            let Ok(mut text) = fs::read_to_string(&path) else { continue };
+            if name == "physics" && path.starts_with(folder.join("shared")) {
+                out.extend(source_types::flat(&text, &seen));
+                text = source_types::substitute(&text, &[("Point", "Vec3"), ("Spin", "Vec3"), ("Place", "Transform")]);
+            }
+            if let Some(macros) = &vectors {
+                let module = if path.ends_with("time.rs") || path.ends_with("fault.rs") {
+                    "prelude"
+                } else if path.ends_with("math/scalar.rs") {
+                    let heads = source_types::declarations(&text, "        ")
+                        .into_iter()
+                        .map(|head| format!("pub {}", head.replace("$t", "f64")))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    text.push('\n');
+                    text.push_str(&heads);
+                    "math::scalar"
+                } else if path.ends_with("math/real.rs") {
+                    text.push_str(&source_types::real(&text));
+                    "math::real"
+                } else if path.starts_with(folder.join("math")) {
+                    if path.ends_with("math/rect.rs") {
+                        text.push_str(&source_types::rectangles(&text));
+                    }
+                    text.push_str(&source_types::vectors(&text, macros));
+                    "math"
+                } else {
+                    continue;
+                };
+                out.push(File {
+                    path: format!("agentengine_game::{module}::"),
+                    shown: String::new(),
+                    text,
+                    seen: None,
+                });
+                continue;
+            }
             // `critic.rs` and `motion.rs` are modules of their own.
             let own = path.strip_prefix(&folder).ok().and_then(|path| path.to_str()).unwrap_or_default();
             let own = own.split(['/', '\\', '.']).next().unwrap_or_default();
             let is_open = seen.contains(&format!("\npub mod {own};"));
-            let (path, seen) = if is_open && name == "game" {
-                (format!("{own}::"), None)
-            } else if is_open && !seen.contains(&format!("\npub use {own}::")) {
+            let (path, seen) = if is_open && (name == "game" || !seen.contains(&format!("\npub use {own}::"))) {
                 // A module of another crate, such as `land::grid`, shows what its own file names.
                 let first = folder.join(format!("{own}.rs"));
                 let seen = (path != first).then(|| fs::read_to_string(&first).unwrap_or_default());
                 (format!("{module}{own}::"), seen)
+            } else if name == "game" && own != "lib" {
+                // Several private modules can have a View. Only the one exported through this module is public.
+                let prefix = format!("{own}::");
+                let exports = seen
+                    .split("pub use ")
+                    .skip(1)
+                    .filter(|line| line.starts_with(&prefix))
+                    .filter_map(|line| line.split_once(';').map(|(items, _)| format!("pub use {items};")))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (module.clone(), Some(exports))
             } else {
                 (module.clone(), Some(seen.clone()))
             };
@@ -300,7 +363,7 @@ fn all(files: &[File]) -> Vec<Found<'_>> {
             let is_seen = file.seen.as_ref().is_none_or(|seen| {
                 names(seen, name) || seen.lines().any(|line| line.starts_with("pub use") && line.ends_with("::*;"))
             });
-            if is_seen {
+            if is_seen && !attributes.contains("#[cfg(not(feature = ") {
                 out.push(Found { file, name, component: component(name, &attributes) });
             }
         }
@@ -314,6 +377,7 @@ fn module(path: &str) -> (&str, &str) {
 }
 
 fn answer(engine: &Path, files: &[File], about: &str) -> Option<String> {
+    let query = about;
     let all = all(files);
     if about.is_empty() {
         return Some(overview(&all));
@@ -348,6 +412,13 @@ fn answer(engine: &Path, files: &[File], about: &str) -> Option<String> {
         .filter(|one| one.file.path.ends_with(module))
         .filter(|one| same(one.name) || one.component.as_deref().is_some_and(same))
         .collect();
+    if let Some(code) = source_types::function(files, query)
+        && (found.is_empty()
+            || code.starts_with("use agentengine_game::math::")
+            || code.starts_with(&format!("use agentengine_game::{about};")))
+    {
+        return Some(code);
+    }
     // The component, which a scene can have, before what only the code knows.
     found.sort_by_key(|one| one.component.is_none());
     // `Step` is the type, and `step` can be a field or a function too.
@@ -385,10 +456,26 @@ fn beside_it<'a>(files: &'a [File], one: &'a Found<'a>) -> impl Iterator<Item = 
     [one.file].into_iter().chain(others)
 }
 
+/// A name in a bound such as `impl<G: Game> Host<G>` does not own the methods of Host.
+fn functions(file: &str, name: &str) -> Vec<(String, Vec<String>)> {
+    source::functions(file, name).into_iter().filter(|(head, _)| brief::called(head) == name).collect()
+}
+
 /// The fields, variants and functions of a type, wherever in its crate they are written.
 fn parts_of(files: &[File], one: &Found<'_>) -> Vec<(String, Vec<String>)> {
-    let mut parts = inside(&one.file.text, one.name);
-    for file in beside_it(files, one).skip(1) {
+    let mut parts = Vec::new();
+    if let Some(data) = source_types::definition(&one.file.text, one.name) {
+        let lines = data.lines().filter(|line| line.starts_with("    ")).map(str::to_owned);
+        for (mut key, lines) in source::parts(lines) {
+            if key == "type"
+                && let Some(ty) = lines.last().and_then(|line| line.trim().strip_prefix("type "))
+            {
+                key = ty.split([' ', ':', '<']).next().unwrap_or(ty).to_owned();
+            }
+            parts.push((key, lines));
+        }
+    }
+    for file in beside_it(files, one) {
         let found: Vec<String> = functions(&file.text, one.name).into_iter().flat_map(|(_, found)| found).collect();
         parts.extend(source::parts(found.into_iter()));
     }
@@ -402,7 +489,7 @@ fn with_what_it_names(files: &[File], all: &[Found<'_>], first: &Found<'_>) -> S
     let mut next = 0;
     while let Some(one) = wanted.get(next).copied() {
         next += 1;
-        let Some(text) = data(&one.file.text, one.name) else { break };
+        let Some(text) = source_types::definition(&one.file.text, one.name) else { break };
         let words: BTreeSet<&str> = text
             .lines()
             .filter(|line| !line.trim_start().starts_with("///"))
@@ -680,8 +767,10 @@ const RAW: &str = r##"a "b""##;
             follow("See [water](../../docs/recipes/own-surface.md), or [bots](../../docs/Playtest.md#skills)."),
             "See water (`agentengine recipes own-surface`), or bots (`agentengine describe playtest`)."
         );
-        let tone = engine.join("crates/render/README.md");
-        assert_eq!(follow("[it](../render/README.md#tone)"), format!("it ({}#tone)", tone.display()));
+        assert_eq!(
+            follow("[it](../render/README.md#tone)"),
+            "it (`agentengine ask --page crates/render/README.md#tone`)"
+        );
         for line in ["[a](https://example.com/b.md)", "[gone](../no/such.md)", "no link", "`x](`"] {
             assert_eq!(follow(line), line);
         }

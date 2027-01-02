@@ -41,6 +41,44 @@ not saved: hero/jumper/height 2.2 -> 2.8  assets/prefabs/hero.toml
 panel does: `tune PATH VALUE`, `tune --list PATH`, `tune --undo`, `tune --compare`, `tune --save`. `agentengine help
 tune` tells about all of them. `set` changes a value too, but no file learns of it.
 
+## Move a number from Rust
+
+In a game made with `agentengine new --flat`, find `const PULL: f32 = 42.;` in `src/state.rs`.
+Give its line, a name that says what changes, the exact Rust type and optionally its unit.
+
+```sh
+agentengine tune --lift src/state.rs:97 gravity:f32 --unit m/s²
+agentengine run --no-gpu
+agentengine tune lifted.toml/gravity 36
+agentengine do "press space; step 60; state world/player"
+```
+
+The first command builds before and after the edit. It adds `mod lifted` to `src/main.rs`, registers a
+`Tuning` in `Game::settings` in `src/state.rs` or `src/main.rs`, and writes `src/lifted.rs` and `lifted.toml`.
+Here both uses of `PULL` become `crate::lifted::VALUES.gravity`. The unit is a comment, with no conversion.
+Commit the changed source and both new files together.
+
+- Use the command in the game folder, outside a script. With several programs, select the game with `--bin NAME`.
+  Only that program is built. If another program imports the changed module, include `src/lifted.rs`
+  as `mod lifted` in its crate root too.
+- Count lines and columns from 1. For `speed * 1.5_f32 + 2.0`, give the column of `1` too,
+  as in `--lift src/state.rs:110:17`.
+  A leading minus belongs to the number. Repeat `--lift FILE:LINE[:COLUMN]` for equal numbers that should move together.
+- Lift one literal at a time. Match its suffix or the type of its `const` or typed `let`. For unannotated
+  numbers use Rust's defaults (`i32`, `f64`) or add the correct suffix first. Use finite floats or integers
+  through 64 bits that fit a TOML integer. The command leaves the rest of an expression in Rust.
+- A private constant in the file or a block must be a single number, with all uses plain reads in that file.
+  Keep compile-time numbers in Rust. The command skips macros, patterns, types, statics and associated constants.
+- Git saves a patch under `.x/tune`, even with other edits in progress. A failed build reverses the patch.
+  Undo before formatting or editing the affected lines. Take the newest lift first, restore its original
+  table line and use the printed Git command. Check the diff and run `agentengine check` for the tests too.
+
+Run or restart once after lifting. After that, edit `lifted.toml` or use `tune` and `tune --save`.
+Each read sees the change. Before a hot loop, read once into a local. A number copied in `new` counts
+from the next game. Play another round with the game's own command to begin again, or try several
+values with `sweep`. A normal build has the original values as a fallback and reads the file at runtime.
+Unit tests and packaged builds include the saved numbers.
+
 ## For the person
 
 | | |

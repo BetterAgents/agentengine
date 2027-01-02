@@ -31,7 +31,7 @@ MCP tools use `.mcp.json`, `.cursor/mcp.json` or `.codex/config.toml`.
 | --- | --- |
 | Is there a finished one? | `agentengine kits sword fight`, then `add NAME`: figures, menus, light, sounds |
 | Try a piece first | `add NAME --preview` lists edits. `--patch trial` saves a reversible Git patch |
-| How is it done? | `agentengine recipes door key`: lines with their places, also by words of Unity |
+| How is it done? | `agentengine ask door key`: code, pieces, recipes, pages and commands |
 | What can I write here? | `agentengine describe character`, `describe Step sound`; `describe scenes`, `keys`, `assets` |
 | What does this game have? | `agentengine describe`: its commands, state and components. `agentengine state` |
 | Why does my key do nothing? | `agentengine trace "press space; step 30"`, or `trace --last 5s` |

@@ -695,3 +695,68 @@ fn topology_trace_names_the_member_removed_from_the_other_layer() -> Result<()> 
     assert_eq!(Rebuild::View("cell topology").detail(&old, &new), format!("removed {x:?}"));
     Ok(())
 }
+
+/// A resident set can start moving after loading. A new view and a new list
+/// must see the latest positions even though the shared source never changed.
+#[test]
+fn live_cell_copies_move_one_row_at_a_time() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut scene = Scene::new();
+    let view = View::default();
+    let shape = mesh(&paint(Color::GREEN))?;
+    let copies = scene.add(MultiMesh::new(shape.clone(), vec![copy(-0.8, 0.), copy(0., 0.), copy(0.8, 0.)]));
+    scene.set_cell(copies, cell("tile"));
+    let mut pair = Pair::new(&gpu, &scene, &view, small(1))?;
+    let mut last = pair.agrees(&gpu, &scene, &view, "before motion")?;
+    let lists = pair.kept.rebuilds();
+    scene.set_live_copies(copies, true);
+    for y in [0.5, -0.5, 0.25] {
+        let Content::MultiMesh(m) = &mut scene[copies].content else { unreachable!() };
+        m.instances[1] = copy(0., y);
+        let kept = &mut pair.kept;
+        assert!(kept.stream_cells(&gpu, &scene, &[&view], false)?);
+        kept.draw(&gpu, &mut pair.graph, &scene, &view)?.0.wait(&gpu)?;
+        let current = kept.read_back(&gpu)?;
+        assert!(current != last);
+        assert_eq!(kept.rebuilds(), lists);
+        let report = kept.streamed().unwrap();
+        assert_eq!((report.all.uploaded, report.pending, report.lists, report.rows), (0, 0, 0, 1));
+        last = pair.agrees(&gpu, &scene, &view, "after motion")?;
+        assert!(last == current);
+    }
+    let second = View { layers: 1, ..view.clone() };
+    assert!(pair.agrees(&gpu, &scene, &second, "new view")? == last);
+    let other = scene.add(Node::from(shape).at(at(0., -0.8, 0.)));
+    scene.set_cell(other, cell("tile"));
+    assert!(pair.agrees(&gpu, &scene, &view, "another member")? != last);
+    Ok(())
+}
+
+#[test]
+fn a_rebuild_keeps_the_shadow_of_copies_that_have_finished_moving() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut scene = Scene::new();
+    let view = View::default();
+    let shape = mesh(&Material::new(Standard::default()))?;
+    let copies = scene.add(MultiMesh::new(shape.clone(), vec![copy(0., 0.)]));
+    scene.set_cell(copies, cell("tile"));
+    for x in [-1., 1.] {
+        let spot = Some(Spot { shadow: true, angle: 42., attenuation: 1. });
+        scene.add(Node::from(Light { spot, range: 12., ..Default::default() }).at(at(x, 0., 1.)));
+    }
+    let mut pair = Pair::new(&gpu, &scene, &view, Quality { exact: true, ..small(1) })?;
+    pair.agrees(&gpu, &scene, &view, "before moving")?;
+    scene.set_live_copies(copies, true);
+    let Content::MultiMesh(m) = &mut scene[copies].content else { unreachable!() };
+    m.instances[0] = copy(0., 0.25);
+    pair.agrees(&gpu, &scene, &view, "moved")?;
+    assert!(pair.kept.lamps()?.redrawn > 0);
+    pair.agrees(&gpu, &scene, &view, "at rest")?;
+    assert_eq!(pair.kept.lamps()?.redrawn, 0);
+    let _ = scene.get_mut(copies);
+    pair.agrees(&gpu, &scene, &view, "the same rows")?;
+    scene.add(Node::from(shape).at(at(50., 0., 0.)));
+    pair.agrees(&gpu, &scene, &view, "new node out of reach")?;
+    assert_eq!(pair.kept.lamps()?.redrawn, 0);
+    Ok(())
+}

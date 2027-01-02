@@ -6,6 +6,7 @@ agentengine: build, run, inspect and test a game. Call it in its folder. All abo
 A round is one call: agentengine restart \"until player/on_floor; send jump; step 20; state player; shot\"
   new NAME [--start NAME]      a bare game, a whole game from kits start, or --multiplayer. Add --flat for 2D
   new NAME --style naturalistic  a coastal walk, or --start grove for forest. See help new for quality profiles
+  ask WORDS                    one short answer from code, pieces, recipes, pages and commands. Try ask Step sound
   kits [WORDS]                 find pieces before you build. kits NAME for details, kits --sheet for pictures
   add NAME ..                  copy pieces into the game with what they need; without a NAME bring them up to date
   recipes [WORDS]              how games do it, with lines to copy: ten things, door key, or in words of Unity
@@ -18,6 +19,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   cook --far                   build the game's cache of distant map geometry without opening a window
   echo --at X,Y,Z, voice --from A.wav   how a place sounds and why; what a bad line does to speech. mod: make mods
   motions [NAME], mouths [FILE ..]   prepare the search tables of motion sets, mouths for recorded speech
+  promises                     last automatic checks after a build. Set them up with `help promises`
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
   compare A B [--out PNG]      two recordings, pictures or saves: where they differ
@@ -57,6 +59,7 @@ Steps, alone as commands or in a SCRIPT:
   save [NAME], load [NAME], back 5s     keep the whole state, go back to it, or by 5 seconds
   bot 10s [--skill NAME]             a bot plays on from here and tells what happened: film { bot 10s }
   tune [PATH]                        a panel with sliders in the window, for a person who tries out values
+  tune --lift FILE:LINE NAME:TYPE        move a Rust number to a live table (help tune)
   tune PATH VALUE, --save, --changes     the same without a hand; it writes files, and `set` does not
   player [PATH VALUE]                volume, keys and progress of the player, which are in no saved game
   record start|stop [FILE], hash, stats, log [--since TICK] [--level warn], pause, resume, wait 0.5s
@@ -304,6 +307,24 @@ critic --route NAME|FILE [--out DIR] [--against DIR [--compare-art]] [--check] [
   for timings. When changing art, --compare-art still reports changed state hashes but lets them pass.
   Check gameplay separately. Inputs, tick, camera and exposure have to match either way.
   Set `sky.auto_exposure = false` before recording either side of a comparison."),
+    ("promises", "\
+promises
+  Show the last checks for this build. To keep what a player asked for, name the checks in tests/promises.toml:
+    'can reach the ledge' = 'tests/ledge.play'
+    'first level' = { scene = 'one', win = '40s..60s' }
+    'evening light' = 'assets/lookdev.toml'
+    'clear path' = 'routes/path.toml'
+  Use any of these. Write the .play as for `test`, with input and `expect`. It can start with --scene and --seed.
+  Leave out pictures, waits, custom calls and saves. `playtest --keep tests/win.play` can give you the inputs.
+  A win range uses `watch --games 5 --skill average` with seeds 1 to 5. At least three must win. The median
+  winning time must be in range. Each game gets twice the upper limit. Set the rules in Game::playtest.
+  Look and routes use `critic --look --check` and `critic --route NAME --check`. They need a graphics card.
+  Routes check their own expectations. For a picture comparison with a baseline use `critic --route` by hand.
+  After run, restart, build or a build on save, spare processors check the game in private. A failure that repeats
+  appears once in your next answer (--json keeps it on stderr). `promises` also shows unstable or unfinished
+  checks. After edits, a restart labels any unread break from the last build. Restart after changing data.
+  AGENTENGINE_PROMISES=off disables checks, on allows them even on battery. See .x/promises in each game.
+  Start in the game folder (or use -C) with the main binary (default-run or the first [[bin]]). Skip examples."),
     ("test", "\
 test [NAME] [--jobs N]
   Runs `cargo test`, every tests/**/*.play and every tests/**/*.replay, the last two each in a game of its
@@ -682,6 +703,15 @@ input text TEXT
 ui [WIDGET] | act WIDGET ACTION [VALUE]
   `ui` shows the widgets as text with their paths, `ui menu` only those in `menu`.
   `act menu/start click`, `act settings/volume set 0.5`."),
+    ("doctor", "doctor\n  Check this computer and the tools and build folders available to games."),
+    ("help", "help [NAME]\n  List commands and steps, or show one in detail. Try `agentengine help run`."),
+    ("ask", "\
+ask WORDS [--bytes N] | ask --page FILE.md[#section]
+  Search the source, including during a build. Try `ask Step sound`, `ask double jump`, `ask Unity Physics.Raycast`,
+  `ask 'how do I draw a health bar?'` or `ask --page crates/render/Tone.md`. The first command reads more.
+  At most 1200 bytes of text (minimum 128), also limited by --lines. --all repeats the full best answer.
+  In a game, AGENTENGINE_SESSION, CODEX_THREAD_ID or CLAUDE_CODE_SESSION_ID lets repeats cost just a pointer.
+  Only answer fingerprints stay in .x/ask for the next 12 hours. --json always gives the full best answer."),
     ("describe", "describe [NAME [PART]] [--all]\n  The commands and the state in a line for each part. NAME asks for a component, or for a type of the code, such
   as Step, Frame, World or Physics. `describe Step sound` tells every word about one part, `--all` about each. A
   word that is no type, such as `jump`, finds the parts with that name. While no game runs, as during the first
@@ -691,6 +721,10 @@ ui [WIDGET] | act WIDGET ACTION [VALUE]
 save [NAME] | load [NAME]
   The whole state in .x/saves/NAME.state (`quick` without a name), or in a file when NAME is a path."),
     ("tune", "\
+tune --lift src/state.rs:97 gravity:f32 [--unit m/s²]      move a Rust number to lifted.toml (standalone)
+  Add :COLUMN if several numbers share a line. Repeat --lift for equal values. Use a private const or
+  one literal (with its Rust suffix for types other than i32 and f64). The command builds and gives Git undo.
+  With several programs select --bin NAME. Run or restart once. Then `tune lifted.toml/gravity 36` or edit the file. See docs/Tuning.md.
 tune [PATH]                opens a panel with sliders over the game, at an entity, a file or a value
 tune PATH VALUE [--every | --only]     changes a value at once. Nothing is in a file yet
 tune PATH --every | --only             whom it is for, if several entities get it from the same place

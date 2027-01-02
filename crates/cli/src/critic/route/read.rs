@@ -99,22 +99,8 @@ fn rect(value: &Value, size: [u32; 2], key: &str) -> Result<Rect> {
         .ok_or_else(|| wrong(key, "give [left, top, width, height] in whole pixels inside the picture"))
 }
 
-fn script(root: &Path, play: &str) -> Result<(Vec<Word>, Vec<Step>)> {
-    if play.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let mut text = play.to_owned();
-    if !play.contains([';', '\n']) && play.ends_with(".play") {
-        let path = root.join(play);
-        let file = path.canonicalize().map_err(|e| Problem::file(&path, &e))?;
-        if !file.starts_with(root.canonicalize().map_err(|e| Problem::file(root, &e))?) {
-            return Err(wrong("play", "use a .play file inside the game"));
-        }
-        text = std::fs::read_to_string(&file).map_err(|e| Problem::file(&file, &e))?;
-    }
-    let (options, steps) = suite::read_script(&text)?;
-    let steps = super::super::silent(steps);
-    let forbidden = |action: &Action| match action {
+pub(crate) fn forbidden(action: &Action) -> bool {
+    match action {
         Action::Call { verb, .. } => !matches!(
             verb.as_str(),
             "hold" | "release" | "axis" | "act" | "input" | "point" | "type" | "hash" | "inspect" | "controls" | "ui"
@@ -133,7 +119,24 @@ fn script(root: &Path, play: &str) -> Result<(Vec<Word>, Vec<Step>)> {
         | Action::Back { .. }
         | Action::Log { .. } => false,
         _ => true,
-    };
+    }
+}
+
+fn script(root: &Path, play: &str) -> Result<(Vec<Word>, Vec<Step>)> {
+    if play.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut text = play.to_owned();
+    if !play.contains([';', '\n']) && play.ends_with(".play") {
+        let path = root.join(play);
+        let file = path.canonicalize().map_err(|e| Problem::file(&path, &e))?;
+        if !file.starts_with(root.canonicalize().map_err(|e| Problem::file(root, &e))?) {
+            return Err(wrong("play", "use a .play file inside the game"));
+        }
+        text = std::fs::read_to_string(&file).map_err(|e| Problem::file(&file, &e))?;
+    }
+    let (options, steps) = suite::read_script(&text)?;
+    let steps = super::super::silent(steps);
     if wish::is_in(&steps, &forbidden) {
         return Err(wrong("play", "use input, state edits, conditions and steps only. The route writes the pictures"));
     }

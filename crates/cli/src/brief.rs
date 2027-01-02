@@ -70,6 +70,12 @@ pub fn split(about: &str) -> (&str, Option<&str>) {
     if about.contains('/') || ["glb", "gltf", "toml"].iter().any(|end| about.ends_with(&format!(".{end}"))) {
         return (about, None);
     }
+    if (about.contains("math::") || about.starts_with("real::") || about.starts_with("scalar::"))
+        && !about.contains(char::is_uppercase)
+        && !about.contains(' ')
+    {
+        return (about, None);
+    }
     let modules = about.rmatch_indices("::").map(|(at, _)| at + 2);
     let own = modules
         .filter(|at| !about[..*at].contains(char::is_uppercase))
@@ -99,7 +105,23 @@ pub fn told(context: &Context, text: Vec<String>, about: &str, one: Option<&str>
             Problem::no(format!("`{about}` has no part `{one}`")).fix(fix)
         }),
         None if context.most == usize::MAX => Ok(text),
-        None => Ok(describe(text, about)),
+        None => {
+            let mut lines = describe(text, about);
+            if context.most == crate::out::LINES
+                && !about.is_empty()
+                && !["assets", "keys", "commands", "state"].contains(&about)
+            {
+                let mut bytes = 0;
+                if let Some(at) = lines.iter().position(|line| {
+                    bytes += line.len() + 1;
+                    bytes > 2300
+                }) {
+                    lines.truncate(at);
+                    lines.push(format!("... `agentengine describe {about} --all` for the full text"));
+                }
+            }
+            Ok(lines)
+        }
     }
 }
 
@@ -174,7 +196,7 @@ fn describe(text: Vec<String>, about: &str) -> Vec<String> {
 }
 
 /// All that is said about one part of a type.
-fn part(text: &[String], part: &str) -> Option<Vec<String>> {
+pub(crate) fn part(text: &[String], part: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for block in read(text).0 {
         for found in block.parts.iter().filter(|found| alike(name(&found.code), part)) {
@@ -255,6 +277,8 @@ fn read(text: &[String]) -> (Vec<Block>, Vec<&str>) {
             if !is_place.iter().any(|start| bare.starts_with(start)) && !bare.contains(" are called so: ") {
                 say(&mut about, bare);
             }
+        } else if bare.starts_with("pub ") && bare.ends_with([';', '}']) {
+            blocks.push(Block { name: called(bare).to_owned(), head: bare.to_owned(), ..Block::default() });
         } else if bare.ends_with('{') || bare.ends_with("= one of") {
             open = Some(Block {
                 about: std::mem::take(&mut about),
@@ -284,7 +308,7 @@ fn count(text: &str, what: char) -> i32 {
 }
 
 /// The name in `pub struct Step<'a, C> {`, `impl<C> Step<'_, C> {` or `Character {`.
-fn called(head: &str) -> &str {
+pub(crate) fn called(head: &str) -> &str {
     let mut rest = head.trim_start_matches("pub ");
     for word in ["struct ", "enum ", "trait ", "impl"] {
         rest = rest.strip_prefix(word).unwrap_or(rest);
@@ -300,7 +324,7 @@ fn last(path: &str) -> &str {
 
 /// The name of a part: of `walk: Vec3 = ..`, of `play("state", fade)`, of `{ walk: .. }` or of `"jump"`.
 fn name(code: &str) -> &str {
-    let start = code.trim_start_matches(['{', ' ', '"']);
+    let start = code.trim_start_matches("type ").trim_start_matches(['{', ' ', '"']);
     let end = start.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(start.len());
     &start[..end]
 }
@@ -312,7 +336,8 @@ fn alike(a: &str, b: &str) -> bool {
 
 /// A field without what every field has, and a function as somebody calls it: `spawn(&mut world, "prefab", "name", ..)`.
 fn call(code: &str) -> String {
-    let code = code.trim_start_matches("pub ").replace(", // = ", " = ").replace(", // ", " // ");
+    let code =
+        code.trim_start_matches("pub ").trim_start_matches("const ").replace(", // = ", " = ").replace(", // ", " // ");
     let Some((name, rest)) = code.strip_prefix("fn ").and_then(|rest| rest.split_once('(')) else {
         return code.replace("  ", " ");
     };
@@ -392,12 +417,19 @@ fn shown(block: &Block, out: &mut Vec<String>) {
     let wide = if block.parts.len() > MANY { NARROW } else { WIDE };
     let theirs = |part: &&Part| ["Set by the ", "Written by "].iter().any(|word| part.about.contains(word));
     let (set, own): (Vec<&Part>, Vec<&Part>) = block.parts.iter().partition(theirs);
-    out.extend(own.iter().map(|part| format!("    {}", line(&part.code, &part.about, wide))));
+    if block.is_code() && own.len() > MANY {
+        let methods: Vec<_> = own.iter().map(|part| name(&part.code)).collect();
+        for group in methods.chunks(8) {
+            out.push(format!("    {}", group.join(", ")));
+        }
+    } else {
+        out.extend(own.iter().map(|part| format!("    {}", line(&part.code, &part.about, wide))));
+    }
     if !set.is_empty() {
         let names: Vec<&str> = set.iter().map(|part| name(&part.code)).collect();
         out.push(format!("    // to read, set by the engine: {}", names.join(", ")));
     }
-    if !block.is_one_of() {
+    if !block.is_one_of() && !block.head.ends_with([';', '}']) {
         out.push("}".into());
     }
 }
@@ -525,6 +557,22 @@ Goal = { point: Vec3 } | \"home\"";
             assert!(text.contains(line), "{text}");
         }
         assert!(!text.contains("walk:") && text.contains("recipes jump"), "{text}");
+    }
+
+    #[test]
+    fn long_lists_keep_the_last_method_and_offer_the_complete_text() {
+        let mut api = String::from("pub struct Example;\nimpl Example {\n");
+        for i in 0..90 {
+            api.push_str(&format!("    /// Something that this does.\n    pub fn method_{i}(&self) -> bool\n"));
+        }
+        api.push('}');
+        let mut context = Context::new(std::path::PathBuf::new(), None, crate::out::PATIENCE);
+        let short = told(&context, lines(&api), "Example", None).unwrap().join("\n");
+        assert!(short.contains("method_89") && short.contains("--all") && short.len() < api.len() / 2, "{short}");
+        let detail = told(&context, lines(&api), "Example", Some("method_89")).unwrap().join("\n");
+        assert!(detail.contains("method_89() -> bool") && detail.contains("Something"), "{detail}");
+        context.most = usize::MAX;
+        assert_eq!(told(&context, lines(&api), "Example", None).unwrap().join("\n"), api);
     }
 
     #[test]

@@ -107,17 +107,8 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
         wish.options["jobs"] = places.take(if is_one { BOTS } else { half }, is_one, 0).max(least).into();
     }
     calls::tell(|| "the bot plays".into());
-    let options = wish.options.to_string();
-    let (status, out, errors) = suite::program(&patient, &built, &["--playtest", &options], "the bot")?;
-    let mut answer = suite::said(&out).unwrap_or_default();
-    if let Some(fault) = answer["fault"].as_str() {
-        return Err(Problem::no(fault));
-    }
-    let Some(lines) = answer["text"].as_array() else { return Err(suite::ended(status, &errors)) };
-    if answer["lines"].is_null() && answer["rows"].is_null() {
-        let problem = Problem::no("the engine of this game is older than this tool, and its bots tell no diary");
-        return Err(problem.fix("move the game to the engine of this tool, `doctor` tells which one it has"));
-    }
+    let mut answer = play(&patient, &built, &wish.options)?;
+    let lines = answer["text"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut text: Vec<String> = lines.iter().filter_map(|line| Some(line.as_str()?.to_owned())).collect();
     if let Some(file) = answer["picture"].as_str() {
         text.push(format!("               {file}"));
@@ -130,6 +121,24 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     answer.as_object_mut().into_iter().for_each(|all| drop(all.remove("text")));
     context.answer(text, &answer, "`--all` shows all, `--json` has every number");
     Ok(())
+}
+
+/// A diary or the summary of several seeds, with no build or choice of processors here.
+pub fn play(context: &Context, built: &compile::Built, options: &Value) -> Result<Value> {
+    let options = options.to_string();
+    let (status, out, errors) = suite::program(context, built, &["--playtest", &options], "the bot")?;
+    let answer = suite::said(&out).unwrap_or_default();
+    if let Some(fault) = answer["fault"].as_str() {
+        return Err(Problem::no(fault));
+    }
+    if !answer["text"].is_array() {
+        return Err(suite::ended(status, &errors));
+    }
+    if answer["lines"].is_null() && answer["rows"].is_null() {
+        let problem = Problem::no("the engine of this game is older than this tool, and its bots tell no diary");
+        return Err(problem.fix("move the game to the engine of this tool, `doctor` tells which one it has"));
+    }
+    Ok(answer)
 }
 
 #[cfg(test)]

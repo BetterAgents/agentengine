@@ -117,6 +117,47 @@ pub fn inputs(game: &Path, dependencies: &Path) -> Option<u64> {
     Some(hash.finish())
 }
 
+/// A check uses the built sources and game data. Notes, logs and editor locks outside those
+/// folders are not inputs, unless Cargo named them in the dependency list.
+pub(super) fn checked(game: &Path, exe: &Path) -> Option<(u64, SystemTime)> {
+    let root = kept::real(game)?;
+    let list = fs::read_to_string(exe.with_extension("d")).ok()?;
+    let compiled: BTreeSet<_> = rule(&root, list.trim_end())?.into_iter().collect();
+    let mut paths = Vec::new();
+    for name in ["assets", "tests", "routes", "src", "shaders", "stills", "scenes", "mods"] {
+        let dir = root.join(name);
+        if dir.is_dir() {
+            files(&dir, true, &mut BTreeSet::new(), &mut paths).ok()?
+        }
+    }
+    for item in fs::read_dir(&root).ok()? {
+        let path = item.ok()?.path();
+        if source(&path) || path.extension().is_some_and(|ext| ext == "toml") {
+            paths.push(path)
+        }
+    }
+    paths.extend(compiled.iter().cloned());
+    let mut newest = SystemTime::UNIX_EPOCH;
+    paths.sort_unstable();
+    paths.dedup();
+    let mut hash = DefaultHasher::new();
+    // Cargo can replace the binary with an identical copy on a no-op build. The copy keeps
+    // the linker time and length, but its inode and creation time change.
+    let program = exe.metadata().ok()?;
+    (exe, program.len(), program.modified().ok()?).hash(&mut hash);
+    for path in paths {
+        if path.is_symlink() && !path.exists() {
+            continue;
+        }
+        let time = stamp(&path, &mut hash).ok()?;
+        // Generated sources in Cargo's output folder normally appear during the build.
+        if compiled.contains(&path) && !path.starts_with(exe.parent()?) {
+            newest = newest.max(time);
+        }
+    }
+    Some((hash.finish(), newest))
+}
+
 pub(super) fn paths(game: &Path, dependencies: &Path) -> Option<Vec<PathBuf>> {
     let mut paths = Vec::new();
     files(&kept::real(game)?, true, &mut BTreeSet::new(), &mut paths).ok()?;
@@ -128,7 +169,7 @@ pub(super) fn paths(game: &Path, dependencies: &Path) -> Option<Vec<PathBuf>> {
 }
 
 /// Cargo's dep-info is one makefile rule, with spaces escaped in paths.
-pub(super) fn rule(game: &Path, line: &str) -> Option<Vec<PathBuf>> {
+pub(crate) fn rule(game: &Path, line: &str) -> Option<Vec<PathBuf>> {
     let (_, inputs) = line.split_once(": ")?;
     let mut paths = Vec::new();
     let mut path = String::new();

@@ -172,6 +172,12 @@ take its place without moving the neighbours. Ties in a blend still follow
 scene order. Solids are sorted by shader, textures, material and mesh, each
 in the order of its first use in the scene. The names of cells change neither.
 A change to a parent can move a whole cell without a new list.
+For copies that move in a cell use `scene.set_live_copies(id, true)`.
+The mesh and images still stream. Each view writes the changed rows directly,
+one per surface and pass. A new copy count writes the whole group outside the
+shared budget. The game keeps a group live from its first move or change
+in visibility, even while hidden. A new view then writes all its rows.
+Leave static groups in the queue to share their upload.
 
 After recording, `streamed().unwrap().lists` counts rebuilt lists out of
 `list_total` across views. `list_time` measures the CPU work to put the
