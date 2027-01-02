@@ -112,9 +112,11 @@ pub fn told(context: &Context, text: Vec<String>, about: &str, one: Option<&str>
                 && !["assets", "keys", "commands", "state"].contains(&about)
             {
                 let mut bytes = 0;
+                // Who writes a scene needs the names of all components and patterns, and they stand behind the grammar.
+                let most = if about == "scenes" { 5000 } else { 2300 };
                 if let Some(at) = lines.iter().position(|line| {
                     bytes += line.len() + 1;
-                    bytes > 2300
+                    bytes > most || line.starts_with(crate::told::DETAILS)
                 }) {
                     lines.truncate(at);
                     lines.push(format!("... `agentengine describe {about} --all` for the full text"));
