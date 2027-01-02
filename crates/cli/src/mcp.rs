@@ -261,6 +261,7 @@ impl Session {
         let (command, words) = command(name, args)?;
         let before = context.folder.clone();
         let started = if command == "wait" && words.is_empty() {
+            crate::promises::tell(context, false);
             crate::calls::wait(context)?
         } else {
             crate::calls::execute(context, &command, words)?;

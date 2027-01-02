@@ -4,6 +4,7 @@ mod check;
 mod map;
 mod measure;
 mod read;
+pub(crate) use read::forbidden;
 mod report;
 mod revision;
 #[cfg(test)]
@@ -165,12 +166,21 @@ fn capture(
     Ok(row)
 }
 
-pub(super) fn run(context: &mut Context, mut args: Args, name: String, began: Instant) -> Result<()> {
+pub(crate) fn run(
+    context: &mut Context,
+    mut args: Args,
+    name: String,
+    began: Instant,
+    ready: Option<&compile::Built>,
+) -> Result<()> {
     let out = args.text("--out")?.map(|path| context.folder.join(path));
     let review = Review::read(context, &mut args)?;
     let target = compile::target(&mut args)?;
     args.end()?;
-    let built = compile::build(context, &target)?;
+    let built = match ready {
+        Some(built) => built,
+        None => &compile::build(context, &target)?,
+    };
     context.is_built();
     context.be_patient();
     let source = if name.ends_with(".toml") {
@@ -190,11 +200,18 @@ pub(super) fn run(context: &mut Context, mut args: Args, name: String, began: In
     replay.extend_from_slice(&target);
     let total = route.views.iter().map(|v| v.frames as usize).sum::<usize>();
     let before = review.against.as_ref().map(|folder| check::baseline(folder, total)).transpose()?;
-    let root = context.part(built.root.clone(), None);
-    let engine =
-        engine::find(&root).ok().and_then(|(engine, game)| game.ok().map(|_| revision::revision(&engine.folder, true)));
-    let content = revision::revision(&built.root, false);
-    let program = revision::program(&built.exe);
+    // Automated checks keep only the images. Revision data is for manual comparisons.
+    let (engine, content, program) = if ready.is_some() {
+        (None, Value::Null, None)
+    } else {
+        let root = context.part(built.root.clone(), None);
+        let engine = engine::find(&root)
+            .ok()
+            .and_then(|(engine, game)| game.ok().map(|_| revision::revision(&engine.folder, true)));
+        let content = revision::revision(&built.root, false);
+        let program = revision::program(&built.exe);
+        (engine, content, program)
+    };
     let folder = output(&built.root, out)?;
     let manifest = folder.join("manifest.jsonl");
     let partial = folder.join("partial.jsonl");
@@ -204,7 +221,7 @@ pub(super) fn run(context: &mut Context, mut args: Args, name: String, began: In
         options.extend(["--scene".into(), scene.clone()]);
     }
     let start = Instant::now();
-    let mut game = launch::aside(context, &built, &options, None)?;
+    let mut game = launch::aside(context, built, &options, None)?;
     let startup = start.elapsed().as_secs_f64() * 1000.;
     let mut results = Vec::new();
     let mut walk = map::Walk::default();

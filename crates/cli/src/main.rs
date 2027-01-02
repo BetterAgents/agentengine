@@ -63,6 +63,7 @@ mod words;
 mod worktree;
 
 use args::{Args, duration};
+use eager::promises;
 use launch::Start;
 use out::Context;
 use problem::{Kind, Problem, Result, closest};
@@ -83,7 +84,7 @@ impl From<agentengine_core::Fault> for Problem {
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "cook", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
-    "hook", "help", "echo", "voice", "mod", "motions", "mouths", "rounds",
+    "hook", "help", "echo", "voice", "mod", "motions", "mouths", "rounds", "promises",
 ];
 
 fn main() -> ExitCode {
@@ -93,6 +94,10 @@ fn main() -> ExitCode {
         Some(calls::WORK) => return calls::work(own.next().unwrap_or_default().into()),
         Some(eager::WORK) => {
             eager::work(own.next().and_then(|word| word.into_string().ok()));
+            return ExitCode::SUCCESS;
+        }
+        Some(promises::WORK) => {
+            promises::work(own.next());
             return ExitCode::SUCCESS;
         }
         Some(effect::WORK) => return effect::work(),
@@ -311,9 +316,18 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             play::attempt(&mut play::find(context)?, context, &steps, diff.as_deref())
         }
         "sweep" => sweep::run(context, &mut args),
+        "promises" => {
+            args.end()?;
+            promises::status(context)
+        }
         // For `calls::begin`.
         "build" => {
-            let built = compile::build(context, &compile::target(&mut args)?)?;
+            let target = compile::target(&mut args)?;
+            let promises = promises::Build::begin(&context.folder, &target);
+            let built = compile::build(context, &target)?;
+            if let Some(request) = promises {
+                request.start(&built);
+            }
             context.answer(vec![format!("{} is built", built.name)], &serde_json::json!({"built": built.name}), "");
             Ok(())
         }

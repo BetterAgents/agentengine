@@ -18,6 +18,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   cook --far                   build the game's cache of distant map geometry without opening a window
   echo --at X,Y,Z, voice --from A.wav   how a place sounds and why; what a bad line does to speech. mod: make mods
   motions [NAME], mouths [FILE ..]   prepare the search tables of motion sets, mouths for recorded speech
+  promises                     last automatic checks after a build. Set them up with `help promises`
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
   compare A B [--out PNG]      two recordings, pictures or saves: where they differ
@@ -304,6 +305,24 @@ critic --route NAME|FILE [--out DIR] [--against DIR [--compare-art]] [--check] [
   for timings. When changing art, --compare-art still reports changed state hashes but lets them pass.
   Check gameplay separately. Inputs, tick, camera and exposure have to match either way.
   Set `sky.auto_exposure = false` before recording either side of a comparison."),
+    ("promises", "\
+promises
+  Show the last checks for this build. To keep what a player asked for, name the checks in tests/promises.toml:
+    'can reach the ledge' = 'tests/ledge.play'
+    'first level' = { scene = 'one', win = '40s..60s' }
+    'evening light' = 'assets/lookdev.toml'
+    'clear path' = 'routes/path.toml'
+  Use any of these. Write the .play as for `test`, with input and `expect`. It can start with --scene and --seed.
+  Leave out pictures, waits, custom calls and saves. `playtest --keep tests/win.play` can give you the inputs.
+  A win range uses `watch --games 5 --skill average` with seeds 1 to 5. At least three must win. The median
+  winning time must be in range. Each game gets twice the upper limit. Set the rules in Game::playtest.
+  Look and routes use `critic --look --check` and `critic --route NAME --check`. They need a graphics card.
+  Routes check their own expectations. For a picture comparison with a baseline use `critic --route` by hand.
+  After run, restart, build or a build on save, spare processors check the game in private. A failure that repeats
+  appears once in your next answer (--json keeps it on stderr). `promises` also shows unstable or unfinished
+  checks. After edits, a restart labels any unread break from the last build. Restart after changing data.
+  AGENTENGINE_PROMISES=off disables checks, on allows them even on battery. See .x/promises in each game.
+  Start in the game folder (or use -C) with the main binary (default-run or the first [[bin]]). Skip examples."),
     ("test", "\
 test [NAME] [--jobs N]
   Runs `cargo test`, every tests/**/*.play and every tests/**/*.replay, the last two each in a game of its
