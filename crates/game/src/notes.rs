@@ -25,7 +25,7 @@ use crate::session::Session;
 use crate::tape::Tape;
 use crate::tune::scale;
 use crate::unfinished::Place;
-use again::Again;
+use again::{Again, Offer};
 use agentengine_core::{Fault, Rect2, Result, Tick, Vec2};
 use agentengine_platform::Input;
 use agentengine_reflect::{Value, json};
@@ -86,6 +86,8 @@ pub struct Notes {
 
 struct Card {
     page: Page,
+    /// The answer that it asks about.
+    offer: Option<Offer>,
     /// Everything about the note but its words.
     facts: Value,
     /// The game in that moment, a [`Session`].
@@ -376,6 +378,8 @@ impl<G: Game> Host<G> {
                 Ok(()) => early.iter().for_each(|input| self.give_to_card(input)),
                 Err(fault) => {
                     self.notes.card = None;
+                    // Without a card nobody gets out of a trial.
+                    self.end_trial();
                     self.say_line(format!("No note can be kept: {fault}"));
                     self.session.once(&fault);
                 }
@@ -451,6 +455,7 @@ impl<G: Game> Host<G> {
         let mut card = self.begin_note(at, room)?;
         card.facts["by"] = "player".into();
         card.page.ask = self.notes.again.ask();
+        card.offer = self.notes.again.offer().cloned();
         card.page.is_above = at.y > self.size[1] as f32 * 0.62;
         card.page.pad = self.session.controls.device() == crate::controls::Device::Pad;
         // No key goes on that somebody holds now.
@@ -539,11 +544,12 @@ impl<G: Game> Host<G> {
             };
         }
         let state = self.session.save_later();
-        let fresh = go::beginning(&self.session, self.session.seed, self.session.seen());
+        let fresh = go::beginning(&self.session, self.session.seed, self.session.seen(), false);
         let moment_of = Moment { picture, state, hands: log, record, fresh };
         let draft = Draft::begin(&self.session.root.clone(), patience, moment_of)?;
         let mut card = Card {
             page: Page::default(),
+            offer: None,
             facts,
             moment: Held::default(),
             size: self.size,
@@ -669,31 +675,52 @@ impl<G: Game> Host<G> {
         self.notes.card = Some(card);
     }
 
-    /// A button of somebody who tries what was repaired.
+    /// A button of somebody who tries what was repaired. What they say stays on the card until it is on the disk.
     fn tried(&mut self, mut card: Card, what: Do) {
+        let Some(offer) = card.offer.clone() else { return self.close_card(card, false) };
         let text = card.page.text.trim().to_owned();
-        if what != Do::Worse {
-            self.close_card(card, false);
-            return match what {
-                Do::Try => self.begin_trial(),
-                Do::Again => self.repeat_trial(),
-                Do::Better => {
-                    self.give_verdict(true, &text, None);
+        match what {
+            Do::Try => {
+                self.close_card(card, false);
+                self.begin_trial(&offer);
+            }
+            Do::Again => {
+                self.close_card(card, false);
+                self.repeat_trial();
+            }
+            Do::Better => match self.give_verdict(&offer, true, &text, None) {
+                Ok(()) => {
+                    self.close_card(card, false);
                     self.end_trial();
+                    self.say_line("The agent hears that it is better.");
                 }
-                _ => self.end_trial(),
-            };
+                Err(fault) => self.refuse(card, &fault),
+            },
+            Do::Worse => {
+                // What is still wrong is a note of this moment.
+                let words = if text.is_empty() { "still wrong" } else { text.as_str() };
+                card.facts["text"] = words.into();
+                (card.facts["after"], card.facts["answer"]) = (offer.number.into(), offer.answer.into());
+                // From here on it is a note, whatever happens to this program.
+                let number = card.draft.number;
+                let kept = card.draft.write(&card.facts);
+                match kept.and_then(|()| self.give_verdict(&offer, false, words, Some(number))) {
+                    Ok(()) => {
+                        self.close_card(card, true);
+                        self.end_trial();
+                    }
+                    Err(fault) => self.refuse(card, &fault),
+                }
+            }
+            _ => {
+                self.close_card(card, false);
+                self.end_trial();
+            }
         }
-        // What is still wrong is a note of this moment.
-        let words = if text.is_empty() { "still wrong" } else { text.as_str() };
-        card.facts["text"] = words.into();
-        if let Some(number) = self.notes.again.number() {
-            card.facts["after"] = number.into();
-        }
-        let number = card.draft.number;
-        self.close_card(card, true);
-        self.give_verdict(false, words, Some(number));
-        self.end_trial();
+    }
+    fn refuse(&mut self, mut card: Card, fault: &Fault) {
+        card.page.refused = format!("This could not be kept, try it again: {}", fault.cause);
+        self.notes.card = Some(card);
     }
 
     /// The entity under the pointer, with its place in the picture.

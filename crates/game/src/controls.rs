@@ -827,6 +827,15 @@ impl Controls {
         self.pads = other.pads.iter().map(|(n, pad)| (*n, Pad { sticks: [0.; 6], ..*pad })).collect();
         (self.pad, self.places) = (other.pad, other.places.clone());
     }
+    /// Who has which place, to put it back after another game with the same gamepads.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn seats(&self) -> Shared<Places> {
+        self.places.clone()
+    }
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn take_seats(&mut self, seats: Shared<Places>) {
+        self.places = seats;
+    }
     /// The player looks at the window. Without focus no key is down.
     pub fn focused(&self) -> bool {
         self.focused

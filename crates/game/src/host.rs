@@ -160,6 +160,15 @@ impl<G: Game> Host<G> {
     #[cfg(feature = "p2p")]
     pub(crate) fn exchange(&mut self, mut next: Self) -> Self {
         self.session.hand_over(&mut next.session);
+        // The one that is shown tells whether the game lives with its mods, if it has them.
+        // A trial of code goes only to a session that runs it, so to that of a host and never to that of a guest.
+        #[cfg(feature = "mods")]
+        if next.session.base().layers.is_some() == self.session.base().layers.is_some()
+            && next.session.trial.as_ref().is_none_or(|trial| trial.fits(self.session.state.mods_live_here()))
+            && self.session.trial.as_ref().is_none_or(|trial| trial.fits(next.session.state.mods_live_here()))
+        {
+            std::mem::swap(&mut next.session.trial, &mut self.session.trial);
+        }
         self.take_turns(next)
     }
     /// The same for a game that is not that of the player, so it gets nothing of theirs but the keys and the window.
@@ -179,15 +188,6 @@ impl<G: Game> Host<G> {
         // What they are writing is about the game before, and it has a copy of that.
         #[cfg(not(feature = "packaged"))]
         std::mem::swap(&mut next.notes, &mut self.notes);
-        // The one that is shown tells whether the game lives with its mods, if it has them.
-        // A trial of code goes only to a session that runs it, so to that of a host and never to that of a guest.
-        #[cfg(feature = "mods")]
-        if next.session.base().layers.is_some() == self.session.base().layers.is_some()
-            && next.session.trial.as_ref().is_none_or(|trial| trial.fits(self.session.state.mods_live_here()))
-            && self.session.trial.as_ref().is_none_or(|trial| trial.fits(next.session.state.mods_live_here()))
-        {
-            std::mem::swap(&mut next.session.trial, &mut self.session.trial);
-        }
         if let Graphics::Open(painter) = &mut next.graphics {
             painter.enter(&next.composer.library);
         }

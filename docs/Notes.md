@@ -56,10 +56,13 @@ agentengine notes --wait
 
 A kept state has the values of its time, also those that you have repaired since. So a note keeps what a new game began
 with too. Where a new game begins with something else now, and play had not changed it there, `notes 3` takes the new
-value. It names each, and what it could not take: a thing that is new in a scene comes only with a new game.
+value. It names each, and what it could not take: a thing that is new in a scene comes only with a new game, and one that
+is gone stays.
 
 `--done` offers the player that moment in their window. Their own game waits while they try it, and nothing of the trial
-gets into it or its saves. If it is still wrong, what they say then is a new note that names the old one.
+gets into it or its saves. If it is still wrong, what they say then is a new note that names the old one. As long as they
+try it, commands such as `state`, `step` and `look` to that window are refused, because they would mean the trial. Nobody
+can begin to try while you record or hold that game.
 
 What somebody has told you in a chat can be a note too: `agentengine notes add "too fast" --at 640,360`.
 

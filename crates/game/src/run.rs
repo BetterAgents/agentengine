@@ -860,6 +860,9 @@ impl<G: Game> Screen<G> {
     }
     /// The window ends because of this. The game of the player is kept, and they read what to do.
     pub(crate) fn keep(&mut self, fault: Fault) -> Fault {
+        // What they have tried is no game of theirs.
+        #[cfg(not(feature = "packaged"))]
+        self.host.end_trial();
         let ends = agentengine_gpu::is_lost(&fault) || agentengine_gpu::is_full(&fault);
         let gone = self.gone().or_else(|| ends.then(|| fault.clone()));
         let session = &mut self.host.session;

@@ -34,14 +34,16 @@ pub struct Note {
     folder: PathBuf,
     facts: Value,
     done: Option<Value>,
-    /// What the player thinks of that answer, when they have tried it.
-    verdict: Option<Verdict>,
+    /// What the player thinks of each answer that they have tried, the first one first.
+    verdicts: Vec<Verdict>,
     is_read: bool,
 }
 
 /// Still wrong is a new note of its own, and this names it. Better is only said here.
 struct Verdict {
     facts: Value,
+    /// The answer that they have tried, if there is a later one.
+    about: Option<String>,
     /// Its file without the ending, for the sign that somebody knows it.
     file: PathBuf,
 }
@@ -63,11 +65,22 @@ fn is_read(folder: &Path) -> bool {
 }
 
 impl Verdict {
-    /// That of the last answer, if there is one.
-    fn of(folder: &Path) -> Option<Self> {
-        let answers = (1..).take_while(|n| folder.join(format!("done-{n}.json")).exists()).last()?;
-        let file = folder.join(format!("verdict-{answers}"));
-        Some(Self { facts: read(&file.with_extension("json")).ok()?, file })
+    /// Those of all answers. Two windows can have tried the same one.
+    fn all(folder: &Path) -> Vec<Self> {
+        let all: Vec<Value> = files(folder, "done").map(|(_, file)| read(&file).unwrap_or_default()).collect();
+        let mut verdicts = Vec::new();
+        for (i, done) in all.iter().enumerate() {
+            let name = format!("verdict-{}", i + 1);
+            let first = folder.join(&name).with_extension("json");
+            let others = (2..).map(|n| folder.join(format!("{name}-{n}.json"))).take_while(|file| file.exists());
+            let about = || (i + 1 < all.len()).then(|| done["text"].as_str().unwrap_or_default().to_owned());
+            // One that somebody is writing comes the next time.
+            let readable = std::iter::once(first).chain(others).filter_map(|file| {
+                Some(Self { facts: read(&file).ok()?, about: about(), file: file.with_extension("") })
+            });
+            verdicts.extend(readable);
+        }
+        verdicts
     }
     fn is_better(&self) -> bool {
         self.facts["better"] == true
@@ -76,16 +89,32 @@ impl Verdict {
     fn is(&self, sign: &str) -> bool {
         self.file.with_extension(sign).exists()
     }
+    fn to_value(&self) -> Value {
+        let mut value = self.facts.clone();
+        if let Some(about) = &self.about {
+            value["about"] = about.as_str().into();
+        }
+        value
+    }
     fn mark(&self, sign: &str) {
         let _ = File::create(self.file.with_extension(sign));
     }
     fn words(&self) -> String {
-        match (self.is_better(), self.facts["text"].as_str().unwrap_or_default(), self.facts["note"].as_u64()) {
-            (true, "", _) => "better, says the player".into(),
-            (true, text, _) => format!("better, says the player: \"{text}\""),
-            (false, _, Some(note)) => format!("still wrong, see note {note}"),
-            (false, ..) => "still wrong, says the player".into(),
+        let words =
+            match (self.is_better(), self.facts["text"].as_str().unwrap_or_default(), self.facts["note"].as_u64()) {
+                (true, "", _) => "better, says the player".into(),
+                (true, text, _) => format!("better, says the player: \"{text}\""),
+                (false, _, Some(note)) => format!("still wrong, see note {note}"),
+                (false, ..) => "still wrong, says the player".into(),
+            };
+        match &self.about {
+            Some(about) => format!("{words} (about \"{about}\")"),
+            None => words,
         }
+    }
+    /// It is better, and nobody has this `sign` of it.
+    fn is_news(&self, sign: &str) -> bool {
+        self.is_better() && !self.is(sign)
     }
 }
 
@@ -103,7 +132,7 @@ impl Note {
             Err(why) => return Some(Err(bad(&file, why))),
         };
         let done = answers(&folder).pop();
-        Some(Ok(Self { number, is_read: is_read(&folder), done, verdict: Verdict::of(&folder), facts, folder }))
+        Some(Ok(Self { number, is_read: is_read(&folder), done, verdicts: Verdict::all(&folder), facts, folder }))
     }
     fn said(&self) -> &str {
         self.facts["text"].as_str().unwrap_or_default()
@@ -123,8 +152,8 @@ impl Note {
         let at = if self.at().is_empty() { String::new() } else { format!(", at {}", self.at()) };
         let state = match &self.done {
             Some(done) => {
-                let verdict = self.verdict.as_ref().map(|verdict| format!("  {}", verdict.words())).unwrap_or_default();
-                format!("  done: {}{verdict}", done["text"].as_str().unwrap_or_default())
+                let verdicts: String = self.verdicts.iter().map(|verdict| format!("  {}", verdict.words())).collect();
+                format!("  done: {}{verdicts}", done["text"].as_str().unwrap_or_default())
             }
             None if self.is_read => "  read".into(),
             None => "  new".into(),
@@ -139,8 +168,8 @@ impl Note {
         if let Some(done) = &self.done {
             value["done"] = done.clone();
         }
-        if let Some(verdict) = &self.verdict {
-            value["verdict"] = verdict.facts.clone();
+        if !self.verdicts.is_empty() {
+            value["verdicts"] = self.verdicts.iter().map(Verdict::to_value).collect();
         }
         value
     }
@@ -152,8 +181,13 @@ impl Note {
 
 /// The answers to a note, the first one first. One that somebody could not finish, or has only begun, is none.
 fn answers(folder: &Path) -> Vec<Value> {
-    let files = (1..).map(|n| folder.join(format!("done-{n}.json"))).take_while(|file| file.exists());
-    files.filter_map(|file| read(&file).ok()).collect()
+    files(folder, "done").filter_map(|(_, file)| read(&file).ok()).collect()
+}
+/// `done-1.json` and so on, as far as they go.
+fn files(folder: &Path, name: &str) -> impl Iterator<Item = (u32, PathBuf)> {
+    let all = (1..).map(move |n| (n, format!("{name}-{n}.json")));
+    let folder = folder.to_owned();
+    all.map(move |(n, name)| (n, folder.join(name))).take_while(|(_, file)| file.exists())
 }
 
 /// The folders of one game with their numbers, the oldest first.
@@ -181,7 +215,7 @@ fn unread(root: &Path) -> Vec<Note> {
 
 /// Those that are better now, which nobody has this `sign` of.
 fn better(root: &Path, sign: &str) -> Vec<Note> {
-    let new = |folder: &Path| Verdict::of(folder).is_some_and(|verdict| verdict.is_better() && !verdict.is(sign));
+    let new = |folder: &Path| Verdict::all(folder).iter().any(|verdict| verdict.is_news(sign));
     let folders = folders(root).into_iter().filter(|(_, folder)| new(folder));
     folders.filter_map(Note::open).flatten().collect()
 }
@@ -198,10 +232,10 @@ pub fn news(folder: &Path) -> Option<String> {
     let Some(first) = new.first() else {
         // Nobody has to do anything about it, so it is said once.
         let better = better(&root, "told");
-        let lines = better.iter().filter_map(|note| {
-            let verdict = note.verdict.as_ref()?;
+        let all = better.iter().flat_map(|note| note.verdicts.iter().map(move |verdict| (note, verdict)));
+        let lines = all.filter(|(_, verdict)| verdict.is_news("told")).map(|(note, verdict)| {
             verdict.mark("told");
-            Some(format!("note {}, \"{}\": {}", note.number, note.said(), verdict.words()))
+            format!("note {}, \"{}\": {}", note.number, note.said(), verdict.words())
         });
         return Some(lines.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty());
     };
@@ -268,28 +302,36 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
 fn list(context: &mut Context, root: &Path) -> Result<()> {
     let notes = all(root);
     let everything = context.most == usize::MAX;
-    let (open, done): (Vec<&Note>, Vec<&Note>) = notes.iter().partition(|note| note.done.is_none());
-    let mut lines: Vec<String> = open.iter().map(|note| note.line()).collect();
-    if everything {
-        lines.extend(done.iter().map(|note| note.line()));
-    } else if !done.is_empty() {
-        lines.push(format!("{} done: `agentengine notes --all`", done.len()));
-    }
+    // What is done is no work any more, but what the player says about it has to be read once.
+    let is_shown =
+        |note: &Note| everything || note.done.is_none() || note.verdicts.iter().any(|verdict| verdict.is_news("told"));
+    let (shown, hidden): (Vec<&Note>, Vec<&Note>) = notes.iter().partition(|note| is_shown(note));
+    let (open, done): (Vec<&Note>, Vec<&Note>) = shown.into_iter().partition(|note| note.done.is_none());
+    let mut lines = Vec::new();
     if open.is_empty() {
-        lines.insert(0, "the player has said nothing that is open; `notes --wait` waits for it".into());
+        lines.push("the player has said nothing that is open; `notes --wait` waits for it".into());
     }
-    for verdict in done.iter().filter_map(|note| note.verdict.as_ref()).filter(|verdict| verdict.is_better()) {
-        if everything {
-            verdict.mark("read");
-        }
-        verdict.mark("told");
+    lines.extend(open.iter().chain(&done).map(|note| note.line()));
+    for sign in ["read", "told"] {
+        known(context, &done, lines.len() - done.len(), sign);
+    }
+    if !hidden.is_empty() {
+        lines.push(format!("{} done: `agentengine notes --all`", hidden.len()));
     }
     let spoiled = spoiled(root);
-    let mut shown: Vec<Value> = notes.iter().filter(|n| everything || n.done.is_none()).map(Note::to_value).collect();
+    let mut shown: Vec<Value> = open.iter().chain(&done).map(|note| note.to_value()).collect();
     shown.extend(spoiled.iter().map(|fault| json!({"fault": fault})));
     lines.extend(spoiled);
     context.answer(lines, &shown.into(), "`--all`");
     Ok(())
+}
+
+/// Somebody knows now what the player thinks of these, which stand in an answer from its line `first` on. Those of a long
+/// one that are cut off come again.
+fn known(context: &Context, notes: &[&Note], first: usize, sign: &str) {
+    let most = if context.json { usize::MAX } else { context.most.saturating_sub(first) };
+    let verdicts = notes.iter().take(most).flat_map(|note| &note.verdicts);
+    verdicts.filter(|verdict| verdict.is_better()).for_each(|verdict| verdict.mark(sign));
 }
 
 /// Until there is one that nobody has read. Those that are there already count, so none is missed between two calls.
@@ -300,18 +342,13 @@ fn wait(context: &mut Context, root: &Path) -> Result<()> {
     loop {
         let (new, tried) = (unread(root), better(root, "read"));
         let all: Vec<Value> = new.iter().chain(&tried).map(Note::to_value).collect();
-        let known = || tried.iter().filter_map(|note| note.verdict.as_ref()).for_each(|verdict| verdict.mark("read"));
-        if new.is_empty() && !tried.is_empty() {
-            context.answer(tried.iter().map(Note::line).collect(), &all.into(), "`--all`");
-            known();
-            return Ok(());
-        }
-        if !new.is_empty() {
+        if !all.is_empty() {
             let mut lines: Vec<String> = new.iter().map(Note::line).collect();
-            lines.push(format!("go there: agentengine notes {}", new[0].number));
+            lines.extend(new.first().map(|note| format!("go there: agentengine notes {}", note.number)));
+            let first = lines.len();
             lines.extend(tried.iter().map(Note::line));
             context.answer(lines, &all.into(), "`--all`");
-            known();
+            known(context, &tried.iter().collect::<Vec<_>>(), first, "read");
             return Ok(());
         }
         context.go_on()?;
@@ -569,7 +606,7 @@ fn reached(note: &Note, way: &Value, pid: u32, player: Option<u32>, name: &str, 
         };
         lines.push(format!("  {why} stands at the kept state. What play had changed there is as it was"));
     }
-    for (all, what) in [(&taken, "with what was repaired since"), (&left, "different in a new game, and not here")] {
+    for (all, what) in [(&taken, "with what was repaired since"), (&left, "not as in a new game")] {
         if !all.is_empty() {
             lines.push(format!("  {what}:"));
             lines.extend(all.iter().take(REPAIRED).map(|one| format!("    {one}")));
@@ -666,13 +703,15 @@ fn page(root: &Path, note: &Note) -> Vec<String> {
     if let Some(before) = facts["after"].as_u64() {
         // They have tried an answer, and this is what they said about it.
         let folder = root.join(FOLDER).join(before.to_string());
-        let done = answers(&folder).pop().unwrap_or_default();
+        // Others can have answered since.
+        let of = facts["answer"].as_u64().unwrap_or(1);
+        let done = read(&folder.join(format!("done-{of}.json"))).unwrap_or_default();
         let done = done["text"].as_str().unwrap_or("nobody knows what");
         lines.push(format!("they tried the answer to note {before} here, which was: {done}"));
     }
     if let Some(done) = &note.done {
-        let verdict = note.verdict.as_ref().map(|verdict| format!(" ({})", verdict.words())).unwrap_or_default();
-        lines.push(format!("done already: {}{verdict}", done["text"].as_str().unwrap_or_default()));
+        let verdicts: String = note.verdicts.iter().map(|verdict| format!("; {}", verdict.words())).collect();
+        lines.push(format!("done already: {}{verdicts}", done["text"].as_str().unwrap_or_default()));
     }
     lines
 }
@@ -800,17 +839,48 @@ mod tests {
 
         // A second answer is a new question, and what is still wrong is a note that says what it is about.
         said(root, &["1", "--done", "9 to 8"]).unwrap();
-        assert!(!everything().contains("better"));
+        assert!(everything().contains("done: 9 to 8  better, says the player: \"yes\" (about \"speed 9 to 6\")"));
         fs::write(one.join("verdict-2.json"), json!({"better": false, "text": "slow", "note": 2}).to_string()).unwrap();
-        note(root, 2, "note.json", json!({"text": "slow", "by": "player", "after": 1}));
+        note(root, 2, "note.json", json!({"text": "slow", "by": "player", "after": 1, "answer": 2}));
+        // Whoever has answered again meanwhile has not answered what they tried.
+        said(root, &["1", "--done", "8 to 7"]).unwrap();
         let told = said(root, &["--wait"]).unwrap();
         assert!(told.contains("2  \"slow\"") && !told.contains("better"), "{told}");
-        assert!(everything().contains("done: 9 to 8  still wrong, see note 2"));
+        assert!(everything().contains("still wrong, see note 2 (about \"9 to 8\")"), "{}", everything());
         let page = page(root, &all(root)[1]).join("\n");
         assert!(page.contains("they tried the answer to note 1 here, which was: 9 to 8"), "{page}");
+        // Both windows are heard, also when the next answer is there already, and a list says it before it counts as told.
+        let yes = |text: &str| json!({"better": true, "text": text, "note": null}).to_string();
+        fs::write(one.join("verdict-3.json"), yes("fine")).unwrap();
+        fs::write(one.join("verdict-3-2.json"), yes("good")).unwrap();
+        said(root, &["1", "--done", "7 to 6"]).unwrap();
+        fs::write(root.join(FOLDER).join("2/read"), "").unwrap();
+        let list = said(root, &[]).unwrap();
+        assert!(list.contains("\"fine\" (about \"8 to 7\")") && list.contains("\"good\""), "{list}");
+        assert!(news(root).is_none() && !said(root, &[]).unwrap().contains("fine"));
         for wrong in [&["--again"][..], &["1", "--again", "--done", "x"]] {
             assert_eq!(said(root, wrong).unwrap_err().kind, Kind::Usage, "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn what_a_long_answer_cuts_off_is_not_known() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        for number in 1..=6 {
+            let one = note(root, number, "note.json", json!({"text": format!("thing {number}"), "by": "player"}));
+            fs::write(one.join("done-1.json"), json!({"text": "gone"}).to_string()).unwrap();
+            fs::write(one.join("verdict-1.json"), json!({"better": true, "text": "yes"}).to_string()).unwrap();
+        }
+        let wait = || {
+            let mut context = context(root);
+            context.most = 4;
+            wait(&mut context, root).map(|()| context.take())
+        };
+        assert!(wait().unwrap().contains("thing 4"));
+        let rest = wait().unwrap();
+        assert!(rest.contains("thing 5") && rest.contains("thing 6") && !rest.contains("thing 4"), "{rest}");
+        assert_eq!(wait().unwrap_err().kind, Kind::Late);
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! Somebody has answered a note, and the player tries the same moment once more, in the same window. Then they say whether
 //! it is better. Their own game stands still meanwhile, and nothing of the trial gets into it.
 use super::card::Ask;
+use super::carry::Carried;
 use super::go::repaired;
 use super::keep::{FOLDER, NOTE};
 use crate::any::{AnyGame, Held};
-use crate::disk;
 use crate::game::Game;
 use crate::host::Host;
 use crate::unfinished::Place;
@@ -12,7 +12,8 @@ use agentengine_core::{Fault, Result};
 use agentengine_platform::Input;
 use agentengine_reflect::serde_json::from_slice;
 use agentengine_reflect::{Value, json};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
@@ -23,12 +24,14 @@ const OFTEN: Duration = Duration::from_millis(500);
 /// So many seconds it says that there is one.
 const SAID: f64 = 12.;
 const BEGIN: &str = "The same moment, with what was repaired. Press a key to begin. {}: say how it is";
+/// So many of the things that differ stand on the card.
+const LEFT: usize = 3;
 
 /// An answer that nobody has tried.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Offer {
     pub number: u32,
-    answer: u32,
+    pub answer: u32,
     /// What the player has said, and what was done then.
     text: String,
     done: String,
@@ -46,7 +49,7 @@ pub struct Again {
     told: Option<(u32, u32)>,
     pub(super) trial: Option<Trial>,
     /// An offer that cannot be tried in this window, and why.
-    pub(super) cannot: Option<(u32, String)>,
+    pub(super) cannot: Option<(Offer, String)>,
     /// The start of a new program, which ends this one.
     starts: Option<JoinHandle<bool>>,
     /// Somebody closes the window, and not only the game of the trial ends.
@@ -59,6 +62,19 @@ pub(super) struct Trial {
     real: Held,
     /// It stands still until the player does something.
     waits: bool,
+    /// What is not as in a new game, for the card.
+    pub(super) left: String,
+}
+
+/// What they should know before they say that nothing has changed.
+fn left(carried: Carried) -> String {
+    let Carried { left, unknown, .. } = carried;
+    let more = left.len().saturating_sub(LEFT);
+    let mut all: Vec<String> = unknown.into_iter().chain(left.into_iter().take(LEFT)).collect();
+    if more > 0 {
+        all.push(format!("and {more} more"));
+    }
+    all.join("\n")
 }
 
 fn read(file: &Path) -> Option<Value> {
@@ -111,19 +127,20 @@ impl Again {
         };
         does && self.trial.as_mut().is_some_and(|trial| std::mem::take(&mut trial.waits))
     }
-    /// The note whose answer they try, or can try.
-    pub fn number(&self) -> Option<u32> {
-        let trial = self.trial.as_ref().map(|trial| &trial.offer);
-        trial.or(self.offers.first()).map(|offer| offer.number)
+    /// The answer that they try, or can try. A card keeps it, because another one can come while it is open.
+    pub fn offer(&self) -> Option<&Offer> {
+        self.trial.as_ref().map(|trial| &trial.offer).or(self.offers.first())
     }
     /// What a card that is opened now asks.
     pub fn ask(&self) -> Ask {
         if let Some(trial) = &self.trial {
-            return Ask::Judge { title: trial.offer.title(), why: String::new() };
+            return Ask::Judge { title: trial.offer.title(), why: String::new(), left: trial.left.clone() };
         }
         let Some(offer) = self.offers.first() else { return Ask::Wrong };
         match &self.cannot {
-            Some((number, why)) if *number == offer.number => Ask::Judge { title: offer.title(), why: why.clone() },
+            Some((judged, why)) if judged == offer => {
+                Ask::Judge { title: offer.title(), why: why.clone(), left: String::new() }
+            }
             _ => Ask::Try { title: offer.title(), is_old: offer.is_old },
         }
     }
@@ -179,13 +196,19 @@ impl<G: Game> Host<G> {
     }
 
     /// Put the game of the player aside, and go to the moment of the note.
-    pub(super) fn begin_trial(&mut self) {
-        let Some(offer) = self.notes.again.offers.first().cloned() else { return };
-        if offer.is_old {
-            return self.start_new(&offer);
+    pub(super) fn begin_trial(&mut self, offer: &Offer) {
+        // An agent that is at it would go on in another game without knowing it.
+        if self.session.is_recorded() {
+            return self.say_line("The agent records this game now. Try it when that has ended");
         }
-        if let Err(fault) = self.try_offer(&offer) {
-            self.notes.again.cannot = Some((offer.number, fault.cause.clone()));
+        if offer.is_old {
+            return self.start_new(offer);
+        }
+        if self.panel.held {
+            return self.say_line("This game is held. F9 lets it go, and then you can try it");
+        }
+        if let Err(fault) = self.try_offer(offer) {
+            self.notes.again.cannot = Some((offer.clone(), fault.cause.clone()));
             self.session.note(&format!("nobody can go back to the moment of note {}: {fault}", offer.number));
             let key = self.key_of_notes();
             self.say_line(format!("This moment cannot be played again. Play on, and say with {key} how it is"));
@@ -194,25 +217,27 @@ impl<G: Game> Host<G> {
     fn try_offer(&mut self, offer: &Offer) -> Result<()> {
         let mut session = self.session.copy()?;
         session.leave_no_trace();
-        self.enter(&mut session, offer)?;
+        let left = left(self.enter(&mut session, offer)?);
         let mut next = Host::new(session);
         next.remember();
         let real = self.take_turns(next);
         let mut held = Held::default();
         held.put(Box::new(real));
-        self.notes.again.trial = Some(Trial { offer: offer.clone(), real: held, waits: true });
+        self.notes.again.trial = Some(Trial { offer: offer.clone(), real: held, waits: true, left });
         self.say_begin();
         Ok(())
     }
     /// Some seconds before what was wrong, or if they are not known at that moment.
-    fn enter(&self, session: &mut crate::session::Session<G>, offer: &Offer) -> Result<()> {
+    fn enter(&self, session: &mut crate::session::Session<G>, offer: &Offer) -> Result<Carried> {
         let folder = self.folder_of(offer.number.into());
         let file = if folder.join("before.state").exists() { "before.state" } else { "now.state" };
-        let (state, _) = repaired(session, &folder, file)?;
-        session.load(&state)
+        repaired(session, &folder, file)?.load(session)
     }
     fn say_begin(&mut self) {
-        let text = BEGIN.replace("{}", &self.key_of_notes());
+        let mut text = BEGIN.replace("{}", &self.key_of_notes());
+        if self.notes.again.trial.as_ref().is_some_and(|trial| !trial.left.is_empty()) {
+            text += ", and what is not as in a new game";
+        }
         self.notes.line = Some((text, f64::INFINITY));
     }
 
@@ -220,52 +245,82 @@ impl<G: Game> Host<G> {
     pub(super) fn repeat_trial(&mut self) {
         let Some(trial) = &self.notes.again.trial else { return };
         let offer = trial.offer.clone();
-        let mut session = match self.session.copy() {
-            Ok(session) => session,
-            Err(fault) => return self.session.fault(&fault),
+        let next = self.session.copy().and_then(|mut session| {
+            let left = left(self.enter(&mut session, &offer)?);
+            Ok((session, left))
+        });
+        let (session, left) = match next {
+            Ok(next) => next,
+            Err(fault) => {
+                self.session.fault(&fault);
+                return self.say_line(format!("It cannot begin once more: {}", fault.cause));
+            }
         };
-        if let Err(fault) = self.enter(&mut session, &offer) {
-            return self.session.fault(&fault);
-        }
         let mut next = Host::new(session);
         next.remember();
         drop(self.take_turns(next));
         if let Some(trial) = &mut self.notes.again.trial {
-            trial.waits = true;
+            (trial.waits, trial.left) = (true, left);
         }
         self.say_begin();
     }
 
-    /// The player says what came of it. `note` is the new one, which has what is still wrong.
-    pub(super) fn give_verdict(&mut self, better: bool, text: &str, note: Option<u32>) {
-        let trial = self.notes.again.trial.as_ref().map(|trial| &trial.offer);
-        let Some(offer) = trial.or(self.notes.again.offers.first()).cloned() else { return };
-        let file = self.folder_of(offer.number.into()).join(format!("verdict-{}.json", offer.answer));
+    /// The player says what came of it. `note` is the new one, which has what is still wrong. Nobody is asked any more
+    /// once that is on the disk.
+    pub(super) fn give_verdict(&mut self, offer: &Offer, better: bool, text: &str, note: Option<u32>) -> Result<()> {
+        let folder = self.folder_of(offer.number.into());
         let verdict = json!({"better": better, "text": text, "note": note, "when": crate::saves::now().round()});
-        if let Err(fault) = disk::replace_json(&file, verdict.to_string().as_bytes()).map_err(Fault::from) {
-            self.not_kept(&fault);
-        } else if better {
-            self.say_line("The agent hears that it is better.");
+        // Somebody in another window can have tried the same answer, and both are heard.
+        let names = std::iter::once(String::new()).chain((2..).map(|n| format!("-{n}")));
+        for more in names {
+            let file = folder.join(format!("verdict-{}{more}.json", offer.answer));
+            match File::create_new(&file) {
+                Ok(mut new) => {
+                    if let Err(e) = new.write_all(verdict.to_string().as_bytes()).and_then(|()| new.sync_all()) {
+                        // Half of it would look as if they had said something.
+                        drop(new);
+                        let _ = fs::remove_file(&file);
+                        return Err(e.into());
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         // Not only when it looks the next time.
-        self.notes.again.offers.retain(|one| *one != offer);
+        self.notes.again.offers.retain(|one| one != offer);
         self.notes.again.cannot = None;
+        Ok(())
     }
 
     /// Back to the game of the player, as it was.
-    pub(super) fn end_trial(&mut self) {
+    pub(crate) fn end_trial(&mut self) {
         let Some(mut trial) = self.notes.again.trial.take() else { return };
-        if let Some(real) = trial.real.take::<Self>() {
-            drop(self.take_turns(*real));
+        let Some(mut real) = trial.real.take::<Self>() else { return };
+        // Where they were in a menu and who has which place is theirs. Only the gamepads can be others now.
+        let (menu, seats) = (std::mem::take(&mut real.menu), real.session.controls.seats());
+        let (clock, was_held) = (self.menu.clock, self.panel.held);
+        drop(self.take_turns(*real));
+        self.menu = menu;
+        self.session.controls.take_seats(seats);
+        if was_held {
+            // They have held the trial. Their game was not held when it began.
+            self.panel.hold = Some(false);
         }
-        if self.notes.line.as_ref().is_some_and(|(_, until)| until.is_infinite()) {
-            self.notes.line = None;
-        }
+        self.notes.line = match self.notes.line.take() {
+            Some((_, until)) if until.is_infinite() && self.notes.writing.is_empty() => None,
+            line => line.map(|(text, until)| (text, until - clock + self.menu.clock)),
+        };
+    }
+    /// Whoever ends the program means both games.
+    pub(crate) fn closes(&mut self) {
+        self.notes.again.closes = true;
     }
     /// After the ticks: a trial that has come to an end, or cannot go on, does not take the window with it.
     pub(crate) fn tend_trial(&mut self) {
         let Some(trial) = &self.notes.again.trial else { return };
-        let (number, broken) = (trial.offer.number, self.session.broken.clone());
+        let (offer, broken) = (trial.offer.clone(), self.session.broken.clone());
         if !self.session.quit && broken.is_none() {
             return;
         }
@@ -278,7 +333,7 @@ impl<G: Game> Host<G> {
         self.session.quit = closes;
         if let Some(fault) = broken {
             self.session.fault(&fault);
-            self.notes.again.cannot = Some((number, format!("It has stopped there: {}", fault.cause)));
+            self.notes.again.cannot = Some((offer, format!("It has stopped there: {}", fault.cause)));
             self.say_line("The repaired game has stopped in that moment. This is yours again");
         }
     }

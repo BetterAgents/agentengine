@@ -59,9 +59,6 @@ impl<G: Game> SimSide for Host<G> {
         describe::<G>(self.session.base(), about)
     }
     fn save(&self) -> Result<Vec<u8>> {
-        // Whoever wants it to start the game again would lose that of the player.
-        #[cfg(not(feature = "packaged"))]
-        self.is_theirs()?;
         Ok(self.session.save())
     }
     fn load(&mut self, state: &[u8]) -> Result<()> {
@@ -140,7 +137,15 @@ impl<G: Game> SimSide for Host<G> {
         }
         self.session.restart(Some(name))
     }
+    #[cfg(not(feature = "packaged"))]
+    fn refuses(&self, verb: &str) -> Option<Fault> {
+        // These are about the program, and not about one of both games.
+        const BOTH: [&str; 9] = ["log", "stats", "describe", "scenarios", "quit", "variants", "work", "card", "pace"];
+        if BOTH.contains(&verb) { None } else { self.is_theirs().err() }
+    }
     fn quit(&mut self) -> Result<()> {
+        #[cfg(not(feature = "packaged"))]
+        self.closes();
         self.session.quit = true;
         Ok(())
     }
@@ -157,6 +162,8 @@ impl<G: Game> RenderSide for Host<G> {
         self.picture(file, &Picture { size, ..Picture::default() })
     }
     fn picture(&mut self, file: &mut File, picture: &Picture) -> Result<()> {
+        #[cfg(not(feature = "packaged"))]
+        self.is_theirs()?;
         let sight = Sight::parse_optional(picture.view.as_ref().unwrap_or(&Value::Null), self.session.world())?;
         let size = picture.size.unwrap_or(self.size);
         let fine = picture.fine.unwrap_or(1);

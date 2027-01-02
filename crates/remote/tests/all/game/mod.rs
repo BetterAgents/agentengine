@@ -155,6 +155,8 @@ pub struct Game {
     pub script: Vec<u64>,
     /// How long it takes to look at the state.
     pub slow: Duration,
+    /// Something else goes on, and only a few verbs are answered.
+    busy: bool,
 }
 
 impl Game {
@@ -171,6 +173,7 @@ impl Game {
             quit: false,
             script: Vec::new(),
             slow: Duration::ZERO,
+            busy: false,
         }
     }
 }
@@ -249,8 +252,15 @@ impl SimSide for Game {
         self.quit = true;
         Ok(())
     }
+    fn refuses(&self, verb: &str) -> Option<Fault> {
+        (self.busy && !["busy", "hash"].contains(&verb)).then(|| Fault::new("something else goes on here"))
+    }
     fn other(&mut self, verb: &str, args: &Value) -> Option<Result<Value>> {
         match verb {
+            "busy" => {
+                self.busy = args["is"] == true;
+                Some(Ok(Value::Null))
+            }
             // As if the game had ended the recording for a reason of its own.
             "lose recording" => Some(Ok(self.driver.finish().is_some().into())),
             "paint" => Some(Ok(json!({"painted": args["color"]}))),

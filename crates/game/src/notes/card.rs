@@ -34,8 +34,9 @@ pub enum Ask {
     Wrong,
     /// The same, and whether they want to try what was repaired.
     Try { title: String, is_old: bool },
-    /// Whether it is better. `why` is there if they cannot try it in that moment.
-    Judge { title: String, why: String },
+    /// Whether it is better. `why` is there if they cannot try it in that moment, and `left` says what is not as in a new
+    /// game.
+    Judge { title: String, why: String, left: String },
 }
 
 /// What is on it, and what came of it.
@@ -61,6 +62,8 @@ pub struct Page {
     pub todo: Option<Do>,
     /// Why it could not be kept.
     pub fault: String,
+    /// Why what a button says could not be kept.
+    pub refused: String,
 }
 
 /// As the panel of `tune`, with larger letters: the player sits further away than whoever makes the game.
@@ -119,10 +122,15 @@ impl Page {
                     self.todo = Some(Do::Turn);
                 }
             });
-            if let Ask::Judge { title, why } = &self.ask {
+            if let Ask::Judge { title, why, left } = &self.ask {
                 ui.id("repaired").paragraph(title);
                 if !why.is_empty() {
                     ui.color(agentengine_ui::Tone::Warn).id("why").caption(why);
+                }
+                if !left.is_empty() {
+                    ui.color(agentengine_ui::Tone::Muted)
+                        .id("left")
+                        .paragraph(&format!("Not as in a new game: {left}"));
                 }
             }
             if !self.pad {
@@ -134,7 +142,7 @@ impl Page {
                 .placeholder(if judges { "what is still wrong, if it is" } else { "say it in your words" })
                 .text_field("", &mut self.text);
             if field.changed() && self.text != before {
-                (self.sure, self.fault) = (false, String::new());
+                (self.sure, self.fault, self.refused) = (false, String::new(), String::new());
             }
             if field.submitted() && !judges {
                 self.todo = Some(Do::Keep);
@@ -159,6 +167,9 @@ impl Page {
             }
             if !self.fault.is_empty() {
                 ui.color(agentengine_ui::Tone::Bad).id("fault").paragraph(&self.fault);
+            }
+            if !self.refused.is_empty() {
+                ui.color(agentengine_ui::Tone::Bad).id("refused").paragraph(&self.refused);
             }
             if judges {
                 return self.verdict(ui);
@@ -286,7 +297,8 @@ fn corners(ui: &mut Ui, name: &str, rect: &Rect2, scale: f32) {
 
 /// A line over the game that wants nothing, such as that a note is kept.
 pub fn line(ui: &mut Ui, text: &str) {
-    ui.anchor(Anchor::Bottom).id("note-line").padding_xy(14, 8).panel(|ui| ui.label(text));
+    let width = (ui.size().x - 20.).min(760.);
+    ui.anchor(Anchor::Bottom).id("note-line").max_width(width).padding_xy(14, 8).panel(|ui| ui.paragraph(text));
 }
 
 #[test]

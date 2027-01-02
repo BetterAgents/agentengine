@@ -440,6 +440,10 @@ fn a_room_without_mods_does_not_end_the_trial_of_a_game_with_them() -> Result {
     assert!(window.session.trial.is_none() && before.session.trial.is_some());
     window.exchange(before);
     assert!(window.session.trial.is_some());
+    // Nor does one that is only shown for a moment, whose ticks say nothing about it.
+    let next = Host::new(window.session.copy()?);
+    let before = window.take_turns(next);
+    assert!(window.session.trial.is_none() && before.session.trial.is_some());
     Ok(())
 }
 
