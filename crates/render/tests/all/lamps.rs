@@ -661,3 +661,66 @@ fn a_lamp_can_fade_to_nothing() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn changing_plain_lamps_keeps_the_surface_list() -> Result<()> {
+    let mut stage = Stage::new()?;
+    let view = view(Vec3::new(0., 4., 4.), Vec3::ZERO);
+    let mut scene = Scene::new();
+    scene.add(Node::from(plane(Vec2::new(8., 8.))?).material(grey()));
+    let mut ids = Vec::new();
+    for i in 0..35 {
+        let light = Node::from(omni(6.)).at(at(i as f32 * 0.1, 1., 0.));
+        let id = scene.add(light);
+        scene[id].visible = false;
+        ids.push(id);
+    }
+    for limit in [16, 64] {
+        let quality = LampQuality { lamps: limit, ..Default::default() };
+        stage.renderer.set_lamp_quality(quality);
+        let dark = stage.draw(&scene, &view)?;
+        let lists = stage.renderer.rebuilds();
+        for count in [1, 33, 32, 35, 2, 0] {
+            for (i, &id) in ids.iter().enumerate() {
+                scene[id].visible = i < count;
+            }
+            let now = stage.draw(&scene, &view)?;
+            assert_eq!(stage.renderer.rebuilds(), lists);
+            assert_eq!(stage.report().lamps.len(), count);
+            assert_eq!(now == dark, count == 0);
+            let mut fresh = Renderer::new(
+                &stage.gpu,
+                "no folder",
+                Quality { size: SIZE, samples: 1, shadow_size: 64, ..Default::default() },
+            )?;
+            fresh.set_lamp_quality(quality);
+            fresh.draw(&stage.gpu, &mut stage.graph, &scene, &view)?.0.wait(&stage.gpu)?;
+            assert!(fresh.read_back(&stage.gpu)?.chunks_exact(4).map(|p| p[1]).eq(now));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plain_lamp_can_appear_before_a_shadow_map() -> Result<()> {
+    let mut stage = Stage::new()?;
+    let view = view(Vec3::new(0., 6., 6.), Vec3::ZERO);
+    for casts in [None, Some(LampShadow::default())] {
+        let (mut scene, _) = floor_with_box()?;
+        let extra = scene.add(Node::from(omni(6.)).at(at(1., 1., 0.)));
+        scene[extra].visible = false;
+        let from = Vec3::new(-3., 3., 0.);
+        scene.add(Node { casts, ..Node::from(spot(12., true)).at(aim(from, Vec3::ZERO)) });
+        let before = stage.draw(&scene, &view)?;
+        let lists = stage.renderer.rebuilds();
+        scene[extra].visible = true;
+        let both = stage.draw(&scene, &view)?;
+        assert!(before != both);
+        let mut fresh = Stage::new()?;
+        assert!(both == fresh.draw(&scene, &view)?);
+        scene.remove(extra);
+        assert!(stage.draw(&scene, &view)? == before);
+        assert_eq!(stage.renderer.rebuilds(), lists);
+    }
+    Ok(())
+}

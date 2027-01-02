@@ -226,6 +226,27 @@ fn the_shadow_of_a_lamp_follows_a_limb() -> Result<()> {
 
         let mut kept = renderer(&gpu)?;
         let mut last = picture(&mut kept, &scene)?;
+        if let Some(here) = scene[arm].bounds {
+            let lists = kept.rebuilds();
+            scene[arm].bounds = Some(agentengine_core::Aabb { position: Vec3::ONE * 30., ..here });
+            let bare = picture(&mut kept, &scene)?;
+            assert_eq!(kept.rebuilds(), lists);
+            assert_eq!(apart(&bare, &picture(&mut renderer(&gpu)?, &scene)?), (0, 0));
+            assert!(apart(&bare, &last).1 > 30);
+            // A later addition forces a new list. It must not inherit the empty shadow.
+            scene[arm].bounds = Some(here);
+            let other = scene.add(mesh.clone());
+            scene[other].transform.origin.x = 100.;
+            assert_eq!(apart(&picture(&mut kept, &scene)?, &last), (0, 0));
+            assert!(kept.rebuilds() > lists);
+            scene[arm].bounds = Some(agentengine_core::Aabb { position: Vec3::ONE * 30., ..here });
+            assert_eq!(apart(&picture(&mut kept, &scene)?, &bare), (0, 0));
+            scene[arm].extra_cull_margin = 40.;
+            assert_eq!(apart(&picture(&mut kept, &scene)?, &last), (0, 0));
+            scene[arm].bounds = Some(here);
+            scene[arm].extra_cull_margin = 0.;
+            last = picture(&mut kept, &scene)?;
+        }
         // The second pose has the same box as the first. The one after it goes far, and back.
         let axis = Vec3::new(0., 0., 1.);
         for (step, place) in [

@@ -9,7 +9,9 @@ use std::{
     sync::{Arc, OnceLock},
 };
 pub(super) fn mesh_bounds(mesh: &Mesh) -> [f64; 6] {
-    let b = mesh.bounds();
+    local_box(mesh.bounds())
+}
+fn local_box(b: agentengine_core::Aabb) -> [f64; 6] {
     let mut base = [0.; 6];
     base[..3].copy_from_slice(&b.position.to_array().map(f64::from));
     base[3..].copy_from_slice(&b.size.to_array().map(f64::from));
@@ -261,10 +263,7 @@ impl Batch {
             };
             for (mesh, multi, group) in groups {
                 let key = register(mesh);
-                let b = node.bounds.unwrap_or_else(|| mesh.bounds());
-                let mut aabb = [0.; 6];
-                aabb[..3].copy_from_slice(&b.position.to_array().map(f64::from));
-                aabb[3..].copy_from_slice(&b.size.to_array().map(f64::from));
+                let mut aabb = local_box(node.bounds.unwrap_or_else(|| mesh.bounds()));
                 if let Some(g) = group
                     && node.bounds.is_none()
                 {
@@ -434,10 +433,10 @@ impl Batch {
     pub fn moves(&mut self, scene: &Scene, layers: u32, stream: &Stream) -> Result<(), Rebuild> {
         let deferred = &stream.deferred;
         let mut i = 0;
-        let mut lamps = 0;
-        // A failed check can be retried before the list is rebuilt. Do not
-        // erase the old lamp identities when additions or removals shift them.
-        let mut shifted = Vec::new();
+        // Usually every lamp keeps its place and this allocates nothing.
+        // Leave a changed suffix untouched until the entire list matches.
+        let mut prefix = 0;
+        let mut tail = Vec::new();
         let mut result = Ok(());
         visit(Input::plain(scene), layers, stream, |id, node, pose, _| {
             if result.is_err() || self.environment.mirror.is_some() && !scene.reflected(id) {
@@ -452,28 +451,22 @@ impl Batch {
                 Content::Group => return,
                 Content::Light(_) if self.environment.mirror.is_some() => return,
                 Content::Light(l) => {
-                    if let Some(entry) = self.lamps.get_mut(lamps) {
-                        let next = Lamp::new(scene, id, node, pose, l);
-                        // One more or one less can move all shadows to the atlas or back.
+                    let next = Lamp::new(scene, id, node, pose, l);
+                    if tail.is_empty()
+                        && let Some(entry) = self.lamps.get_mut(prefix)
+                        && entry.id == id
+                    {
                         if entry.shadow().is_some() != next.shadow().is_some()
                             || entry.casts.is_some() != next.casts.is_some()
                         {
-                            result = Err(if entry.id == id && shifted.is_empty() {
-                                Rebuild::Node(id, "lamp shadows")
-                            } else {
-                                Rebuild::Lamps
-                            });
+                            result = Err(Rebuild::Node(id, "lamp shadows"));
                             return;
                         }
-                        if entry.id == id || !(cfg!(test) || *TRACE) {
-                            *entry = next
-                        } else {
-                            shifted.push((lamps, next));
-                        }
+                        *entry = next;
+                        prefix += 1;
                     } else {
-                        result = Err(Rebuild::Lamps)
+                        tail.push(next);
                     }
-                    lamps += 1;
                     return;
                 }
                 Content::Assembly(a) if a.slots().is_empty() => return,
@@ -513,6 +506,10 @@ impl Batch {
                 }
                 let mesh = &self.meshes[src.mesh];
                 (src.range, src.margins) = range(node);
+                if let (Some(_), Some(bounds)) = (src.bounds_override, node.bounds) {
+                    src.bounds_override = Some(bounds);
+                    src.aabb = local_box(bounds);
+                }
                 let same = match &node.content {
                     Content::Mesh(m) => !src.assembly && src.multimesh.is_none() && before.unwrap_or(m).same(mesh),
                     Content::MultiMesh(m) => {
@@ -645,11 +642,15 @@ impl Batch {
         if i != self.instances.len() {
             return Err(Rebuild::Node(self.instances[i].id, "no longer drawn"));
         }
-        if lamps != self.lamps.len() {
-            return Err(Rebuild::Lamps);
-        }
-        for (index, lamp) in shifted {
-            self.lamps[index] = lamp;
+        if prefix != self.lamps.len() || !tail.is_empty() {
+            // One more shadow can send all the maps to the atlas. A plain
+            // lamp only changes the lights that reach each surface.
+            let shadows = |l: &Lamp| l.shadow().map(|_| l.casts.is_some());
+            if !self.lamps[prefix..].iter().filter_map(shadows).eq(tail.iter().filter_map(shadows)) {
+                return Err(Rebuild::Lamps);
+            }
+            self.lamps.truncate(prefix);
+            self.lamps.extend(tail);
         }
         Ok(())
     }
@@ -691,7 +692,9 @@ impl Rebuild {
                 _ => String::new(),
             }
         }
-        let lamps = |b: &Batch| b.lamps.iter().map(|l| l.id).collect();
+        fn shadows(b: &Batch) -> impl Iterator<Item = &Lamp> {
+            b.lamps.iter().filter(|l| l.shadow().is_some())
+        }
         match self {
             Self::Members { at, seen } => {
                 if !old.instances.iter().any(|o| o.id == *seen) {
@@ -703,10 +706,20 @@ impl Rebuild {
                     None => format!("unexpected {seen:?}"),
                 }
             }
-            Self::Lamps => change(lamps(old), lamps(new)),
+            Self::Lamps => {
+                for a in &old.lamps {
+                    if let Some(b) = new.lamps.iter().find(|b| b.id == a.id)
+                        && (a.shadow().is_some() != b.shadow().is_some() || a.casts.is_some() != b.casts.is_some())
+                    {
+                        return format!("lamp shadows {:?}", a.id);
+                    }
+                }
+                let lamps = |b: &Batch| shadows(b).map(|l| l.id).collect();
+                change(lamps(old), lamps(new))
+            }
             Self::View("cell topology") => {
                 if let (Some(a), Some(b)) = (&old.cells, &new.cells) {
-                    let what = change(a.members().collect(), b.members().collect());
+                    let what = change(a.surfaces().collect(), b.surfaces().collect());
                     if !what.is_empty() {
                         return what;
                     }
@@ -745,9 +758,25 @@ impl Rebuild {
 }
 
 #[test]
+fn a_plain_lamp_does_not_hide_the_cause_of_a_shadow_rebuild() {
+    let mut scene = Scene::new();
+    let plain = scene.add(Light::default());
+    let shadow = scene.add(crate::Node::from(Light::default()).casts(LampShadow::default()));
+    scene[plain].visible = false;
+    let view = View::default();
+    let stream = Stream::default();
+    let make = |scene: &Scene| Batch::new(scene, &view, &stream, Default::default(), None);
+    let mut batch = make(&scene);
+    scene[plain].visible = true;
+    scene[shadow].casts = None;
+    let why = batch.moves(&scene, view.layers, &stream).unwrap_err();
+    assert_eq!(why.detail(&batch, &make(&scene)), format!("lamp shadows {shadow:?}"));
+}
+
+#[test]
 fn a_lamp_hidden_before_another_is_named_even_after_a_retry() {
     let mut scene = Scene::new();
-    let a = scene.add(Light::default());
+    let a = scene.add(crate::Node::from(Light::default()).casts(LampShadow::default()));
     scene.add(Light::default());
     let view = View::default();
     let stream = Stream::default();

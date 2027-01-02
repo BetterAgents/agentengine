@@ -15,7 +15,7 @@ use crate::session::Session;
 use crate::view::Sight;
 use agentengine_canvas::{Align, Canvas, Fonts, Tessellator, rasterize};
 use agentengine_core::sheet::Grid;
-use agentengine_core::{Color, Fault, Result, Tick, Transform2D, Vec2, Vec3};
+use agentengine_core::{Color, Fault, Rect2, Result, Tick, Transform2D, Vec2, Vec3};
 use agentengine_reflect::{Value, json};
 use agentengine_sprite::Camera2;
 use agentengine_ui::{Role, State, Ui};
@@ -47,6 +47,7 @@ const LEAST: f64 = 0.0025;
 /// Between two pictures of a strip, and the line with the time below each.
 const GAP: u32 = 6;
 const LABEL: u32 = 26;
+const CAPTION: u32 = 66;
 
 /// Which moments a strip shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +96,8 @@ pub struct Strip {
     pub crop: Option<[u32; 4]>,
     /// What the reader has to know, if anything.
     pub note: String,
+    /// The first sample of each cutscene beat, with its whole line even where it did not fit the picture.
+    pub beats: Vec<String>,
     /// Where the camera stands, if it had to find a place, as [`Host::framed`](crate::host::Host::framed).
     pub framed: Option<Value>,
     /// What was asked for.
@@ -109,6 +112,10 @@ struct Moment<G: Game> {
     tick: u64,
     /// Ticks since the start.
     after: u64,
+    caption: Option<(String, String)>,
+    dark: bool,
+    /// The first sample of a beat survives thinning.
+    begins: bool,
     view: View,
     /// Who shall be in the middle, and its box in the picture.
     who: Option<(Entity, Bounds)>,
@@ -126,6 +133,8 @@ pub struct Film<G: Game> {
     wish: Filming,
     size: [u32; 2],
     moments: Vec<Moment<G>>,
+    label: Option<String>,
+    beats: usize,
     /// Only every so many ticks one is kept.
     stride: u64,
     pub(crate) ticks: u64,
@@ -159,7 +168,7 @@ impl<G: Game> Film<G> {
     /// After one tick of the game.
     pub fn after(&mut self, host: &mut Host<G>) {
         self.ticks += 1;
-        if self.fault.is_some() || !self.wants(host.session.tick.0) {
+        if self.fault.is_some() {
             return;
         }
         if let Err(fault) = self.keep(host) {
@@ -175,15 +184,29 @@ impl<G: Game> Film<G> {
     }
 
     fn keep(&mut self, host: &mut Host<G>) -> Result<()> {
+        // A one-tick line may fall between samples, and a new line can leave the bare picture unchanged.
+        let caption = &host.session.state.told.scene_caption;
+        let label = caption.as_ref().map(|(name, _)| name);
+        let begins = label.is_some() && self.label.as_ref() != label;
+        if label != self.label.as_ref() {
+            self.label = label.cloned();
+        }
+        self.beats += usize::from(begins);
+        let reserve = begins && self.beats <= MOST && matches!(self.wish.pick, Pick::Most(_));
+        if !reserve && !self.wants(host.session.tick.0) {
+            return Ok(());
+        }
+        let caption = caption.clone();
+        let dark = host.session.state.told.scene_dark;
         let session = host.session.copy()?;
         let (small, view, who) = host.look_only(|host| look(host, &self.wish, self.zoom, true))?;
         let (tick, after) = (session.tick.0, self.ticks);
-        self.moments.push(Moment { session, tick, after, view, who, small });
+        self.moments.push(Moment { session, tick, after, caption, dark, begins: reserve, view, who, small });
         let most = if let Pick::Every(_) = self.wish.pick { MOST } else { KEPT };
-        if self.moments.len() > most && !matches!(self.wish.pick, Pick::At(_)) {
+        while self.moments.len() > most && !matches!(self.wish.pick, Pick::At(_)) {
             self.stride *= 2;
             let stride = self.stride;
-            self.moments.retain(|one| one.after.is_multiple_of(stride));
+            self.moments.retain(|one| one.begins || one.after.is_multiple_of(stride));
         }
         Ok(())
     }
@@ -397,11 +420,29 @@ fn choose(steps: &[f64], most: usize) -> Vec<usize> {
     all
 }
 
+/// Give each beat a picture first. Spread any remaining slots over what moves.
+fn with_beats(mut beats: Vec<usize>, mut changes: Vec<usize>, most: usize) -> Vec<usize> {
+    if beats.is_empty() {
+        return changes;
+    }
+    let spread = |all: &[usize], n: usize| -> Vec<usize> {
+        (0..n).map(|i| all[if n == 1 { all.len() / 2 } else { i * (all.len() - 1) / (n - 1) }]).collect()
+    };
+    if beats.len() >= most {
+        return spread(&beats, most);
+    }
+    changes.retain(|i| !beats.contains(i));
+    let extra = (most - beats.len()).min(changes.len());
+    beats.extend(spread(&changes, extra));
+    beats.sort_unstable();
+    beats
+}
+
 /// How many pictures of this shape lie side by side, and how large each is. A few may be large. A dozen costs about
 /// 3000 tokens, because a model pays for each pixel, and only many are as large as they can be seen together.
-fn grid(count: usize, [w, h]: [f64; 2]) -> Grid {
+fn grid(count: usize, [w, h]: [f64; 2], label: u32) -> Grid {
     let pixels = 28. * 28. * (600. / count.max(1) as f64 + 200.);
-    Grid::new(count, [w, h], (pixels / (w * h)).sqrt().min(8.), GAP, LABEL)
+    Grid::new(count, [w, h], (pixels / (w * h)).sqrt().min(8.), GAP, label)
 }
 
 fn is_control(role: Role) -> bool {
@@ -436,22 +477,42 @@ fn page(host: &mut Host<dyn AnyGame>) -> Result<Vec<String>> {
 }
 
 /// The pictures side by side, each with its line below.
-fn together(cells: &[(Pixels, String)], columns: usize, fonts: &mut Fonts) -> Result<Pixels> {
-    let Some((first, _)) = cells.first() else { return Err(Fault::new("there is nothing to show")) };
+fn together(
+    cells: &[(Pixels, String, String)],
+    columns: usize,
+    height_below: u32,
+    fonts: &mut Fonts,
+) -> Result<Pixels> {
+    let Some((first, ..)) = cells.first() else { return Err(Fault::new("there is nothing to show")) };
     let (w, h) = (first.width, first.height);
-    let [width, height] = Grid { columns, cell: [w, h] }.size(cells.len(), GAP, LABEL);
+    let [width, height] = Grid { columns, cell: [w, h] }.size(cells.len(), GAP, height_below);
     let columns = columns as u32;
     let mut rgba = [24, 26, 32, 255].repeat((width * height) as usize);
     let mut canvas = Canvas::default();
-    for (i, (cell, label)) in cells.iter().enumerate() {
-        let (x, y) = (GAP + i as u32 % columns * (w + GAP), GAP + i as u32 / columns * (h + LABEL + GAP));
+    for (i, (cell, label, line)) in cells.iter().enumerate() {
+        let (x, y) = (GAP + i as u32 % columns * (w + GAP), GAP + i as u32 / columns * (h + height_below + GAP));
         for row in 0..h.min(cell.height) {
             let (from, to) = (4 * (row * cell.width) as usize, 4 * ((y + row) * width + x) as usize);
             let long = 4 * w.min(cell.width) as usize;
             rgba[to..to + long].copy_from_slice(&cell.rgba[from..from + long]);
         }
         let at = Vec2::new(x as f32 + 4., (y + h) as f32 + 19.);
-        canvas.draw_string(OWN.body, at, label, Align::Left, -1., 17, Color::rgb(0.92, 0.93, 0.95));
+        let width = w.saturating_sub(8) as f32;
+        canvas.clip(Some(Rect2::new(Vec2::new(x as f32, (y + h) as f32), Vec2::new(w as f32, height_below as f32))));
+        canvas.draw_string(OWN.body, at, label, Align::Left, width, 17, Color::rgb(0.92, 0.93, 0.95));
+        if !line.is_empty() {
+            canvas.draw_multiline_string(
+                OWN.body,
+                at + Vec2::new(0., 20.),
+                line,
+                Align::Left,
+                width,
+                15,
+                2,
+                Color::rgb(0.77, 0.84, 0.95),
+            );
+        }
+        canvas.clip(None);
     }
     let mut tessellator = Tessellator::default();
     let geometry = tessellator.tessellate(&canvas, Transform2D::IDENTITY, Some(fonts))?;
@@ -492,10 +553,19 @@ impl<G: Game> Host<G> {
         let grain = first.look.and_then(|look| look.grain());
         let zoom = grain.map_or((ROWS / f64::from(self.size[1])).min(1.), |grain| 1. / grain);
         let framed = first.framed.map(|framed| framed.told);
-        let mut film = Film { wish, size: self.size, moments: Vec::new(), stride, ticks: 0, zoom, framed, fault: None };
-        if film.wants(self.session.tick.0) {
-            film.keep(self)?;
-        }
+        let mut film = Film {
+            wish,
+            size: self.size,
+            moments: Vec::new(),
+            label: None,
+            beats: 0,
+            stride,
+            ticks: 0,
+            zoom,
+            framed,
+            fault: None,
+        };
+        film.keep(self)?;
         self.film.put(Box::new(film));
         Ok(())
     }
@@ -518,6 +588,9 @@ impl<G: Game> Host<G> {
             let now = self.session.tick.0;
             return Err(Fault::new(format!("none of the ticks of `--at` came: these steps end at tick {now}"))
                 .fix("ticks count from the start of the game, and `+4` is 4 after the start of the film"));
+        }
+        if film.wish.around.is_none() && film.moments.iter().any(|m| m.caption.is_some()) {
+            film.wish.whole = true;
         }
         let (windows, shows) = film.windows(self)?;
         let count = film.moments.len();
@@ -542,13 +615,34 @@ impl<G: Game> Host<G> {
                 let sum = all.windows(2).map(|two| far(two[0], two[1])).sum::<f64>();
                 let enough = (sum / EACH).ceil() as usize + 1;
                 // In the whole picture also what matters can be small.
-                if shows == WHOLE || enough >= all.len() { all } else { choose(&steps, enough) }
+                let changes = if shows == WHOLE || enough >= all.len() { all } else { choose(&steps, enough) };
+                // Keep the entry time for the transcript. Show the latest visible sample of each
+                // beat so a camera blend has time to arrive, even with just one slot.
+                let mut beats = Vec::new();
+                for (i, moment) in film.moments.iter().enumerate() {
+                    if moment.begins {
+                        beats.push(i);
+                    } else if let Some(last) = beats.last_mut()
+                        && !moment.dark
+                        && moment.caption.is_some()
+                        && moment.caption == film.moments[*last].caption
+                    {
+                        *last = i;
+                    }
+                }
+                with_beats(beats, changes, most)
             }
             _ => (0..count).collect(),
         };
         let mut note = String::new();
         match film.wish.pick {
-            Pick::Most(most) if chosen.len() == 1 && most > 1 && film.ticks > 0 => {
+            Pick::Most(most) if film.beats > most => {
+                note = format!(
+                    "{most} pictures for {} beats, up to {MOST} lines below. Film a shorter interval for more",
+                    film.beats
+                );
+            }
+            Pick::Most(most) if chosen.len() == 1 && most > 1 && film.ticks > 0 && film.beats == 0 => {
                 note = "nothing there changes".into()
             }
             Pick::Every(ticks) if ticks != film.stride => {
@@ -571,7 +665,9 @@ impl<G: Game> Host<G> {
         let shot =
             Shot { sight: film.wish.sight.clone(), overlays: film.wish.overlays.clone(), ..Shot::new(film.size) };
         let first = self.at(&mut film.moments[chosen[0]], |host| host.compose(&shot))?;
-        let Grid { columns, cell } = grid(chosen.len(), window);
+        let spoken = chosen.iter().any(|&i| film.moments[i].caption.as_ref().is_some_and(|(_, line)| !line.is_empty()));
+        let below = if spoken { CAPTION } else { LABEL };
+        let Grid { columns, cell } = grid(chosen.len(), window, below);
         let zoom = fitting(&first, f64::from(cell[0]) / window[0]);
         let cell = window.map(|side| ((side * zoom).round() as u32).max(1));
         let mut cells = Vec::new();
@@ -582,18 +678,34 @@ impl<G: Game> Host<G> {
             let picture = self.at(moment, |host| host.take(&shot))?;
             let seconds = moment.after as f64 * Tick::DT;
             let said = film.wish.says.iter().find(|(tick, _)| *tick == moment.tick);
-            let late = |tick| format!("tick {tick}  +{seconds:.2} s");
-            cells.push((picture, said.map_or_else(|| late(moment.tick), |(tick, text)| format!("{tick}  {text}"))));
+            let (label, line) = match (said, &moment.caption) {
+                (Some((tick, text)), _) => (format!("{tick}  {text}"), ""),
+                (_, Some((name, line))) => (format!("+{seconds:.2} s  {name}"), line.as_str()),
+                _ => (format!("tick {}  +{seconds:.2} s", moment.tick), ""),
+            };
+            cells.push((picture, label, line.to_owned()));
             frames.push((moment.tick, moment.after));
         }
-        let picture = together(&cells, columns, self.composer.fonts()?)?;
+        let picture = together(&cells, columns, below, self.composer.fonts()?)?;
+        let mut beats = Vec::new();
+        let mut previous = None;
+        for moment in &film.moments {
+            if let Some((name, line)) = &moment.caption
+                && (moment.begins || previous != Some(name))
+                && beats.len() < MOST
+            {
+                let seconds = moment.after as f64 * Tick::DT;
+                beats.push(format!("tick {}  +{seconds:.2} s  {name}  {line}", moment.tick).trim_end().to_owned());
+            }
+            previous = moment.caption.as_ref().map(|(name, _)| name);
+        }
         let [left, top, right, bottom] = windows[0];
         let same = !film.wish.whole && windows.iter().all(|one| *one == windows[0]);
         let crop = same.then(|| [left, top, right - left, bottom - top].map(|v| v.round() as u32));
         let named = film.wish.around.is_some() && shows != WHOLE;
         let windows = film.moments.iter().map(|one| one.after).zip(windows).filter(|_| named).collect();
         let (ticks, framed, wish) = (film.ticks, film.framed, film.wish);
-        Ok(Strip { picture, frames, ticks, shows, crop, note, framed, wish, windows })
+        Ok(Strip { picture, frames, ticks, shows, crop, note, beats, framed, wish, windows })
     }
 
     /// Look at a moment as if it were now.
@@ -700,11 +812,18 @@ impl<G: Game> Host<G> {
         if !strip.note.is_empty() {
             text = format!("{text}; {}", strip.note);
         }
+        for beat in &strip.beats {
+            text.push('\n');
+            text.push_str(beat);
+        }
         if let Some(pressed) = &pressed {
             text = format!("{text}\n{pressed}");
         }
         let frames: Vec<Value> = strip.frames.iter().map(|(tick, _)| (*tick).into()).collect();
         let mut value = json!({"text": text, "frames": frames, "ticks": strip.ticks});
+        if !strip.beats.is_empty() {
+            value["beats"] = json!(strip.beats);
+        }
         if let Some(crop) = strip.crop {
             value["crop"] = json!(crop);
         }

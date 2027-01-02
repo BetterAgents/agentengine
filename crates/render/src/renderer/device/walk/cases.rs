@@ -200,6 +200,45 @@ fn an_assembly_outside_cells_keeps_no_old_bounds() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn changing_an_explicit_box_updates_culling_without_moving_a_row() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let view = View::default();
+    let shape = mesh(&paint(Color::GREEN))?;
+    let here = shape.bounds();
+    let away = agentengine_core::Aabb { position: here.position + Vec3::RIGHT * 50., ..here };
+    for atlas in [false, true] {
+        let mut scene = Scene::new();
+        let first = scene.add(shape.clone());
+        let later = scene.add(Node::from(shape.clone()).at(at(0.8, 0., 0.)));
+        scene.set_cell(first, cell("tile"));
+        scene.set_cell(later, cell("tile"));
+        scene[first].bounds = Some(here);
+        if atlas {
+            for x in [-1., 1.] {
+                let spot = Some(Spot { shadow: true, angle: 42., attenuation: 1. });
+                scene.add(Node::from(Light { spot, range: 12., ..Default::default() }).at(at(x, 0., 1.)));
+            }
+        }
+        let mut pair = Pair::new(&gpu, &scene, &view, Quality { exact: true, ..small(1) })?;
+        let both = pair.agrees(&gpu, &scene, &view, "both")?;
+        let lists = pair.kept.rebuilds();
+        scene[first].bounds = Some(away);
+        assert!(pair.agrees(&gpu, &scene, &view, "outside")? != both);
+        assert_eq!(pair.kept.rebuilds(), lists);
+        assert_eq!(pair.kept.streamed().unwrap().rows, 0);
+        // If a later edit stops the patch, the new list may keep the first object's
+        // surfaces. Its old world bounds must not survive that reuse.
+        scene[first].bounds = Some(here);
+        scene[later].priority += 1;
+        assert!(pair.agrees(&gpu, &scene, &view, "inside after a rebuild")? == both);
+        assert!(pair.kept.rebuilds() > lists);
+        scene[first].bounds = None;
+        pair.agrees(&gpu, &scene, &view, "automatic bounds")?;
+    }
+    Ok(())
+}
+
 /// One lamp with a shadow has its own map. A second one moves both into the atlas, which turns
 /// off both kinds of reuse in `World::new`. Go there and back while other cells come and go.
 /// `exact` draws every map that has changed at once, so no budget can differ between the two. The leaf
@@ -758,5 +797,41 @@ fn a_rebuild_keeps_the_shadow_of_copies_that_have_finished_moving() -> Result<()
     scene.add(Node::from(shape).at(at(50., 0., 0.)));
     pair.agrees(&gpu, &scene, &view, "new node out of reach")?;
     assert_eq!(pair.kept.lamps()?.redrawn, 0);
+    Ok(())
+}
+
+#[test]
+fn adding_a_plain_lamp_leaves_cell_lists_in_place() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut scene = Scene::new();
+    let view = View::default();
+    let lamp = || Node::from(Light::default()).at(at(0., 0., -1.));
+    let first = scene.add(lamp());
+    let tile = scene.add(mesh(&Material::new(Standard::default()))?);
+    scene.set_cell(tile, cell("one"));
+    scene.add(lamp().casts(crate::LampShadow::default()));
+    let mut pair = Pair::new(&gpu, &scene, &view, small(1))?;
+    let before = pair.agrees(&gpu, &scene, &view, "both lamps")?;
+    let count = pair.kept.rebuilds();
+    scene.remove(first);
+    pair.agrees(&gpu, &scene, &view, "single shadow")?;
+    assert_eq!(pair.kept.rebuilds(), count);
+    let fixture = scene.add(Node::default());
+    scene.set_cell(fixture, cell("one"));
+    let last = scene.child(fixture, lamp())?;
+    scene.set_cell(last, cell("one"));
+    assert!(before == pair.agrees(&gpu, &scene, &view, "lamp in cell")?);
+    scene[last].visible = false;
+    pair.agrees(&gpu, &scene, &view, "hidden lamp")?;
+    assert_eq!(pair.kept.rebuilds(), count);
+    scene[last].visible = true;
+    pair.agrees(&gpu, &scene, &view, "both again")?;
+    let old = pair.kept.last()?.batch.clone();
+    scene.remove(fixture);
+    let second = scene.add(mesh(&Material::new(Standard::default()))?);
+    scene.set_cell(second, cell("one"));
+    pair.agrees(&gpu, &scene, &view, "added surface")?;
+    let why = Rebuild::View("cell topology");
+    assert_eq!(why.detail(&old, &pair.kept.last()?.batch), format!("added {second:?}"));
     Ok(())
 }

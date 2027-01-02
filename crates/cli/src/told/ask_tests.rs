@@ -293,6 +293,9 @@ fn ordinary_questions_and_pasted_commands_reach_the_right_guide() {
         ("help", "help help"),
         ("list", "help list"),
         ("Unity Prefab", "recipes prefab"),
+        ("Unity Timeline", "recipes cut-scene"),
+        ("Godot AnimationPlayer", "recipes cut-scene"),
+        ("Unreal Sequencer", "recipes cut-scene"),
     ] {
         let mut search = Search::new(question);
         search.source(root(), None, &files, None);

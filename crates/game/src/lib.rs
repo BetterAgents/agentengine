@@ -26,6 +26,9 @@ mod controls;
 mod crash;
 pub mod critic;
 mod cursor;
+mod cutscene;
+pub use agentengine_scene::sequence::Sequence;
+pub use cutscene::Cutscene;
 mod describe;
 mod disk;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
@@ -253,10 +256,10 @@ pub mod prelude {
     #[cfg(feature = "physics-flat")]
     pub use crate::physics::{Body2, Character2, Collider2, Filter2, Physics2};
     pub use crate::{
-        Bindings, Block, Blocks, Bot, Camera, Controls, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden, Light,
-        Look, Map, MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Opening, Page, Pages,
-        PieceDetail, Play, PostProcess, Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Settings, Sky, Sound,
-        SoundSource, Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
+        Bindings, Block, Blocks, Bot, Camera, Controls, Cutscene, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden,
+        Light, Look, Map, MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Opening, Page, Pages,
+        PieceDetail, Play, PostProcess, Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Sequence, Settings,
+        Sky, Sound, SoundSource, Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
     };
     #[cfg(feature = "multiplayer")]
     pub use crate::{Hears, Multiplayer, net};
@@ -268,7 +271,7 @@ pub mod prelude {
     pub use agentengine_animation::{Animator, Attached, Blow, Doll, Face, Parameter};
     pub use agentengine_core::{Color, Fault, Quat, Rect2, Result, Tick, Vec2, Vec3, math, vec2, vec3};
     pub use agentengine_land::{Bank, Decal, Footprint, LandSample, MeshTint, OnGround, Waterline};
-    pub use agentengine_nav::{Goal, Group, Walker};
+    pub use agentengine_nav::{Goal, Group, NavSettings, Walker};
     pub use agentengine_particles::Emitter;
     pub use agentengine_reflect::{Component, Reflect, Value, json};
     pub use agentengine_sprite::{
