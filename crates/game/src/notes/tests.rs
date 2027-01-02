@@ -5,6 +5,12 @@ use agentengine_reflect::serde_json;
 use agentengine_sim::Replay;
 use std::path::PathBuf;
 
+/// These do something else than to walk.
+const SAVE: f32 = 100.;
+const LOAD: f32 = 101.;
+const QUIT: f32 = 102.;
+const FEED: f32 = 103.;
+
 /// How it moves.
 #[derive(Clone, Reflect, Component)]
 struct Legs {
@@ -35,6 +41,16 @@ impl Game for Pond {
         let Some(hero) = self.world.find("player") else { return };
         let speed = self.world.get::<Legs>(hero).map_or(0., |legs| legs.speed);
         for way in step.commands {
+            match *way {
+                SAVE => return step.save("slot"),
+                LOAD => return step.load("slot"),
+                QUIT => return step.quit(),
+                FEED => {
+                    self.fish += 1;
+                    return;
+                }
+                _ => {}
+            }
             if let Some(place) = self.world.get_mut::<Transform>(hero) {
                 place.position.x += way * speed * Tick::DT as f32;
             }
@@ -46,8 +62,13 @@ impl Game for Pond {
     fn world_mut(&mut self) -> Option<&mut World> {
         Some(&mut self.world)
     }
-    fn ui(&self, ui: &mut Ui, _: &mut Vec<f32>) {
+    fn ui(&self, ui: &mut Ui, send: &mut Vec<f32>) {
         ui.anchor(Anchor::TopLeft).id("hud").panel(|ui| ui.label("3 fish"));
+        ui.anchor(Anchor::TopRight).id("menu").panel(|ui| {
+            if ui.button("Feed").clicked() {
+                send.push(FEED);
+            }
+        });
     }
 }
 
@@ -623,6 +644,20 @@ fn each_half_of_the_picture_has_its_own_player() {
 }
 
 #[test]
+fn each_half_of_a_flat_picture_has_its_own_player() {
+    let halves = "[entities.one]\ncamera2 = { player = 1, follow = 'player' }\n\
+                  [entities.two]\ncamera2 = { player = 2, follow = 'other' }\n\
+                  [entities.player]\ntransform2 = {}\n[entities.other]\ntransform2.position = [50, 0]\n";
+    let (folder, mut host) = pond_with(halves);
+    steps(&mut host, 2);
+    for (number, x, name) in [(1, 320, "player"), (2, 960, "other")] {
+        host.note_verb(&json!({"text": "slow", "at": [x, 360]})).unwrap();
+        let (_, note) = kept(&mut host, &folder, number);
+        assert_eq!((&note["point"]["player"], &note["self"]["name"]), (&json!(number), &json!(name)), "{note:#}");
+    }
+}
+
+#[test]
 fn only_what_nobody_runs_into_is_told_as_that() {
     let floor = "[entities.floor]\nsolid = {}\nmesh.box = {}\n[entities.crate]";
     // In the other world nothing stops anybody, so that says nothing.
@@ -634,4 +669,150 @@ fn only_what_nobody_runs_into_is_told_as_that() {
         let entity = &note["point"]["entity"];
         assert_eq!((&entity["name"], entity["passed"] == true), (&json!("crate"), is_passed), "{note:#}");
     }
+}
+
+/// The player has gone on since, and their saved games with them.
+#[test]
+fn whoever_goes_to_a_note_writes_loads_and_ends_nothing() {
+    let (folder, mut host) = pond();
+    steps(&mut host, 5);
+    let slot = folder.path().join(".x/saves/slot.json");
+    for (number, last) in [(1, SAVE), (2, LOAD), (3, QUIT)] {
+        steps(&mut host, 20);
+        host.session.send(last);
+        steps(&mut host, 1);
+        host.note_verb(&json!({"text": "why"})).unwrap();
+        kept(&mut host, &folder, number);
+    }
+    drop(host);
+    let wanted = std::fs::read(&slot).unwrap();
+    std::fs::write(&slot, [&wanted[..], b" "].concat()).unwrap();
+    for number in 1..=3 {
+        let mut host = Host::new(Session::<Pond>::new(1, None, folder.path().to_owned()).unwrap());
+        host.remember();
+        host.go_to_note(number).unwrap();
+        assert!(!host.session.quit, "{number}");
+        host.session.send(SAVE);
+        steps(&mut host, 1);
+        drop(host);
+        assert_eq!(std::fs::read(&slot).unwrap().len(), wanted.len() + 1, "{number}");
+    }
+}
+
+#[test]
+fn a_key_that_comes_up_behind_another_window_is_new_later() {
+    let (_folder, mut host) = pond();
+    window(&mut host, &[key(KEY_F7), up(KEY_F7), key(KEY_D)]);
+    window(&mut host, &[Input::Focus(false), Input::Focus(true)]);
+    window(&mut host, &[key(KEY_ESCAPE), up(KEY_ESCAPE)]);
+    assert!(!host.notes.is_open() && !host.note_window(&key(KEY_D)) && !host.note_window(&up(KEY_D)));
+}
+
+#[test]
+fn a_letter_that_is_held_is_written_again_and_again() {
+    let (_folder, mut host) = pond();
+    let repeat = |code| Input::Key { code, label: code, down: true, repeat: true };
+    // In a field of the game.
+    for input in [key(KEY_D), Input::Text("d".into()), repeat(KEY_D), Input::Text("d".into()), up(KEY_D)] {
+        assert!(!host.note_window(&input), "{input:?}");
+    }
+    // On the card, but not the one that has opened it.
+    host.session.settings.note_key = "n".into();
+    let n = || Input::Text("n".into());
+    window(&mut host, &[key(KEY_N), n(), repeat(KEY_N), n()]);
+    window(&mut host, &[repeat(KEY_N), n(), up(KEY_N)]);
+    window(&mut host, &[key(KEY_N), n(), repeat(KEY_N), n(), up(KEY_N)]);
+    assert_eq!(host.notes.card.as_ref().unwrap().page.text, "nn");
+}
+
+#[test]
+fn what_was_clicked_just_before_still_counts() {
+    let (_folder, mut host) = pond();
+    steps(&mut host, 2);
+    let size = host.size;
+    host.describe_ui(size, true).unwrap();
+    let button = host.menu.ui().unwrap().layers().into_iter().find(|one| one.widget.text == "Feed").unwrap();
+    let at = button.widget.rect.get_center() * f64::from(host.menu.scale);
+    for input in [
+        Input::Move { at, delta: Vec2::ZERO },
+        Input::Button { button: 1, down: true, at, double: false },
+        Input::Button { button: 1, down: false, at, double: false },
+    ] {
+        host.menu.window(&host.session.controls, &input);
+    }
+    window(&mut host, &[key(KEY_F7)]);
+    window(&mut host, &[key(KEY_ESCAPE)]);
+    steps(&mut host, 1);
+    assert_eq!(host.session.state.game.fish, 4);
+}
+
+#[test]
+fn a_note_that_cannot_be_written_stays_on_the_card() {
+    let (folder, mut host) = pond();
+    window(&mut host, &[key(KEY_F7)]);
+    window(&mut host, &[Input::Text("da".into())]);
+    // Nobody can write over a folder.
+    let draft = folder.path().join(keep::FOLDER).join("1/draft.json");
+    std::fs::remove_file(&draft).unwrap();
+    std::fs::create_dir_all(draft.join("x")).unwrap();
+    window(&mut host, &[Input::Text("rk".into()), key(KEY_ENTER)]);
+    let card = host.notes.card.as_ref().unwrap();
+    assert!(card.page.text == "dark" && !card.page.fault.is_empty());
+    std::fs::remove_dir_all(&draft).unwrap();
+    window(&mut host, &[key(KEY_ENTER)]);
+    assert_eq!(kept(&mut host, &folder, 1).1["text"], "dark");
+    // The end of the window tells it too.
+    window(&mut host, &[key(KEY_F7)]);
+    window(&mut host, &[Input::Text("slow".into())]);
+    std::fs::create_dir_all(folder.path().join(keep::FOLDER).join("2/note.json/x")).unwrap();
+    host.end_notes();
+    assert_eq!(host.session.log(Tick(0)).pop().unwrap().1["level"], "error");
+}
+
+#[test]
+fn a_room_has_what_the_hands_did_too() {
+    let (folder, mut host) = pond();
+    host.history = Held::default();
+    for tick in 0..40 {
+        if tick == 10 {
+            host.session.controls.input(&key(KEY_D));
+        }
+        // Two pictures for a tick.
+        host.keep_hands(true);
+        host.keep_hands(true);
+        steps(&mut host, 1);
+    }
+    let card = host.begin_note(Vec2::ZERO, true).unwrap();
+    host.notes.writing.push(card.draft.publish(card.facts, [0.; 2], false).unwrap());
+    let (note, _) = kept(&mut host, &folder, 1);
+    let hands = std::fs::read_to_string(note.join("hands.txt")).unwrap();
+    assert!(hands.contains("-0.50 walk 1 (d) down"), "{hands}");
+    host.keep_hands(false);
+    assert!(host.notes.hands.is_empty());
+}
+
+#[test]
+fn a_stick_goes_from_one_end_to_the_other() {
+    let (folder, mut host) = pond();
+    for value in [-1., 1.] {
+        host.session.controls.input(&Input::PadAxis { pad: 0, axis: 0, value });
+        steps(&mut host, 2);
+    }
+    host.note_verb(&json!({"text": "slow"})).unwrap();
+    let (note, _) = kept(&mut host, &folder, 1);
+    let hands = std::fs::read_to_string(note.join("hands.txt")).unwrap();
+    assert!(hands.contains(" -1.00") && hands.contains(" 1.00") && !hands.contains("down"), "{hands}");
+}
+
+#[test]
+fn a_half_stays_with_its_player_when_the_window_gets_another_form() {
+    let (wide, high) = ([1280, 720], [720, 1280]);
+    let go = |at, from, to| Way::of(at, 2, from, to).go(at);
+    // The middle of the right half is that of the lower one.
+    let (right, below) = (Vec2::new(961., 360.), Vec2::new(360., 961.));
+    assert!((go(right, wide, high) - below).length() < 2. && (go(below, high, wide) - right).length() < 2.);
+    // And nothing lies outside of its part.
+    let far = go(Vec2::new(719., 1000.), high, [2560, 200]);
+    assert!(far.x > 1280. && far.x < 2560. && far.y < 200., "{far:?}");
+    assert_eq!(go(right, wide, wide), right);
 }

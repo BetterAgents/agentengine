@@ -1147,6 +1147,8 @@ impl Session<dyn AnyGame> {
             self.trail.keep(self.state.game.world(), tick);
         }
         self.pose();
+        // Also in the last tick of a recording, with which it ends.
+        let scripted = self.script.is_some();
         self.compare();
         if let Some((recorder, _, course)) = &mut self.recording {
             recorder.record_bytes(tick, commands.to_bytes().into_iter(), || self.state.hash());
@@ -1158,7 +1160,7 @@ impl Session<dyn AnyGame> {
         #[cfg(feature = "mods")]
         self.note_mods(tick);
         self.controls.end_tick();
-        self.listen(sample);
+        self.listen(sample, scripted);
         self.aim();
         self.look_for_problems();
     }
@@ -1428,8 +1430,8 @@ impl Session<dyn AnyGame> {
 }
 
 impl Session<dyn AnyGame> {
-    /// Take what the tick has told.
-    fn listen(&mut self, can_load: bool) {
+    /// Take what the tick has told. `scripted` if a recording gave it its commands.
+    fn listen(&mut self, can_load: bool, scripted: bool) {
         let mut told = std::mem::take(&mut self.state.told);
         if told.cut_all {
             self.now.leave_world();
@@ -1545,7 +1547,7 @@ impl Session<dyn AnyGame> {
                     Ok(())
                 }
                 // The saved games belong to whoever looks at the recording.
-                Ask::Save { .. } | Ask::Delete(_) if self.script.is_some() => Ok(()),
+                Ask::Save { .. } | Ask::Delete(_) if scripted => Ok(()),
                 Ask::Save { name, about, picture } => {
                     let saved = Saved { name: name.clone(), about, when: saves::now(), ..Saved::default() };
                     let make = self.to_save(&saved);
@@ -1558,7 +1560,7 @@ impl Session<dyn AnyGame> {
                 Ask::Delete(name) => self.saves.borrow_mut().delete(&name),
                 // A recording chooses nothing for whoever looks at it.
                 #[cfg(feature = "mods")]
-                Ask::Mods(_) | Ask::ModCode { .. } if self.script.is_some() || self.played => Ok(()),
+                Ask::Mods(_) | Ask::ModCode { .. } if scripted || self.played => Ok(()),
                 // All in a room have the same mods, and a guest may have sent it.
                 #[cfg(feature = "mods")]
                 Ask::Mods(_) | Ask::ModCode { .. } if !can_load => {
@@ -1582,8 +1584,8 @@ impl Session<dyn AnyGame> {
                 Ask::ModCode { name, digest } => self.mods.borrow_mut().allow_code(&name, &digest),
                 Ask::Load { .. } if !can_load => Err(Fault::new("a network game cannot load another state")
                     .fix("leave the room before loading a saved game")),
-                // It was refused while this was recorded, and the game went on.
-                Ask::Load { .. } if self.script.is_some() => {
+                Ask::Load { .. } if scripted => {
+                    // It was refused while this was recorded, and the game went on.
                     Err(Fault::new("a playback cannot load another state")
                         .fix("load it after the end of the recording"))
                 }
@@ -1749,7 +1751,16 @@ impl Session<dyn AnyGame> {
     }
     /// The same for a saved game of the player. Only a copy is made now, which takes a small part of the time.
     fn to_save(&self, saved: &Saved) -> Make {
-        let head = self.head(Some(saved));
+        self.made_later(self.head(Some(saved)))
+    }
+    /// What [`save`](Self::save) gives, for somebody who cannot wait for it now.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn save_later(&self) -> Make {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
+        self.made_later(self.head(None))
+    }
+    fn made_later(&self, head: String) -> Make {
         match self.state.game.copy_with(self.base().reader()) {
             Ok(game) => Box::new(move || whole(head, &*game)),
             // Whoever loads it hears what is wrong with it.
@@ -2761,6 +2772,13 @@ impl<G: Game> Session<G> {
 }
 
 impl Session<dyn AnyGame> {
+    /// From now on the saved games and the settings of the player are only read, and what the game keeps is gone with it.
+    #[cfg(not(feature = "packaged"))]
+    pub fn leave_no_trace(&mut self) {
+        let saves = self.saves.borrow().branch();
+        self.saves = shared(saves);
+        self.player = self.player.copy();
+    }
     /// Whoever sits at the keys plays on, and no longer a recording.
     pub fn set_free(&mut self) {
         self.script = None;

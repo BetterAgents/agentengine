@@ -205,7 +205,7 @@ impl Session {
             let mut context = Context::new(lock(&self.shared.folder).clone(), None, PATIENCE);
             context.cancelled = call.cancelled.clone();
             context.by = me();
-            context.game = moment(&context.folder).map(|game| game.entry.pid.to_string()).or_else(|| self.game.clone());
+            context.game = self.game_in(&context.folder);
             context.collect();
             let round = Round::begin();
             let before = context.folder.clone();
@@ -251,6 +251,11 @@ impl Session {
         }
     }
 
+    /// The one that the calls are for. Without a note it is the one that the client was started with.
+    fn game_in(&self, folder: &Path) -> Option<String> {
+        moment(folder).map(|game| game.entry.pid.to_string()).or_else(|| self.game.clone())
+    }
+
     fn answer(&mut self, context: &mut Context, name: &str, args: &Value) -> Result<()> {
         checked(name, args)?;
         if let Some(folder) = args["folder"].as_str() {
@@ -261,6 +266,7 @@ impl Session {
             // It stays for the calls after this one.
             context.folder.clone_from(&folder);
             *lock(&self.shared.folder) = folder;
+            context.game = self.game_in(&context.folder);
         }
         if let Some(seconds) = args["timeout"].as_f64().and_then(|s| Duration::try_from_secs_f64(s).ok()) {
             context.until = std::time::Instant::now();

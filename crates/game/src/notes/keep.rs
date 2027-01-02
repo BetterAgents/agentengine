@@ -6,7 +6,7 @@
 use crate::crash::guard;
 use crate::disk;
 use crate::picture::{Pixels, encode_small};
-use crate::saves::Coming;
+use crate::saves::{Coming, Make};
 use agentengine_core::{Fault, Result, jobs};
 use agentengine_reflect::{Value, json, serde_json};
 use agentengine_sim::Replay;
@@ -54,7 +54,8 @@ impl Patience {
 /// All that belongs to the moment in which the card was opened.
 pub struct Moment {
     pub picture: Result<Coming>,
-    pub state: Vec<u8>,
+    /// A large world takes a moment to write.
+    pub state: Make,
     /// What the hands did, line by line.
     pub hands: String,
     pub record: Result<Record>,
@@ -137,6 +138,13 @@ impl Draft {
         let (made, folder, lock) = (self.made.take(), self.folder.clone(), self.lock.take());
         std::thread::spawn(move || {
             drop(made.map(JoinHandle::join));
+            // On Windows a program that looks for viruses can hold a file for a moment.
+            for _ in 0..20 {
+                if !folder.join(DRAFT).exists() || fs::remove_file(folder.join(DRAFT)).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
             drop(lock);
             let _ = fs::remove_dir_all(folder);
         });
@@ -192,17 +200,22 @@ impl Writing {
     }
     /// Wait for it, with the recording.
     pub fn wait(mut self) -> Result<()> {
+        self.end()
+    }
+    /// The program ends. What is not computed yet is left out, and the note says so.
+    pub fn hurry(mut self) -> Result<()> {
+        self.patience.stop.store(true, Ordering::Relaxed);
+        self.end()
+    }
+    fn end(&mut self) -> Result<()> {
         let lost = || Err(Fault::new("the note could not be finished"));
         self.thread.take().map_or(Ok(()), |thread| thread.join().unwrap_or_else(|_| lost()))
     }
 }
 impl Drop for Writing {
-    /// The program ends. What is not computed yet is left out, and the note says so.
     fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            self.patience.stop.store(true, Ordering::Relaxed);
-            let _ = thread.join();
-        }
+        self.patience.stop.store(true, Ordering::Relaxed);
+        let _ = self.end();
     }
 }
 
@@ -239,12 +252,13 @@ fn make(folder: &Path, moment: Moment) -> Made {
         }
         Err(fault) => lacks("the picture", &fault),
     }
-    for (name, bytes) in [("now.state", &moment.state[..]), ("hands.txt", moment.hands.as_bytes())] {
+    let state = (moment.state)();
+    for (name, bytes) in [("now.state", &state[..]), ("hands.txt", moment.hands.as_bytes())] {
         if let Err(e) = fs::write(folder.join(name), bytes) {
             lacks(name, &e.into());
         }
     }
-    made.facts["state"] = counted(&moment.state);
+    made.facts["state"] = counted(&state);
     let recorded = moment.record.and_then(|record| record()).and_then(|(replay, before)| {
         fs::write(folder.join("before.state"), before)?;
         fs::write(folder.join("last.replay"), replay.to_bytes())?;

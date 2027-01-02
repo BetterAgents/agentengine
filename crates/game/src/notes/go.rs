@@ -23,6 +23,8 @@ impl<G: Game> Host<G> {
             let fix = format!("`{NOTE}` and the picture beside it still tell what was wrong");
             Fault::new(format!("note {number} has no state: {e}")).fix(fix)
         })?;
+        // The player goes on with theirs.
+        self.session.leave_no_trace();
         let mut said = Vec::new();
         let (played, astray) = match self.play_note(&folder, &now, &mut said) {
             Ok(astray) => (astray.is_none(), astray),
@@ -40,6 +42,8 @@ impl<G: Game> Host<G> {
             // What this build does not know any more is left out, and its files can be others.
             self.told_since(told, &mut said);
         }
+        // The player has gone on since, whatever this build asks for in between.
+        self.session.quit = false;
         let astray = astray.map(|tick| tick.0);
         Ok(json!({"played": played, "astray": astray, "said": said, "tick": self.session.tick.0}))
     }

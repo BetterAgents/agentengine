@@ -97,3 +97,30 @@ fn a_playback_neither_loads_nor_replaces_a_saved_game() {
     session.step();
     assert_eq!(session.state.game.at, 50);
 }
+
+/// The saved games belong to whoever looks at it, also in the tick with which it ends.
+#[test]
+fn the_last_tick_of_a_recording_saves_and_loads_nothing() {
+    for last in [SAVE, LOAD] {
+        let (first_root, mut first) = walk();
+        first.send(SAVE);
+        first.step();
+        drop(first);
+        let slot = ".x/saves/slot.json";
+        let saved = std::fs::read(first_root.path().join(slot)).unwrap();
+
+        let (_root, mut first) = walk();
+        first.record().unwrap();
+        (0..5).for_each(|_| first.step());
+        first.send(last);
+        first.step();
+        let (root, mut session) = walk();
+        std::fs::create_dir_all(root.path().join(".x/saves")).unwrap();
+        std::fs::write(root.path().join(slot), &saved).unwrap();
+        session.play(first.finish().unwrap()).unwrap();
+        (0..6).for_each(|_| session.step());
+        assert!(!session.is_played() && session.tick == Tick(6), "{last}");
+        drop(session);
+        assert_eq!(std::fs::read(root.path().join(slot)).unwrap(), saved, "{last}");
+    }
+}

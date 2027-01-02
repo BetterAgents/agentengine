@@ -25,6 +25,12 @@ pub(crate) struct Area {
     pub corner: [u32; 2],
     pub size: [u32; 2],
 }
+impl Area {
+    pub fn rect(self) -> Rect2 {
+        let whole = |v: [u32; 2]| Vec2::new(v[0] as f32, v[1] as f32);
+        Rect2 { position: whole(self.corner), size: whole(self.size) }
+    }
+}
 
 /// Where so many views lie: two beside each other, or one above the other in a window that is higher than wide. Three and
 /// four are quarters, so that nobody sees more than the others.
@@ -58,13 +64,11 @@ pub(crate) fn shares(world: &World, size: [u32; 2], alone: Option<usize>) -> Vec
     if views.len() < 2 {
         return Vec::new();
     }
-    let whole = |v: [u32; 2]| Vec2::new(v[0] as f32, v[1] as f32);
-    let part = |area: Area| Rect2 { position: whole(area.corner), size: whole(area.size) };
     if let Some(who) = alone {
         let who = if who == 0 { views[0].into() } else { who };
-        return vec![(who, part(Area { corner: [0; 2], size }))];
+        return vec![(who, Area { corner: [0; 2], size }.rect())];
     }
-    views.iter().zip(areas(size, views.len())).map(|(who, area)| ((*who).into(), part(area))).collect()
+    views.iter().zip(areas(size, views.len())).map(|(who, area)| ((*who).into(), area.rect())).collect()
 }
 
 /// The height of the scene in a view, if that of the whole window was asked for: the same share of it.

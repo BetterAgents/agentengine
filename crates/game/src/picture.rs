@@ -1375,6 +1375,7 @@ fn menus(
     cursor: Option<&str>,
     faults: &mut Vec<Fault>,
 ) {
+    let first = menus.iter().rposition(|(menu, _)| !menu.only_says);
     for (at, (menu, laid_out)) in menus.iter().enumerate() {
         let pixels = menu.scale * (f64::from(size[1]) / f64::from(laid_out[1].max(1))) as f32;
         let view = Transform2D { x: Vec2::new(pixels, 0.), y: Vec2::new(0., pixels), origin: Vec2::ZERO };
@@ -1382,7 +1383,7 @@ fn menus(
             append(canvas, &menu.canvas, back * view, pixels);
         }
         // The pointer lies above everything.
-        let last = at + 1 == menus.len() && session.state.game.mouse() == Mouse::Visible;
+        let last = Some(at) == first && session.state.game.mouse() == Mouse::Visible;
         let cursors = cursors.filter(|_| last);
         match cursors.map(|cursors| cursors.get().draw(menu, cursor)).transpose() {
             Ok(Some(Some(pointer))) => append(canvas, &pointer, back * view, pixels),

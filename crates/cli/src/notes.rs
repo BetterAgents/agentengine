@@ -27,9 +27,6 @@ const HANDS: usize = 8;
 /// A component can hold a whole table.
 const WIDE: usize = 150;
 
-/// The game counts from 1 on, and nobody gets further.
-const MOST: u32 = 1_000_000_000;
-
 pub struct Note {
     pub number: u32,
     folder: PathBuf,
@@ -67,8 +64,7 @@ impl Note {
             Ok(facts) => facts,
             Err(why) => return Some(Err(bad(&file, why))),
         };
-        // An answer that nobody can read is still one.
-        let done = answers(&folder).last().map(|file| read(file).unwrap_or_else(|why| json!({"text": bad(file, why)})));
+        let done = answers(&folder).pop();
         Some(Ok(Self { number, is_read: is_read(&folder), done, facts, folder }))
     }
     fn said(&self) -> &str {
@@ -110,16 +106,17 @@ impl Note {
     }
 }
 
-/// The answers to a note, the first one first.
-fn answers(folder: &Path) -> Vec<PathBuf> {
-    (1..).map(|n| folder.join(format!("done-{n}.json"))).take_while(|file| file.exists()).collect()
+/// The answers to a note, the first one first. One that somebody could not finish, or has only begun, is none.
+fn answers(folder: &Path) -> Vec<Value> {
+    let files = (1..).map(|n| folder.join(format!("done-{n}.json"))).take_while(|file| file.exists());
+    files.filter_map(|file| read(&file).ok()).collect()
 }
 
 /// The folders of one game with their numbers, the oldest first.
 fn folders(root: &Path) -> Vec<(u32, PathBuf)> {
     let all = fs::read_dir(root.join(FOLDER)).into_iter().flatten().flatten();
     let numbered = all.filter_map(|one| Some((one.file_name().to_str()?.parse().ok()?, one.path())));
-    let mut all: Vec<(u32, PathBuf)> = numbered.filter(|(number, _)| (1..=MOST).contains(number)).collect();
+    let mut all: Vec<(u32, PathBuf)> = numbered.filter(|(number, _)| *number > 0).collect();
     all.sort();
     all
 }
@@ -133,7 +130,7 @@ fn spoiled(root: &Path) -> Vec<String> {
 }
 /// Those that nobody has read or answered. This is asked at the end of each command, so it opens no other.
 fn unread(root: &Path) -> Vec<Note> {
-    let new = |folder: &Path| !is_read(folder) && !folder.join("done-1.json").exists();
+    let new = |folder: &Path| !is_read(folder) && answers(folder).is_empty();
     let folders = folders(root).into_iter().filter(|(_, folder)| new(folder));
     folders.filter_map(Note::open).flatten().collect()
 }
@@ -213,8 +210,10 @@ fn list(context: &mut Context, root: &Path) -> Result<()> {
     if open.is_empty() {
         lines.insert(0, "the player has said nothing that is open; `notes --wait` waits for it".into());
     }
-    lines.extend(spoiled(root));
-    let shown: Vec<Value> = notes.iter().filter(|n| everything || n.done.is_none()).map(Note::to_value).collect();
+    let spoiled = spoiled(root);
+    let mut shown: Vec<Value> = notes.iter().filter(|n| everything || n.done.is_none()).map(Note::to_value).collect();
+    shown.extend(spoiled.iter().map(|fault| json!({"fault": fault})));
+    lines.extend(spoiled);
     context.answer(lines, &shown.into(), "`--all`");
     Ok(())
 }
@@ -333,8 +332,8 @@ fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], beside: b
         args: vec!["--headless".into()],
         note: note.number,
         keep: launch::KEEP.as_secs(),
-        // The player goes on in theirs.
-        beside: !others.is_empty(),
+        // The player goes on in theirs, and a client does not lose its own when somebody else runs the game.
+        beside: !others.is_empty() || !context.by.is_empty(),
         ..Start::default()
     };
     if start.build.is_empty() {
@@ -385,14 +384,13 @@ fn go(context: &mut Context, root: &Path, note: &Note, steps: &[Step], beside: b
 
 /// What `cargo build` was told to make the program in which somebody has said this, or else one that runs here.
 fn build_of(note: &Note, games: &[Game]) -> Vec<String> {
-    let record = |game: &Game| game.record.clone();
-    let own = games.iter().find(|game| note.facts["pid"] == game.entry.pid).and_then(record);
     let kept = || {
         let words = note.facts["built"].as_array()?;
         words.iter().map(|word| word.as_str().map(str::to_owned)).collect::<Option<Vec<String>>>()
     };
-    let any = || games.iter().filter_map(record).find(|record| record.window).map(|record| record.build);
-    own.map(|record| record.build).or_else(kept).or_else(any).unwrap_or_default()
+    let any =
+        || games.iter().filter_map(|game| game.record.clone()).find(|record| record.window).map(|record| record.build);
+    kept().or_else(any).unwrap_or_default()
 }
 
 /// The moment cannot be reached, and the page above is still worth something.
@@ -640,20 +638,24 @@ mod tests {
         let root = root.path();
         note(root, 1, "note.json", json!([]));
         note(root, 0, "note.json", json!({"text": "zero"}));
-        note(root, u32::MAX, "note.json", json!({"text": "last"}));
         note(root, 2, "note.json", json!({"text": "dark", "point": 3, "when": "never", "log": {"a": 1}}));
         fs::write(note(root, 3, "note.json", json!({})).join("note.json"), "{\"text\": ").unwrap();
         let list = said(root, &[]).unwrap();
         for part in ["2  \"dark\"", "note 1 cannot be read: ", "no object", "note 3 cannot be read: "] {
             assert!(list.contains(part), "{part}: {list}");
         }
-        assert!(!list.contains("zero") && !list.contains("last"), "{list}");
+        assert!(!list.contains("zero"), "{list}");
         assert!(news(root).unwrap().starts_with("note 2"));
         assert!(said(root, &["1"]).unwrap_err().to_string().contains("no object"));
-        // An answer counts, whatever became of it.
-        fs::write(root.join(FOLDER).join("2/done-1.json"), "[").unwrap();
-        assert_eq!(news(root), None);
-        assert!(all(root)[0].line().contains("done: note 2 cannot be read"));
+        let mut context = context(root);
+        context.json = true;
+        super::list(&mut context, root).unwrap();
+        assert!(context.take().contains("\"fault\":\"note 1 cannot be read: "));
+        // Whoever was ended while they answered has not answered, and the next one can.
+        fs::write(root.join(FOLDER).join("2/done-1.json"), "").unwrap();
+        assert!(news(root).unwrap().starts_with("note 2") && all(root)[0].done.is_none());
+        said(root, &["2", "--done", "brighter"]).unwrap();
+        assert!(all(root)[0].line().contains("done: brighter"));
     }
 
     #[test]

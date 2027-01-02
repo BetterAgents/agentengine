@@ -1122,13 +1122,15 @@ impl<G: Game> Screen<G> {
             return Ok(false);
         }
         let session = &mut self.host.session;
-        let mouse = if held || writes || self.offer.is_some() || session.broken.is_some() {
+        let wanted = if session.broken.is_some() {
             Mouse::Visible
         } else {
             #[cfg(feature = "mods")]
             let _tables = session.base().tables();
             session.state.game.mouse()
         };
+        let is_shown = held || writes || self.offer.is_some();
+        let mouse = if is_shown { Mouse::Visible } else { wanted };
         let mouse = if writes { mouse } else { self.host.panel.mouse(mouse) };
         self.host.session.controls.capture(mouse == Mouse::Captured);
         let menu = if self.host.panel.is_used() { &mut self.host.panel.menu } else { &mut self.host.menu };
@@ -1141,7 +1143,10 @@ impl<G: Game> Screen<G> {
         {
             self.host.session.once(&fault);
         }
-        let is_drawn = self.host.session.settings.cursors.is_some() && self.host.session.broken.is_none();
+        // A picture has the pointer of the game only while the game itself shows one.
+        let is_drawn = self.host.session.settings.cursors.is_some()
+            && self.host.session.broken.is_none()
+            && wanted == Mouse::Visible;
         desktop.mouse_mode(match mouse {
             // The recording supplies the controls. A timed replay need not take the pointer from the person watching.
             _ if self.frame_log.is_some() && (self.host.session.is_played() || self.proof.is_some()) => {

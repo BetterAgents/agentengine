@@ -113,6 +113,11 @@ pub fn begin(context: &Context, folder: &Path, command: &str) -> Result<()> {
 /// `wait`: for the end of what goes on here. Only a call that started a game gives MCP one to close.
 pub fn wait(context: &mut Context) -> Result<bool> {
     let mut calls = Call::all(&context.folder);
+    // Somebody else can wait for theirs here.
+    let is_own = |call: &Call| call.read()["by"].as_str().unwrap_or_default() == context.by;
+    if calls.iter().any(is_own) {
+        calls.retain(is_own);
+    }
     // The newest of those that still work, or else the newest.
     let at = calls.iter().rposition(Call::works).or(calls.len().checked_sub(1));
     let Some(call) = at.map(|at| calls.swap_remove(at)) else {

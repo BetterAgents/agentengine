@@ -64,8 +64,8 @@ fn the_calls_of_a_client_go_to_the_game_of_the_note() {
     let (said, failed, _) = client.tool("look", json!({"what": "hash"}));
     assert!(!failed && said.contains("note 1 from the player"), "{said}");
     let (mut said, mut failed, _) = client.tool("notes", json!({"number": 1}));
-    while said.contains("not done yet") {
-        (said, failed, _) = client.tool("notes", json!({"number": 1}));
+    while said.contains("not done yet after ") {
+        (said, failed, _) = client.tool("game", json!({"action": "wait"}));
     }
     assert!(!failed, "{said}");
     assert_eq!(client.tool("play", json!({"script": "step 1"})).0, "tick 4");

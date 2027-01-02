@@ -4,6 +4,7 @@ use crate::host::Host;
 use crate::picture::Shot;
 use agentengine_core::{Result, Vec2};
 use agentengine_reflect::{Value, json};
+use agentengine_sprite::Camera2;
 use agentengine_ui::{Layer, Role, Widget};
 use agentengine_world::{Entity, World};
 
@@ -55,9 +56,11 @@ impl Host<dyn AnyGame> {
 
     fn played_by(&self, player: usize) -> Option<String> {
         let world = self.session.world()?;
-        let own = u8::try_from(player).ok().filter(|player| *player > 0);
-        let own = own.and_then(|player| crate::rig::target(world, player)).map(|entity| world.label(entity));
-        own.or_else(|| self.main_entity())
+        let own = u8::try_from(player).ok().filter(|player| *player > 0).and_then(|player| {
+            let flat = || world.get::<Camera2>(agentengine_sprite::seen(world, player)?)?.follow;
+            crate::rig::target(world, player).or_else(flat)
+        });
+        own.map(|entity| world.label(entity)).or_else(|| self.main_entity())
     }
 
     /// An entity with its values, and the line of a file that each component comes from.
