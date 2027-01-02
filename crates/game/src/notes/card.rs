@@ -189,7 +189,7 @@ impl Page {
                 ui.color(agentengine_ui::Tone::Bad).id("refused").paragraph(&self.refused);
             }
             if let Some(button) = self.sure.and_then(Do::button) {
-                let text = format!("Press {button} again to drop your words");
+                let text = format!("Press \"{button}\" again to drop your words");
                 ui.color(agentengine_ui::Tone::Warn).id("sure").paragraph(text);
             }
             if judges {
