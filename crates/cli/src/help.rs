@@ -744,7 +744,7 @@ wait 0.5s                 as a step: lets real time pass, for a game that runs i
 rounds [--since TIME]     sum up the calls in this game since the last pause of 30 minutes, or since 2h ago
   How much of the time passed in calls and how much between them, where calls side by side count once. For each
   command: calls, their time added up, text that came back, errors. Then the kinds of errors and the five
-  slowest calls. --all tells all commands and errors, --json is for a program. Code 6, not done yet, is no error.
+  slowest calls above a second. --all tells all commands and errors, --json is for a program. Code 6, not done yet, is no error.
   Each call leaves a line in .x/rounds.jsonl: when, how long, the command, its exit code, the size of the answer
   and the kind of error. Nothing that was typed or that the game says is in it. It never leaves this computer, and
   holds the last few thousand calls in at most half a megabyte. A call that is killed leaves a line if it did

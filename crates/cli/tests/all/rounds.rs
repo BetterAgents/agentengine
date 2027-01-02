@@ -69,6 +69,7 @@ fn each_call_leaves_one_line_without_what_was_typed() {
     game.good(&["-C", "../none", "help"]);
     game.bad(1, &["-C", "../none", "rounds"]);
     game.bad(2, &["-C", "../other", "--lines", "many", "help"]);
+    game.bad(2, &["-C", "../hunter2", "help"]);
     assert_eq!(fs::read_to_string(game.root.join("../other/.x/rounds.jsonl")).unwrap().lines().count(), 1);
     assert_eq!(lines(&game).len(), 9);
     let mut inside = game.command(&["help"]);

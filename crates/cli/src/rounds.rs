@@ -108,9 +108,9 @@ fn now() -> u64 {
     crate::launch::stamp() as u64
 }
 
-/// A new game has no `.x` yet. Somebody who reads its log wants the beginning too.
+/// A new game has no whole `.x` yet. Somebody who reads its log wants the beginning too.
 pub fn begin(game: &Path) {
-    if is_on() && game.join(".x").symlink_metadata().is_err() {
+    if is_on() && !game.join(".x").is_symlink() {
         let _ = crate::games::folder(game, "log");
     }
 }
@@ -126,7 +126,8 @@ fn place(folder: &Path) -> Option<PathBuf> {
     for above in folder.ancestors() {
         let x = above.join(".x");
         if is(&x, fs::FileType::is_dir) {
-            return x.join(".gitignore").exists().then_some(x);
+            let ignored = fs::read_to_string(x.join(".gitignore")).unwrap_or_default();
+            return ignored.lines().any(|line| line.trim() == "*").then_some(x);
         }
         if above.join(".git").exists() {
             break;
@@ -208,7 +209,7 @@ struct Call {
     ms: u64,
     command: String,
     /// `None` if it was killed.
-    code: Option<u64>,
+    code: Option<i64>,
     /// `None` if nobody knows.
     bytes: Option<u64>,
     error: Option<String>,
@@ -224,7 +225,7 @@ impl Call {
             at: number("at")?,
             ms: number("ms")?,
             command: value["command"].as_str()?.to_owned(),
-            code: value["code"].as_u64(),
+            code: value["code"].as_i64(),
             bytes: number("bytes"),
             error: value["error"].as_str().map(str::to_owned),
         })
@@ -285,13 +286,17 @@ fn times(calls: &[Call]) -> (u64, u64) {
 struct Sum {
     calls: u64,
     ms: u64,
-    bytes: Option<u64>,
+    bytes: u64,
+    /// So many of the calls do not know how much they said.
+    silent: u64,
     errors: u64,
 }
 
-/// What nobody knows adds nothing.
-fn both(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    a.zip(b).map(|(a, b)| a + b).or(a).or(b)
+impl Sum {
+    /// Half of the answer would be wrong.
+    fn text(&self) -> Option<u64> {
+        (self.silent == 0).then_some(self.bytes)
+    }
 }
 
 pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
@@ -325,7 +330,9 @@ fn tell(calls: &[Call], earlier: usize, most: usize) -> (Vec<String>, Value) {
     let mut errors: BTreeMap<&str, (u64, Vec<&str>)> = BTreeMap::new();
     for call in calls {
         let sum = commands.entry(&call.command).or_default();
-        (sum.calls, sum.ms, sum.bytes) = (sum.calls + 1, sum.ms + call.ms, both(sum.bytes, call.bytes));
+        (sum.calls, sum.ms) = (sum.calls + 1, sum.ms + call.ms);
+        sum.bytes += call.bytes.unwrap_or(0);
+        sum.silent += u64::from(call.bytes.is_none());
         if let Some(error) = &call.error {
             sum.errors += 1;
             let (count, by) = errors.entry(error).or_default();
@@ -363,7 +370,8 @@ fn tell(calls: &[Call], earlier: usize, most: usize) -> (Vec<String>, Value) {
         rest = Sum {
             calls: rest.calls + sum.calls,
             ms: rest.ms + sum.ms,
-            bytes: both(rest.bytes, sum.bytes),
+            bytes: rest.bytes + sum.bytes,
+            silent: rest.silent + sum.silent,
             errors: rest.errors + sum.errors,
         };
     }
@@ -372,7 +380,7 @@ fn tell(calls: &[Call], earlier: usize, most: usize) -> (Vec<String>, Value) {
             name.to_owned(),
             sum.calls.to_string(),
             time(sum.ms),
-            sum.bytes.map_or_else(|| "?".into(), size),
+            sum.text().map_or_else(|| "?".into(), size),
             sum.errors.to_string(),
         ]
     };
@@ -398,7 +406,7 @@ fn tell(calls: &[Call], earlier: usize, most: usize) -> (Vec<String>, Value) {
     let value = json!({
         "calls": calls.len(), "earlier": earlier, "seconds": whole as f64 / 1000., "in_calls": busy as f64 / 1000.,
         "commands": commands.iter().map(|(name, sum)| json!({"command": name, "calls": sum.calls,
-            "seconds": sum.ms as f64 / 1000., "bytes": sum.bytes, "errors": sum.errors})).collect::<Vec<_>>(),
+            "seconds": sum.ms as f64 / 1000., "bytes": sum.text(), "errors": sum.errors})).collect::<Vec<_>>(),
         "errors": errors.iter().map(|(error, (count, by))| json!({"error": error, "count": count, "commands": by}))
             .collect::<Vec<_>>(),
         "slowest": slow.iter().take(5).map(|call| json!({"at": call.at, "command": call.command,
@@ -445,6 +453,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_folder_that_git_leaves_out_gets_a_log() {
+        let game = tempfile::tempdir().unwrap();
+        let x = game.path().join(".x");
+        // `new` has noted something there before it is done.
+        fs::create_dir_all(x.join("tool")).unwrap();
+        assert!(place(game.path()).is_none());
+        begin(game.path());
+        assert!(place(game.path()).is_some());
+        fs::write(x.join(".gitignore"), "*.log\n").unwrap();
+        assert!(place(game.path()).is_none());
+    }
+
     fn call(at: u64, ms: u64, command: &str, code: u64) -> Call {
         let mut line = json!({"at": at, "ms": ms, "command": command, "code": code, "bytes": 1500});
         if ![0, 6].contains(&code) {
@@ -485,6 +506,10 @@ mod tests {
         let huge = format!("{{\"at\":{0},\"ms\":{0},\"command\":\"turn\",\"code\":0}}", u64::MAX);
         let text = tell(&[Call::read(&huge).unwrap(), Call::read(&huge).unwrap()], 0, 8).0.join("\n");
         assert!(text.contains("  ?  "), "{text}");
+        // One of two sizes is no sum, and a crash on Windows has a code below zero.
+        let crash = r#"{"at":9,"ms":1200,"command":"turn","code":-1073741819,"bytes":6}"#;
+        let (_, sum) = tell(&[Call::read(&huge).unwrap(), Call::read(crash).unwrap()], 0, 8);
+        assert!(sum["commands"][0]["bytes"].is_null() && sum["slowest"][1]["code"] == -1_073_741_819, "{sum}");
         assert_eq!(value["in_calls"], 210.);
         assert_eq!(value["commands"].as_array().unwrap().len(), 4);
     }

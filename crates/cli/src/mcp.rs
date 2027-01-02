@@ -210,8 +210,7 @@ impl Session {
             let (mut folder, pictures) = (context.folder.clone(), context.pictures.len());
             if let (Err(_), Some(asked)) = (&result, call.args["folder"].as_str()) {
                 // It can end before it gets there.
-                let asked = before.join(asked);
-                folder = if asked.is_dir() { asked } else { folder };
+                folder = before.join(asked);
             }
             let leave = |problem: Option<&Problem>, bytes: usize| {
                 round.end(&folder, &command, Answer { problem, bytes: Some(bytes as u64), pictures, code: 0 });

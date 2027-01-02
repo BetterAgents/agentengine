@@ -174,10 +174,10 @@ fn settings(mut words: Vec<Word>, place: &mut PathBuf) -> Result<(Context, Strin
     let mut args = Args::new("", words);
     let here = std::env::current_dir().map_err(|e| Problem::usage(format!("there is no working folder: {e}")))?;
     let folder = args.text("-C")?.map_or_else(|| here.clone(), |folder| here.join(folder));
+    place.clone_from(&folder);
     if !folder.is_dir() {
         return Err(Problem::usage(format!("there is no folder {}", folder.display())));
     }
-    place.clone_from(&folder);
     let timeout = args.text("--timeout")?.map(|text| duration(&text)).transpose()?;
     let mut context = Context::new(folder, timeout, out::PATIENCE);
     context.waits = true;
