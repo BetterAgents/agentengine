@@ -655,18 +655,19 @@ impl Climber<'_> {
                 // Over the edge, and then down.
                 let goes = into < -0.5 || (stood && wish.dot(up) < -0.5 * wish.length().max(1e-3));
                 let goes = stood && goes && (-1.2 * unit..=self.keep).contains(&off);
-                return (goes && self.is_reached(entity, &rail, high)).then(begin)?;
+                // Its whole body goes to the other side.
+                return (goes && self.is_reached(entity, &rail, high, self.keep)).then(begin)?;
             }
             let climbs = into > 0.4 || (!stood && wish.dot(up).abs() > 0.3 * unit);
             let is_near = climbs && (-0.1 * unit..=self.keep + 0.25 * unit).contains(&off);
-            (is_near && self.is_reached(entity, &rail, high)).then(begin)?
+            (is_near && self.is_reached(entity, &rail, high, 0.015 * unit)).then(begin)?
         })
     }
 
-    /// Whether nothing stands between its chest and a ladder, beside what belongs to that.
-    fn is_reached(&self, ladder: Entity, rail: &Rail, high: f32) -> bool {
+    /// Whether nothing stands between its chest and a place so far off a ladder, beside what belongs to that.
+    fn is_reached(&self, ladder: Entity, rail: &Rail, high: f32, off: f32) -> bool {
         let chest = self.way.pose.translation + self.up() * (self.feet + 0.6 * self.height);
-        let rung = rail.foot + rail.along * high + self.up() * 0.6 * self.height + rail.away * 0.015 * self.unit();
+        let rung = rail.foot + rail.along * high + self.up() * 0.6 * self.height + rail.away * off;
         let way = rung - chest;
         let Some(ahead) = way.try_normalize() else { return true };
         let owns = |solid: &Solid| {
